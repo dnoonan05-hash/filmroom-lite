@@ -1,0 +1,182 @@
+"""One-click CSV exporters for full play sheets and coaching summary stats."""
+
+from __future__ import annotations
+
+import csv
+import io
+from typing import Any
+
+from backend.stats import compute_coaching_stats
+
+
+def format_mmss(sec: float) -> str:
+    sec = max(0.0, float(sec or 0.0))
+    mins = int(sec // 60)
+    rem = sec - mins * 60
+    return f"{mins:02d}:{rem:04.1f}"
+
+
+def export_plays_csv(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
+    """Export the full play-by-play breakdown sheet as CSV."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "Play #",
+            "Start Time",
+            "End Time",
+            "Start (s)",
+            "End (s)",
+            "Quarter",
+            "Phase",
+            "Down",
+            "Distance",
+            "Hash",
+            "Play Type",
+            "Formation",
+            "Direction",
+            "Result",
+            "Yards Gained",
+            "Jersey #",
+            "Status",
+            "AI Confidence",
+            "Notes",
+        ]
+    )
+    for p in plays:
+        writer.writerow(
+            [
+                p.get("play_number", ""),
+                format_mmss(p.get("start_sec", 0.0)),
+                format_mmss(p.get("end_sec", 0.0)),
+                p.get("start_sec", 0.0),
+                p.get("end_sec", 0.0),
+                p.get("quarter", ""),
+                p.get("phase", ""),
+                p.get("down") if p.get("down") is not None else "",
+                p.get("distance") if p.get("distance") is not None else "",
+                p.get("hash", ""),
+                p.get("play_type", ""),
+                p.get("formation", ""),
+                p.get("direction", ""),
+                p.get("result", ""),
+                p.get("yards_gained", 0),
+                f"#{p['jersey_number']}" if p.get("jersey_number") else "",
+                p.get("status", ""),
+                p.get("ai_confidence") if p.get("ai_confidence") is not None else "",
+                p.get("notes", ""),
+            ]
+        )
+    return buf.getvalue()
+
+
+def export_stats_csv(
+    game: dict[str, Any],
+    plays: list[dict[str, Any]],
+    phase: str = "All",
+    confirmed_only: bool = False,
+    roster_map: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Export all coaching tendency summaries and player breakdown as structured CSV sections."""
+    stats = compute_coaching_stats(
+        plays,
+        phase=phase,
+        confirmed_only=confirmed_only,
+        confirmed_players_only=True,
+        roster_map=roster_map,
+    )
+    buf = io.StringIO()
+    w = csv.writer(buf)
+
+    w.writerow(["GAME SUMMARY", game.get("title", ""), game.get("game_date", "")])
+    w.writerow(["Phase Filter", phase, "Confirmed Only", str(confirmed_only)])
+    w.writerow([])
+
+    w.writerow(["OVERALL METRICS", "Value"])
+    s = stats["summary"]
+    rp = stats["run_pass_overall"]
+    ex = stats["explosive"]
+    dc = stats["discipline"]
+    w.writerow(["Total Plays", s["total_plays"]])
+    w.writerow(["Confirmed Plays", f"{s['confirmed_plays']} ({s['confirmed_pct']}%)"])
+    w.writerow(["Scrimmage Plays (Run+Pass)", s["scrimmage_plays"]])
+    w.writerow(["Run %", f"{rp['run_pct']}% ({rp['run_count']})"])
+    w.writerow(["Pass %", f"{rp['pass_pct']}% ({rp['pass_count']})"])
+    w.writerow(["Avg Yards / Play", s["avg_yards_per_play"]])
+    w.writerow(["Overall Success Rate", f"{s['overall_success_rate']}%"])
+    w.writerow(["Explosive Play Rate (Run>=10 / Pass>=15)", f"{ex['rate_pct']}% ({ex['total']})"])
+    w.writerow(["Turnovers (INT / Fumble)", f"{dc['turnovers']} ({dc['interceptions']} INT, {dc['fumbles']} FUM)"])
+    w.writerow(["Sacks", dc["sacks"]])
+    w.writerow(["Penalties", f"{dc['penalties']} ({dc['penalty_yards']} yds)"])
+    w.writerow(["Touchdowns", dc["touchdowns"]])
+    w.writerow([])
+
+    w.writerow(["RUN / PASS BY DOWN"])
+    w.writerow(["Down", "Total", "Run", "Run %", "Pass", "Pass %", "Success %"])
+    for row in stats["run_pass_by_down"]:
+        w.writerow(
+            [row["label"], row["total"], row["run_count"], row["run_pct"], row["pass_count"], row["pass_pct"], row["success_rate"]]
+        )
+    w.writerow([])
+
+    w.writerow(["RUN / PASS BY DISTANCE"])
+    w.writerow(["Distance", "Total", "Run", "Run %", "Pass", "Pass %", "Success %"])
+    for row in stats["run_pass_by_distance"]:
+        w.writerow(
+            [row["bucket"], row["total"], row["run_count"], row["run_pct"], row["pass_count"], row["pass_pct"], row["success_rate"]]
+        )
+    w.writerow([])
+
+    w.writerow(["RUN DIRECTION BY HASH"])
+    w.writerow(["Hash", "Total Runs", "Left", "Left %", "Middle", "Middle %", "Right", "Right %"])
+    for row in stats["run_direction_by_hash"]:
+        w.writerow(
+            [
+                row["label"],
+                row["total_runs"],
+                row["left_count"],
+                row["left_pct"],
+                row["middle_count"],
+                row["middle_pct"],
+                row["right_count"],
+                row["right_pct"],
+            ]
+        )
+    w.writerow([])
+
+    w.writerow(["FORMATION FREQUENCY & SUCCESS RATE"])
+    w.writerow(["Formation", "Plays", "Share %", "Run %", "Pass %", "Avg Yards", "Success %"])
+    for row in stats["formations"]:
+        w.writerow(
+            [
+                row["formation"],
+                row["count"],
+                row["frequency_pct"],
+                row["run_pct"],
+                row["pass_pct"],
+                row["avg_yards"],
+                row["success_rate"],
+            ]
+        )
+    w.writerow([])
+
+    w.writerow(["PER-PLAYER SUMMARY (CONFIRMED JERSEYS)"])
+    w.writerow(["Jersey #", "Player", "Pos", "Plays", "Runs", "Passes", "Total Yards", "Avg Yards", "TDs", "Explosive", "Turnovers"])
+    for row in stats["players"]:
+        w.writerow(
+            [
+                f"#{row['jersey_number']}",
+                row.get("player_name", ""),
+                row.get("position", ""),
+                row["plays"],
+                row["runs"],
+                row["passes"],
+                row["total_yards"],
+                row["avg_yards"],
+                row["tds"],
+                row["explosive_plays"],
+                row["turnovers"],
+            ]
+        )
+
+    return buf.getvalue()

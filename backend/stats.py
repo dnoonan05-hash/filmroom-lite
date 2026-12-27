@@ -1,0 +1,306 @@
+"""Coaching tendencies, efficiency, and per-player statistics calculator."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Any
+
+TURNOVER_RESULTS = {"INT", "Fumble"}
+NEGATIVE_FAIL_RESULTS = {"INT", "Fumble", "Sack", "Penalty"}
+
+
+def pct(num: int | float, den: int | float) -> float:
+    if not den:
+        return 0.0
+    return round((float(num) / float(den)) * 100.0, 1)
+
+
+def is_successful_play(play: dict[str, Any]) -> bool:
+    """Standard football success rate: 1st >=40%, 2nd >=60%, 3rd/4th >=100% (or TD)."""
+    result = str(play.get("result") or "")
+    if result == "TD":
+        return True
+    if result in NEGATIVE_FAIL_RESULTS or result == "Incomplete":
+        return False
+
+    yards = int(play.get("yards_gained") or 0)
+    down = play.get("down")
+    distance = play.get("distance")
+
+    if down == 1:
+        needed = (0.4 * distance) if distance is not None else 4.0
+        return yards >= needed
+    if down == 2:
+        needed = (0.6 * distance) if distance is not None else 5.0
+        return yards >= needed
+    if down in (3, 4):
+        needed = float(distance) if distance is not None else 1.0
+        return yards >= needed
+    return yards > 0
+
+
+def is_explosive_play(play: dict[str, Any]) -> bool:
+    """Explosive play threshold: Runs >= 10 yards, Passes >= 15 yards."""
+    result = str(play.get("result") or "")
+    if result in NEGATIVE_FAIL_RESULTS:
+        return False
+    play_type = str(play.get("play_type") or "")
+    yards = int(play.get("yards_gained") or 0)
+    if play_type == "Run":
+        return yards >= 10
+    if play_type == "Pass":
+        return yards >= 15
+    return False
+
+
+def distance_bucket(distance: int | None) -> str:
+    if distance is None:
+        return "Unknown"
+    if distance <= 3:
+        return "Short (1-3)"
+    if distance <= 7:
+        return "Medium (4-7)"
+    return "Long (8+)"
+
+
+def compute_coaching_stats(
+    plays: list[dict[str, Any]],
+    phase: str = "All",
+    confirmed_only: bool = False,
+    confirmed_players_only: bool = True,
+    jersey_filter: str = "",
+    roster_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute coaching stats, tendencies, and per-player summary from saved plays."""
+    r_map = roster_map or {}
+    filtered = list(plays)
+    if phase and phase != "All":
+        filtered = [p for p in filtered if p.get("phase") == phase]
+    if confirmed_only:
+        filtered = [p for p in filtered if p.get("status") == "confirmed"]
+
+    total_plays = len(filtered)
+    confirmed_plays = sum(1 for p in filtered if p.get("status") == "confirmed")
+    scrimmage_plays = [p for p in filtered if p.get("play_type") in ("Run", "Pass")]
+    run_plays = [p for p in scrimmage_plays if p.get("play_type") == "Run"]
+    pass_plays = [p for p in scrimmage_plays if p.get("play_type") == "Pass"]
+
+    scrimmage_count = len(scrimmage_plays)
+    total_yards = sum(int(p.get("yards_gained") or 0) for p in scrimmage_plays)
+    avg_yards = round(total_yards / scrimmage_count, 2) if scrimmage_count else 0.0
+
+    # Overall Run/Pass split
+    overall_run_pass = {
+        "total": scrimmage_count,
+        "run_count": len(run_plays),
+        "pass_count": len(pass_plays),
+        "run_pct": pct(len(run_plays), scrimmage_count),
+        "pass_pct": pct(len(pass_plays), scrimmage_count),
+    }
+
+    # Run/Pass by Down
+    by_down: list[dict[str, Any]] = []
+    for d in (1, 2, 3, 4):
+        subset = [p for p in scrimmage_plays if p.get("down") == d]
+        r_cnt = sum(1 for p in subset if p.get("play_type") == "Run")
+        p_cnt = sum(1 for p in subset if p.get("play_type") == "Pass")
+        succ = sum(1 for p in subset if is_successful_play(p))
+        by_down.append(
+            {
+                "down": d,
+                "label": f"{d}{'st' if d == 1 else 'nd' if d == 2 else 'rd' if d == 3 else 'th'} Down",
+                "total": len(subset),
+                "run_count": r_cnt,
+                "pass_count": p_cnt,
+                "run_pct": pct(r_cnt, len(subset)),
+                "pass_pct": pct(p_cnt, len(subset)),
+                "success_rate": pct(succ, len(subset)),
+            }
+        )
+
+    # Run/Pass by Distance Bucket
+    bucket_order = ["Short (1-3)", "Medium (4-7)", "Long (8+)"]
+    by_distance: list[dict[str, Any]] = []
+    for label in bucket_order:
+        subset = [p for p in scrimmage_plays if distance_bucket(p.get("distance")) == label]
+        r_cnt = sum(1 for p in subset if p.get("play_type") == "Run")
+        p_cnt = sum(1 for p in subset if p.get("play_type") == "Pass")
+        succ = sum(1 for p in subset if is_successful_play(p))
+        by_distance.append(
+            {
+                "bucket": label,
+                "total": len(subset),
+                "run_count": r_cnt,
+                "pass_count": p_cnt,
+                "run_pct": pct(r_cnt, len(subset)),
+                "pass_pct": pct(p_cnt, len(subset)),
+                "success_rate": pct(succ, len(subset)),
+            }
+        )
+
+    # Run Direction Tendencies by Hash (L / M / R -> Left / Middle / Right)
+    run_direction_by_hash: list[dict[str, Any]] = []
+    hash_labels = [("L", "Left Hash"), ("M", "Middle"), ("R", "Right Hash")]
+    for h_code, h_label in hash_labels:
+        h_runs = [p for p in run_plays if (p.get("hash") or "M") == h_code]
+        left_c = sum(1 for p in h_runs if p.get("direction") == "Left")
+        mid_c = sum(1 for p in h_runs if p.get("direction") == "Middle")
+        right_c = sum(1 for p in h_runs if p.get("direction") == "Right")
+        tot_h = len(h_runs)
+        run_direction_by_hash.append(
+            {
+                "hash": h_code,
+                "label": h_label,
+                "total_runs": tot_h,
+                "left_count": left_c,
+                "middle_count": mid_c,
+                "right_count": right_c,
+                "left_pct": pct(left_c, tot_h),
+                "middle_pct": pct(mid_c, tot_h),
+                "right_pct": pct(right_c, tot_h),
+            }
+        )
+
+    # Formation Frequency & Success Rate
+    form_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in filtered:
+        form = (p.get("formation") or "Unknown").strip() or "Unknown"
+        form_groups[form].append(p)
+
+    formations: list[dict[str, Any]] = []
+    for form, items in sorted(form_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        f_scrim = [p for p in items if p.get("play_type") in ("Run", "Pass")]
+        r_cnt = sum(1 for p in f_scrim if p.get("play_type") == "Run")
+        p_cnt = sum(1 for p in f_scrim if p.get("play_type") == "Pass")
+        succ = sum(1 for p in items if is_successful_play(p))
+        yds = sum(int(p.get("yards_gained") or 0) for p in items)
+        formations.append(
+            {
+                "formation": form,
+                "count": len(items),
+                "frequency_pct": pct(len(items), total_plays),
+                "run_count": r_cnt,
+                "pass_count": p_cnt,
+                "run_pct": pct(r_cnt, len(f_scrim)),
+                "pass_pct": pct(p_cnt, len(f_scrim)),
+                "success_count": succ,
+                "success_rate": pct(succ, len(items)),
+                "avg_yards": round(yds / len(items), 1) if items else 0.0,
+            }
+        )
+
+    # Explosive Plays
+    explosive_runs = [p for p in run_plays if is_explosive_play(p)]
+    explosive_passes = [p for p in pass_plays if is_explosive_play(p)]
+    explosive_total = len(explosive_runs) + len(explosive_passes)
+    explosive_stats = {
+        "total": explosive_total,
+        "rate_pct": pct(explosive_total, scrimmage_count),
+        "run_explosives": len(explosive_runs),
+        "run_explosive_rate": pct(len(explosive_runs), len(run_plays)),
+        "pass_explosives": len(explosive_passes),
+        "pass_explosive_rate": pct(len(explosive_passes), len(pass_plays)),
+        "thresholds": {"run_yards": 10, "pass_yards": 15},
+    }
+
+    # Turnovers, Sacks, Penalties
+    ints = sum(1 for p in filtered if p.get("result") == "INT")
+    fumbles = sum(1 for p in filtered if p.get("result") == "Fumble")
+    sacks = sum(1 for p in filtered if p.get("result") == "Sack")
+    penalties_list = [p for p in filtered if p.get("result") == "Penalty"]
+    tds = sum(1 for p in filtered if p.get("result") == "TD")
+    discipline = {
+        "turnovers": ints + fumbles,
+        "interceptions": ints,
+        "fumbles": fumbles,
+        "sacks": sacks,
+        "penalties": len(penalties_list),
+        "penalty_yards": sum(abs(int(p.get("yards_gained") or 0)) for p in penalties_list),
+        "touchdowns": tds,
+    }
+
+    # Per-Player Summary (filtered by confirmed jersey # by default, plus optional jersey search)
+    player_source = filtered
+    if confirmed_players_only:
+        player_source = [p for p in player_source if p.get("status") == "confirmed"]
+
+    jersey_clean = jersey_filter.replace("#", "").strip().lower()
+    player_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in player_source:
+        j = str(p.get("jersey_number") or "").replace("#", "").strip()
+        if not j:
+            continue
+        if jersey_clean and jersey_clean not in j.lower():
+            continue
+        player_groups[j].append(p)
+
+    players: list[dict[str, Any]] = []
+    for jersey, items in sorted(
+        player_groups.items(),
+        key=lambda kv: (-len(kv[1]), int(kv[0]) if kv[0].isdigit() else 999, kv[0]),
+    ):
+        yds = sum(int(p.get("yards_gained") or 0) for p in items)
+        runs = sum(1 for p in items if p.get("play_type") == "Run")
+        passes = sum(1 for p in items if p.get("play_type") == "Pass")
+        special = sum(1 for p in items if p.get("play_type") in ("Kick", "Punt"))
+        p_tds = sum(1 for p in items if p.get("result") == "TD")
+        p_exp = sum(1 for p in items if is_explosive_play(p))
+        p_to = sum(1 for p in items if p.get("result") in TURNOVER_RESULTS)
+        p_conf = sum(1 for p in items if p.get("status") == "confirmed")
+        roster_info = r_map.get(jersey, {})
+        players.append(
+            {
+                "jersey_number": jersey,
+                "player_name": roster_info.get("player_name", ""),
+                "position": roster_info.get("position", ""),
+                "plays": len(items),
+                "runs": runs,
+                "passes": passes,
+                "special": special,
+                "total_yards": yds,
+                "avg_yards": round(yds / len(items), 1) if items else 0.0,
+                "tds": p_tds,
+                "explosive_plays": p_exp,
+                "turnovers": p_to,
+                "confirmed_plays": p_conf,
+            }
+        )
+
+    # All available jerseys (for filter chips in UI)
+    all_confirmed_jerseys = sorted(
+        {
+            str(p.get("jersey_number") or "").replace("#", "").strip()
+            for p in filtered
+            if p.get("status") == "confirmed" and str(p.get("jersey_number") or "").strip()
+        },
+        key=lambda x: (int(x) if x.isdigit() else 999, x),
+    )
+
+    overall_success_count = sum(1 for p in scrimmage_plays if is_successful_play(p))
+
+    return {
+        "filters": {
+            "phase": phase,
+            "confirmed_only": confirmed_only,
+            "confirmed_players_only": confirmed_players_only,
+            "jersey": jersey_clean,
+        },
+        "summary": {
+            "total_plays": total_plays,
+            "confirmed_plays": confirmed_plays,
+            "confirmed_pct": pct(confirmed_plays, total_plays),
+            "scrimmage_plays": scrimmage_count,
+            "total_yards": total_yards,
+            "avg_yards_per_play": avg_yards,
+            "overall_success_rate": pct(overall_success_count, scrimmage_count),
+        },
+        "run_pass_overall": overall_run_pass,
+        "run_pass_by_down": by_down,
+        "run_pass_by_distance": by_distance,
+        "run_direction_by_hash": run_direction_by_hash,
+        "formations": formations,
+        "explosive": explosive_stats,
+        "discipline": discipline,
+        "players": players,
+        "confirmed_jerseys": all_confirmed_jerseys,
+    }
