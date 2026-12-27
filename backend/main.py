@@ -18,8 +18,14 @@ from pydantic import BaseModel, Field
 from backend.config import Settings, get_settings, read_dotenv_pair, update_dotenv_values
 from backend.cookies import delete_cookies_file, get_cookies_status, save_cookies_file
 from backend.database import Database
+from backend.down_distance import (
+    enrich_play_dd,
+    recalculate_drive_from_play,
+    recompute_all_calculated_dd,
+)
 from backend.exporter import export_plays_csv, export_stats_csv
 from backend.gemini_analyzer import build_team_playbook_context, run_gemini_analysis_job
+from backend.pipeline_status import PipelineTracker
 from backend.seed import ensure_demo_seed
 from backend.stats import compute_coaching_stats
 from backend.video import (
@@ -63,6 +69,14 @@ class PlayCreate(BaseModel):
     jersey_number: str = ""
     notes: str = ""
     status: str = "manual"
+    ai_down: int | None = None
+    ai_distance: int | None = None
+    ai_dd_confidence: str = "none"
+    dd_locked: int = 0
+    penalty_effect: str = ""
+    is_two_pt: int = 0
+    two_pt_result: str = ""
+    score_flag: str = ""
 
 
 class PlayUpdate(BaseModel):
@@ -82,6 +96,14 @@ class PlayUpdate(BaseModel):
     jersey_number: str | None = None
     notes: str | None = None
     status: str | None = None
+    ai_down: int | None = None
+    ai_distance: int | None = None
+    ai_dd_confidence: str | None = None
+    dd_locked: int | None = None
+    penalty_effect: str | None = None
+    is_two_pt: int | None = None
+    two_pt_result: str | None = None
+    score_flag: str | None = None
 
 
 class CookiesPastePayload(BaseModel):
@@ -182,6 +204,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
     app = FastAPI(title="FilmRoom Lite", version="1.0.0", lifespan=lifespan)
     app.state.settings = cfg
     app.state.db = db
+    tracker = PipelineTracker()
+    app.state.pipeline = tracker
     app.state.veo_sync_state = {
         "running": False,
         "mode": "",
@@ -189,6 +213,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         "last_run_at": None,
         "last_result": None,
         "last_error": "",
+        "errors": [],
     }
     app.state.veo_recordings_cache = []
     veo_sync_lock = threading.Lock()
@@ -282,6 +307,16 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 "true" if payload.auto_delete_raw_after_slice else "false",
             )
         return health()
+
+    # ---------- Live Pipeline Status ----------
+
+    @app.get("/api/pipeline/status")
+    def get_pipeline_status() -> dict[str, Any]:
+        return tracker.snapshot()
+
+    @app.post("/api/pipeline/dismiss")
+    def dismiss_pipeline_status() -> dict[str, Any]:
+        return tracker.dismiss()
 
     # ---------- Games ----------
 
@@ -428,20 +463,49 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             raise HTTPException(status_code=400, detail="Raw full-game video file not available on disk.")
 
         plays = db.list_plays(game_id)
+        total_clips = len(plays)
+        tracker.start(
+            job_type="slice_clips",
+            title=game["title"],
+            game_id=game_id,
+            stage="slicing",
+            message=f"Slicing {total_clips} play clip(s) via ffmpeg...",
+            enabled_pills=["proxy_clip", "cleanup"],
+            retry_payload={"action": "slice_clips", "game_id": game_id},
+        )
         sliced = 0
-        for p in plays:
-            out_path = cfg.clips_dir / f"game_{game_id}" / f"play_{p['id']}.mp4"
-            slice_play_clip(vp, p["start_sec"], p["end_sec"], out_path, accurate=True)
-            db.update_play(p["id"], {"clip_path": str(out_path)})
-            sliced += 1
+        try:
+            for idx, p in enumerate(plays, start=1):
+                tracker.update(
+                    stage="slicing",
+                    clips=(idx, total_clips),
+                    progress_pct=5 + int((idx / max(1, total_clips)) * 85),
+                    message=f"Slicing play clip {idx} of {total_clips} ({p['start_sec']:.1f}s–{p['end_sec']:.1f}s)...",
+                )
+                out_path = cfg.clips_dir / f"game_{game_id}" / f"play_{p['id']}.mp4"
+                slice_play_clip(vp, p["start_sec"], p["end_sec"], out_path, accurate=True)
+                db.update_play(p["id"], {"clip_path": str(out_path)})
+                sliced += 1
 
-        auto_del = db.get_setting("auto_delete_raw_after_slice", "false") == "true"
-        raw_deleted = False
-        bytes_freed = 0
-        if auto_del and is_managed_video(vp, cfg.videos_dir):
-            raw_deleted, bytes_freed = delete_raw_video_file(vp, cfg.videos_dir)
-            if raw_deleted:
-                db.update_game(game_id, raw_video_deleted=1)
+            auto_del = db.get_setting("auto_delete_raw_after_slice", "false") == "true"
+            raw_deleted = False
+            bytes_freed = 0
+            tracker.update(
+                stage="cleanup",
+                mark_pill_done="proxy_clip",
+                progress_pct=95,
+                message="Finalizing sliced play clips...",
+            )
+            if auto_del and is_managed_video(vp, cfg.videos_dir):
+                raw_deleted, bytes_freed = delete_raw_video_file(vp, cfg.videos_dir)
+                if raw_deleted:
+                    db.update_game(game_id, raw_video_deleted=1)
+
+            done_msg = f"Sliced {sliced} play clip(s)" + (" & deleted raw MP4." if raw_deleted else ".")
+            tracker.complete(message=done_msg, plays_detected=sliced)
+        except Exception as exc:
+            tracker.fail(str(exc), message=f"Clip slicing failed: {exc}")
+            raise HTTPException(status_code=500, detail=f"Clip slicing failed: {exc}") from exc
 
         return {
             "sliced_count": sliced,
@@ -478,14 +542,46 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
 
         sliced_count = 0
         if slice_clips_first:
-            for p in db.list_plays(game_id):
-                out_path = cfg.clips_dir / f"game_{game_id}" / f"play_{p['id']}.mp4"
-                slice_play_clip(vp, p["start_sec"], p["end_sec"], out_path, accurate=True)
-                db.update_play(p["id"], {"clip_path": str(out_path)})
-                sliced_count += 1
+            plays = db.list_plays(game_id)
+            total_clips = len(plays)
+            tracker.start(
+                job_type="slice_clips",
+                title=game["title"],
+                game_id=game_id,
+                stage="slicing",
+                message=f"Slicing {total_clips} play clip(s) before deleting raw MP4...",
+                enabled_pills=["proxy_clip", "cleanup"],
+                retry_payload={"action": "slice_clips", "game_id": game_id},
+            )
+            try:
+                for idx, p in enumerate(plays, start=1):
+                    tracker.update(
+                        stage="slicing",
+                        clips=(idx, total_clips),
+                        progress_pct=5 + int((idx / max(1, total_clips)) * 85),
+                        message=f"Slicing play clip {idx} of {total_clips}...",
+                    )
+                    out_path = cfg.clips_dir / f"game_{game_id}" / f"play_{p['id']}.mp4"
+                    slice_play_clip(vp, p["start_sec"], p["end_sec"], out_path, accurate=True)
+                    db.update_play(p["id"], {"clip_path": str(out_path)})
+                    sliced_count += 1
+                tracker.update(
+                    stage="cleanup",
+                    mark_pill_done="proxy_clip",
+                    progress_pct=95,
+                    message="Removing raw full-game MP4 to reclaim disk space...",
+                )
+            except Exception as exc:
+                tracker.fail(str(exc), message=f"Clip slicing failed: {exc}")
+                raise HTTPException(status_code=500, detail=f"Clip slicing failed: {exc}") from exc
 
         deleted, bytes_freed = delete_raw_video_file(vp, cfg.videos_dir)
         db.update_game(game_id, raw_video_deleted=1)
+        if slice_clips_first:
+            tracker.complete(
+                message=f"Sliced {sliced_count} clip(s) and removed raw MP4.",
+                plays_detected=sliced_count,
+            )
         return {
             "deleted": deleted,
             "bytes_freed": bytes_freed,
@@ -495,15 +591,22 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
 
     # ---------- Plays ----------
 
+    def _enrich_play_response(play: dict[str, Any]) -> dict[str, Any]:
+        clip_file = (
+            Path(play["clip_path"])
+            if play.get("clip_path")
+            else (cfg.clips_dir / f"game_{play['game_id']}" / f"play_{play['id']}.mp4")
+        )
+        enriched = enrich_play_dd(play)
+        enriched["has_clip"] = clip_file.is_file()
+        return enriched
+
     @app.get("/api/games/{game_id}/plays")
     def list_plays(game_id: int) -> list[dict[str, Any]]:
         if not db.get_game(game_id):
             raise HTTPException(status_code=404, detail="Game not found")
         plays = db.list_plays(game_id)
-        for p in plays:
-            clip_file = Path(p["clip_path"]) if p.get("clip_path") else (cfg.clips_dir / f"game_{game_id}" / f"play_{p['id']}.mp4")
-            p["has_clip"] = clip_file.is_file()
-        return plays
+        return [_enrich_play_response(p) for p in plays]
 
     @app.post("/api/games/{game_id}/plays")
     def create_play(game_id: int, payload: PlayCreate) -> dict[str, Any]:
@@ -511,7 +614,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             raise HTTPException(status_code=404, detail="Game not found")
         created = db.create_play(game_id, payload.model_dump())
         db.renumber_plays(game_id)
-        return db.get_play(created["id"])  # type: ignore[return-value]
+        recompute_all_calculated_dd(db, game_id, update_unlocked_active=False)
+        return _enrich_play_response(db.get_play(created["id"]))  # type: ignore[arg-type]
 
     @app.patch("/api/plays/{play_id}")
     def update_play(play_id: int, payload: PlayUpdate) -> dict[str, Any]:
@@ -524,21 +628,96 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             clip_path = cfg.clips_dir / f"game_{existing['game_id']}" / f"play_{play_id}.mp4"
             clip_path.unlink(missing_ok=True)
             data["clip_path"] = ""
-        updated = db.update_play(play_id, data)
-        if "start_sec" in data:
+
+        # Manual D&D edits lock the play's D&D unless caller explicitly set dd_locked
+        if ("down" in data or "distance" in data) and "dd_locked" not in data:
+            if not data.get("is_two_pt"):
+                data["dd_locked"] = 1
+
+        # Marking a play as a 2-pt conversion try keeps it out of normal Down & Distance
+        if data.get("two_pt_result") in ("Good", "No Good"):
+            data.setdefault("is_two_pt", 1)
+        if data.get("is_two_pt") == 1:
+            data["down"] = None
+            data["distance"] = None
+            data["calculated_down"] = None
+            data["calculated_distance"] = None
+        elif data.get("is_two_pt") == 0 and data.get("two_pt_result") is None:
+            if existing.get("score_flag") == "likely_2pt":
+                data["two_pt_result"] = "not_2pt"
+                data["score_flag"] = ""
+
+        db.update_play(play_id, data)
+        if "start_sec" in data or "play_number" in data:
             db.renumber_plays(existing["game_id"])
-            updated = db.get_play(play_id)
-        return updated  # type: ignore[return-value]
+
+        dd_affecting = {
+            "start_sec",
+            "play_number",
+            "phase",
+            "down",
+            "distance",
+            "yards_gained",
+            "result",
+            "play_type",
+            "formation",
+            "notes",
+            "penalty_effect",
+            "dd_locked",
+            "is_two_pt",
+            "two_pt_result",
+            "score_flag",
+            "ai_down",
+            "ai_distance",
+            "ai_dd_confidence",
+        }
+        if any(k in data for k in dd_affecting):
+            recompute_all_calculated_dd(db, existing["game_id"], update_unlocked_active=False)
+
+        updated = db.get_play(play_id)
+        return _enrich_play_response(updated)  # type: ignore[arg-type]
 
     @app.delete("/api/plays/{play_id}")
     def delete_play(play_id: int) -> dict[str, Any]:
         existing = db.get_play(play_id)
         if not existing:
             raise HTTPException(status_code=404, detail="Play not found")
-        clip_path = cfg.clips_dir / f"game_{existing['game_id']}" / f"play_{play_id}.mp4"
+        game_id = existing["game_id"]
+        clip_path = cfg.clips_dir / f"game_{game_id}" / f"play_{play_id}.mp4"
         clip_path.unlink(missing_ok=True)
         db.delete_play(play_id)
+        recompute_all_calculated_dd(db, game_id, update_unlocked_active=False)
         return {"deleted": True}
+
+    @app.post("/api/plays/{play_id}/recalculate-drive")
+    def recalculate_drive_route(play_id: int) -> dict[str, Any]:
+        existing = db.get_play(play_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Play not found")
+        res = recalculate_drive_from_play(db, existing["game_id"], play_id)
+        res["plays"] = [_enrich_play_response(p) for p in db.list_plays(existing["game_id"])]
+        return res
+
+    @app.post("/api/games/{game_id}/recalculate-dd")
+    def recalculate_game_dd_route(
+        game_id: int,
+        update_active: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        """Retroactively run D&D chaining and sequence-based TD/2-Pt detection on an already-analysed game."""
+        if not db.get_game(game_id):
+            raise HTTPException(status_code=404, detail="Game not found")
+        db.renumber_plays(game_id)
+        enriched_list = recompute_all_calculated_dd(db, game_id, update_unlocked_active=update_active)
+        plays_out = [_enrich_play_response(p) for p in enriched_list]
+        return {
+            "game_id": game_id,
+            "play_count": len(plays_out),
+            "verified_count": sum(1 for p in plays_out if p.get("dd_status") == "verified"),
+            "conflict_count": sum(1 for p in plays_out if p.get("dd_status") == "conflict"),
+            "score_flags_count": sum(1 for p in plays_out if p.get("score_flag")),
+            "two_pt_count": sum(1 for p in plays_out if p.get("is_two_pt")),
+            "plays": plays_out,
+        }
 
     @app.get("/api/plays/{play_id}/clip")
     def get_play_clip(
@@ -591,13 +770,32 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             raise HTTPException(status_code=400, detail="Raw full-game video file is missing on disk.")
 
         job = db.create_analysis_job(game_id, message="Queued for 720p/5fps 15-min proxy Gemini analysis...")
-        background_tasks.add_task(run_gemini_analysis_job, db, cfg, game_id, job["id"], replace_ai)
+        tracker.start(
+            job_type="gemini_analysis",
+            title=game["title"],
+            game_id=game_id,
+            stage="proxying",
+            message="Queued for 720p/5fps 15-min proxy Gemini analysis...",
+            enabled_pills=["proxy_clip", "analyze", "cleanup"],
+            retry_payload={"action": "gemini_analysis", "game_id": game_id, "replace_ai": replace_ai},
+        )
+        background_tasks.add_task(
+            run_gemini_analysis_job,
+            db,
+            cfg,
+            game_id,
+            job["id"],
+            replace_ai,
+            tracker=tracker,
+            manage_tracker_lifecycle=True,
+        )
         return job
 
     @app.get("/api/games/{game_id}/analysis-job")
     def get_latest_job(game_id: int) -> dict[str, Any]:
         job = db.get_latest_analysis_job(game_id)
-        return job or {"status": "idle", "progress_pct": 0, "message": "No AI analysis run yet."}
+        base = job or {"status": "idle", "progress_pct": 0, "message": "No AI analysis run yet.", "error": ""}
+        return {**base, "pipeline": tracker.snapshot()}
 
     # ---------- Stats & CSV Exports ----------
 
@@ -840,17 +1038,52 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 raise HTTPException(status_code=409, detail="A Veo import/sync job is already running.")
             app.state.veo_sync_state["running"] = True
             app.state.veo_sync_state["mode"] = "selective"
-            app.state.veo_sync_state["message"] = (
+            start_msg = (
                 f"Downloading {len(payload.matches)} selected recording(s)"
                 + (" + Gemini AI analysis..." if payload.run_analysis else " (video only)...")
             )
+            app.state.veo_sync_state["message"] = start_msg
             app.state.veo_sync_state["last_error"] = ""
+            app.state.veo_sync_state["errors"] = []
 
         delete_raw = (
             payload.delete_raw_after_slice
             if payload.delete_raw_after_slice is not None
             else (db.get_setting("auto_delete_raw_after_slice", "false") == "true")
         )
+        job_title = (
+            payload.matches[0].title
+            if len(payload.matches) == 1
+            else f"{len(payload.matches)} Veo recordings"
+        )
+        enabled_pills = (
+            ["download", "proxy_clip", "analyze", "cleanup"]
+            if payload.run_analysis
+            else ["download", "cleanup"]
+        )
+        tracker.start(
+            job_type="veo_selective",
+            title=job_title,
+            stage="downloading",
+            message=start_msg,
+            enabled_pills=enabled_pills,
+            retry_payload={
+                "action": "veo_selective",
+                "matches": [m.model_dump() for m in payload.matches],
+                "run_analysis": payload.run_analysis,
+                "delete_raw_after_slice": delete_raw,
+            },
+        )
+
+        def _collect_result_errors(result: dict[str, Any], items_key: str) -> list[str]:
+            errs: list[str] = [str(e).strip() for e in (result.get("errors") or []) if str(e).strip()]
+            for item in result.get(items_key) or []:
+                job = item.get("job") if isinstance(item, dict) else None
+                if isinstance(job, dict) and job.get("status") == "failed" and job.get("error"):
+                    j_err = str(job["error"]).strip()
+                    if j_err and j_err not in errs:
+                        errs.append(j_err)
+            return errs
 
         def _run_selective() -> None:
             try:
@@ -875,19 +1108,38 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                     delete_raw_after_slice=delete_raw,
                     email=creds_email,
                     password=creds_password,
+                    tracker=tracker,
                 )
+                errs = _collect_result_errors(result, "imported")
                 with veo_sync_lock:
                     app.state.veo_sync_state["last_result"] = result
-                    app.state.veo_sync_state["last_error"] = ""
-                    app.state.veo_sync_state["message"] = (
-                        f"Imported {result['imported_count']} recording(s)"
-                        + (f", skipped {result['skipped_count']} already imported" if result["skipped_count"] else "")
-                        + (f" ({len(result['errors'])} error(s))" if result["errors"] else ".")
-                    )
+                    app.state.veo_sync_state["errors"] = errs
+                    if errs:
+                        err_detail = " | ".join(errs)
+                        app.state.veo_sync_state["last_error"] = err_detail
+                        app.state.veo_sync_state["message"] = (
+                            f"Imported {result['imported_count']} recording(s) — Error: {err_detail}"
+                        )
+                        tracker.complete(
+                            message=f"Import failed: {err_detail}",
+                            errors=errs,
+                        )
+                    else:
+                        done_msg = (
+                            f"Imported {result['imported_count']} recording(s)"
+                            + (f", skipped {result['skipped_count']} already imported" if result["skipped_count"] else "")
+                            + "."
+                        )
+                        app.state.veo_sync_state["last_error"] = ""
+                        app.state.veo_sync_state["message"] = done_msg
+                        tracker.complete(message=done_msg)
             except Exception as exc:
+                err_str = str(exc)
                 with veo_sync_lock:
-                    app.state.veo_sync_state["last_error"] = str(exc)
-                    app.state.veo_sync_state["message"] = f"Import failed: {exc}"
+                    app.state.veo_sync_state["last_error"] = err_str
+                    app.state.veo_sync_state["errors"] = [err_str]
+                    app.state.veo_sync_state["message"] = f"Import failed: {err_str}"
+                tracker.fail(err_str, message=f"Import failed: {err_str}")
             finally:
                 with veo_sync_lock:
                     app.state.veo_sync_state["running"] = False
@@ -908,6 +1160,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             "cookies": get_cookies_status(cfg.veo_cookies_path),
             "credentials": get_veo_credentials_status(),
             "club_url": db.get_setting("veo_club_url", cfg.veo_club_url),
+            "pipeline": tracker.snapshot(),
         }
 
     @app.post("/api/veo/sync")
@@ -933,11 +1186,32 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             app.state.veo_sync_state["mode"] = "auto"
             app.state.veo_sync_state["message"] = "Running automatic Veo sync for all new matches..."
             app.state.veo_sync_state["last_error"] = ""
+            app.state.veo_sync_state["errors"] = []
 
         delete_raw = (
             payload.delete_raw_after_slice
             if payload.delete_raw_after_slice is not None
             else (db.get_setting("auto_delete_raw_after_slice", "false") == "true")
+        )
+        enabled_pills = (
+            ["download", "cleanup"]
+            if (payload.dry_run or payload.skip_analyze)
+            else ["download", "proxy_clip", "analyze", "cleanup"]
+        )
+        tracker.start(
+            job_type="veo_auto",
+            title="Veo Auto-Sync",
+            stage="downloading",
+            message="Scanning Veo club recordings for new matches...",
+            enabled_pills=enabled_pills,
+            retry_payload={
+                "action": "veo_auto",
+                "club_url": club_url,
+                "dry_run": payload.dry_run,
+                "limit": payload.limit,
+                "skip_analyze": payload.skip_analyze,
+                "delete_raw_after_slice": delete_raw,
+            },
         )
 
         def _run_sync() -> None:
@@ -955,17 +1229,43 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                     delete_raw_after_slice=delete_raw,
                     email=creds_email,
                     password=creds_password,
+                    tracker=tracker,
                 )
+                errs: list[str] = [str(e).strip() for e in (result.get("errors") or []) if str(e).strip()]
+                for item in result.get("synced") or []:
+                    job = item.get("job") if isinstance(item, dict) else None
+                    if isinstance(job, dict) and job.get("status") == "failed" and job.get("error"):
+                        j_err = str(job["error"]).strip()
+                        if j_err and j_err not in errs:
+                            errs.append(j_err)
                 with veo_sync_lock:
                     app.state.veo_sync_state["last_result"] = result
-                    app.state.veo_sync_state["last_error"] = ""
-                    app.state.veo_sync_state["message"] = (
-                        f"Auto-sync complete: {result.get('synced_count', 0)} synced of {result.get('discovered_count', 0)} found."
-                    )
+                    app.state.veo_sync_state["errors"] = errs
+                    if errs:
+                        err_detail = " | ".join(errs)
+                        app.state.veo_sync_state["last_error"] = err_detail
+                        app.state.veo_sync_state["message"] = (
+                            f"Auto-sync finished ({result.get('synced_count', 0)} synced) — Error: {err_detail}"
+                        )
+                        tracker.complete(
+                            message=f"Auto-sync failed: {err_detail}",
+                            errors=errs,
+                        )
+                    else:
+                        done_msg = (
+                            f"Auto-sync complete: {result.get('synced_count', 0)} synced of "
+                            f"{result.get('discovered_count', 0)} found."
+                        )
+                        app.state.veo_sync_state["last_error"] = ""
+                        app.state.veo_sync_state["message"] = done_msg
+                        tracker.complete(message=done_msg)
             except Exception as exc:
+                err_str = str(exc)
                 with veo_sync_lock:
-                    app.state.veo_sync_state["last_error"] = str(exc)
-                    app.state.veo_sync_state["message"] = f"Sync failed: {exc}"
+                    app.state.veo_sync_state["last_error"] = err_str
+                    app.state.veo_sync_state["errors"] = [err_str]
+                    app.state.veo_sync_state["message"] = f"Sync failed: {err_str}"
+                tracker.fail(err_str, message=f"Sync failed: {err_str}")
             finally:
                 with veo_sync_lock:
                     app.state.veo_sync_state["running"] = False

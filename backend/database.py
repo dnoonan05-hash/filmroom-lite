@@ -37,6 +37,16 @@ CREATE TABLE IF NOT EXISTS plays (
     phase TEXT DEFAULT 'Offense',
     down INTEGER,
     distance INTEGER,
+    calculated_down INTEGER,
+    calculated_distance INTEGER,
+    ai_down INTEGER,
+    ai_distance INTEGER,
+    ai_dd_confidence TEXT NOT NULL DEFAULT 'none',
+    dd_locked INTEGER NOT NULL DEFAULT 0,
+    penalty_effect TEXT NOT NULL DEFAULT '',
+    is_two_pt INTEGER NOT NULL DEFAULT 0,
+    two_pt_result TEXT NOT NULL DEFAULT '',
+    score_flag TEXT NOT NULL DEFAULT '',
     hash TEXT DEFAULT 'M',
     play_type TEXT DEFAULT 'Run',
     formation TEXT DEFAULT 'Shotgun',
@@ -106,6 +116,19 @@ CREATE TABLE IF NOT EXISTS playbook_files (
 );
 """
 
+PLAY_MIGRATION_COLUMNS: list[tuple[str, str]] = [
+    ("calculated_down", "INTEGER"),
+    ("calculated_distance", "INTEGER"),
+    ("ai_down", "INTEGER"),
+    ("ai_distance", "INTEGER"),
+    ("ai_dd_confidence", "TEXT NOT NULL DEFAULT 'none'"),
+    ("dd_locked", "INTEGER NOT NULL DEFAULT 0"),
+    ("penalty_effect", "TEXT NOT NULL DEFAULT ''"),
+    ("is_two_pt", "INTEGER NOT NULL DEFAULT 0"),
+    ("two_pt_result", "TEXT NOT NULL DEFAULT ''"),
+    ("score_flag", "TEXT NOT NULL DEFAULT ''"),
+]
+
 PLAY_EDITABLE_FIELDS = {
     "play_number",
     "start_sec",
@@ -114,6 +137,16 @@ PLAY_EDITABLE_FIELDS = {
     "phase",
     "down",
     "distance",
+    "calculated_down",
+    "calculated_distance",
+    "ai_down",
+    "ai_distance",
+    "ai_dd_confidence",
+    "dd_locked",
+    "penalty_effect",
+    "is_two_pt",
+    "two_pt_result",
+    "score_flag",
     "hash",
     "play_type",
     "formation",
@@ -155,6 +188,12 @@ class Database:
     def init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            existing_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(plays)").fetchall()
+            }
+            for col_name, col_def in PLAY_MIGRATION_COLUMNS:
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE plays ADD COLUMN {col_name} {col_def}")
 
     # ---------- App Settings ----------
 
@@ -332,10 +371,13 @@ class Database:
                 """
                 INSERT INTO plays (
                     game_id, play_number, start_sec, end_sec, quarter, phase,
-                    down, distance, hash, play_type, formation, direction,
+                    down, distance, calculated_down, calculated_distance,
+                    ai_down, ai_distance, ai_dd_confidence, dd_locked, penalty_effect,
+                    is_two_pt, two_pt_result, score_flag,
+                    hash, play_type, formation, direction,
                     result, yards_gained, jersey_number, notes, status,
                     ai_confidence, clip_path, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     game_id,
@@ -346,6 +388,16 @@ class Database:
                     str(data.get("phase") or "Offense"),
                     int(data["down"]) if data.get("down") not in (None, "") else None,
                     int(data["distance"]) if data.get("distance") not in (None, "") else None,
+                    int(data["calculated_down"]) if data.get("calculated_down") not in (None, "") else None,
+                    int(data["calculated_distance"]) if data.get("calculated_distance") not in (None, "") else None,
+                    int(data["ai_down"]) if data.get("ai_down") not in (None, "") else None,
+                    int(data["ai_distance"]) if data.get("ai_distance") not in (None, "") else None,
+                    str(data.get("ai_dd_confidence") or "none").lower(),
+                    1 if data.get("dd_locked") else 0,
+                    str(data.get("penalty_effect") or "").strip().lower(),
+                    1 if data.get("is_two_pt") else 0,
+                    str(data.get("two_pt_result") or "").strip(),
+                    str(data.get("score_flag") or "").strip().lower(),
                     str(data.get("hash") or "M"),
                     str(data.get("play_type") or "Run"),
                     str(data.get("formation") or "Shotgun"),
@@ -375,8 +427,14 @@ class Database:
                 continue
             if k in ("start_sec", "end_sec") and v is not None:
                 updates[k] = round(float(v), 2)
-            elif k in ("down", "distance"):
+            elif k in ("down", "distance", "calculated_down", "calculated_distance", "ai_down", "ai_distance"):
                 updates[k] = int(v) if v not in (None, "") else None
+            elif k in ("dd_locked", "is_two_pt"):
+                updates[k] = 1 if v else 0
+            elif k in ("ai_dd_confidence", "penalty_effect", "score_flag"):
+                updates[k] = str(v or "").strip().lower()
+            elif k == "two_pt_result":
+                updates[k] = str(v or "").strip()
             elif k in ("play_number", "yards_gained") and v is not None:
                 updates[k] = int(v)
             elif k == "ai_confidence":

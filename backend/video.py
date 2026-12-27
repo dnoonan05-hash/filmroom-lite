@@ -181,6 +181,7 @@ def create_proxy_segments(
     height: int = 720,
     fps: int = 5,
     video_bitrate: str = "900k",
+    progress_cb: Any = None,
 ) -> list[ProxySegment]:
     """Create lightweight 720p/5fps (~900kbps) 15-minute proxy segments for Gemini Files API."""
     ensure_ffmpeg_installed()
@@ -190,10 +191,13 @@ def create_proxy_segments(
 
     meta = probe_video(src)
     windows = compute_segment_windows(meta.duration_sec, segment_seconds, overlap_seconds)
+    total_windows = len(windows)
     segments: list[ProxySegment] = []
 
     vf = f"scale=-2:'min(ih,{int(height)})',fps={int(fps)}"
     for idx, (win_start, win_end) in enumerate(windows):
+        if progress_cb:
+            progress_cb(idx + 1, total_windows, win_start, win_end, False)
         seg_dur = max(1.0, win_end - win_start)
         seg_path = out_dir / f"proxy_seg_{idx:03d}.mp4"
         cmd = [
@@ -241,6 +245,8 @@ def create_proxy_segments(
                 size_bytes=seg_path.stat().st_size,
             )
         )
+        if progress_cb:
+            progress_cb(idx + 1, total_windows, win_start, win_end, True)
     return segments
 
 

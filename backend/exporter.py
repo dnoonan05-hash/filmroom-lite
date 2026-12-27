@@ -40,6 +40,9 @@ def export_plays_csv(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
             "Jersey #",
             "Status",
             "AI Confidence",
+            "Score Flag",
+            "2-Pt Try",
+            "2-Pt Result",
             "Notes",
         ]
     )
@@ -64,6 +67,9 @@ def export_plays_csv(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
                 f"#{p['jersey_number']}" if p.get("jersey_number") else "",
                 p.get("status", ""),
                 p.get("ai_confidence") if p.get("ai_confidence") is not None else "",
+                p.get("score_flag", ""),
+                "Yes" if p.get("is_two_pt") else "",
+                p.get("two_pt_result", ""),
                 p.get("notes", ""),
             ]
         )
@@ -97,6 +103,7 @@ def export_stats_csv(
     rp = stats["run_pass_overall"]
     ex = stats["explosive"]
     dc = stats["discipline"]
+    tp = stats.get("two_point_conversions", {})
     w.writerow(["Total Plays", s["total_plays"]])
     w.writerow(["Confirmed Plays", f"{s['confirmed_plays']} ({s['confirmed_pct']}%)"])
     w.writerow(["Scrimmage Plays (Run+Pass)", s["scrimmage_plays"]])
@@ -109,6 +116,13 @@ def export_stats_csv(
     w.writerow(["Sacks", dc["sacks"]])
     w.writerow(["Penalties", f"{dc['penalties']} ({dc['penalty_yards']} yds)"])
     w.writerow(["Touchdowns", dc["touchdowns"]])
+    if tp.get("attempts"):
+        w.writerow(
+            [
+                "2-Pt Conversions (Separate)",
+                f"{tp.get('good', 0)}/{tp.get('attempts', 0)} ({tp.get('conversion_pct', 0.0)}%)",
+            ]
+        )
     w.writerow([])
 
     w.writerow(["RUN / PASS BY DOWN"])

@@ -26,6 +26,10 @@
     veoSelectedIds: new Set(),
     veoRunAnalysisOnImport: true,
     veoSyncPollTimer: null,
+    pipeline: null,
+    pipelinePollTimer: null,
+    pipelineExpanded: false,
+    wasPipelineActive: false,
   };
 
   // DOM helpers
@@ -46,6 +50,25 @@
     if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
     if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
     return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function fmtOrdinal(n) {
+    const num = Number(n);
+    if (!num) return "";
+    return `${num}${["", "st", "nd", "rd", "th"][num] || "th"}`;
+  }
+
+  function fmtDD(down, dist) {
+    if (down == null || down === "") return "—";
+    return `${fmtOrdinal(down)} & ${dist ?? "?"}`;
+  }
+
+  function fmtElapsed(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m ${rem}s`;
   }
 
   function showToast(msg, isError = false) {
@@ -528,7 +551,10 @@
       $("hudSituation").textContent = "Click + Add Play or run Gemini AI";
       return;
     }
-    const dd = play.down ? `${play.down}${["", "st", "nd", "rd", "th"][play.down] || "th"} & ${play.distance ?? "?"}` : play.phase;
+    let dd = play.down ? fmtDD(play.down, play.distance) : play.phase;
+    if (play.is_two_pt || play.score_flag === "likely_2pt") {
+      dd = play.two_pt_result ? `2-Pt (${play.two_pt_result})` : "2-Pt Try";
+    }
     $("hudPlayBadge").textContent = `Play #${play.play_number}`;
     $("hudSituation").textContent = `Q${play.quarter} · ${dd} · Hash ${play.hash} · ${play.formation}`;
     const sm = statusMeta(play.status);
@@ -542,7 +568,10 @@
 
   function renderPlayQueue() {
     const confirmedCount = state.plays.filter((p) => p.status === "confirmed").length;
-    $("queueProgressText").textContent = `${confirmedCount} / ${state.plays.length} confirmed`;
+    const conflictCount = state.plays.filter((p) => p.dd_status === "conflict").length;
+    $("queueProgressText").textContent =
+      `${confirmedCount} / ${state.plays.length} confirmed` +
+      (conflictCount ? ` · ${conflictCount} D&D check` : "");
 
     // Desktop table
     const tbody = $("playQueueBody");
@@ -552,7 +581,25 @@
       tbody.innerHTML = state.plays
         .map((p) => {
           const active = p.id === state.selectedPlayId ? "active-row" : "";
-          const dd = p.down ? `${p.down}&${p.distance ?? "?"}` : "—";
+          let ddHtml = p.down ? `${p.down}&amp;${p.distance ?? "?"}` : "—";
+          if (p.is_two_pt || p.score_flag === "likely_2pt") {
+            const rTag = p.two_pt_result ? ` ${escapeHtml(p.two_pt_result)}` : "";
+            ddHtml = `<span class="dd-mini-flag dd-mini-2pt" style="margin-left:0">2PT${rTag}</span>`;
+          } else if (p.dd_status === "verified") {
+            ddHtml += `<span class="dd-mini-flag dd-mini-verified" title="Verified (Film + Calc)">&#10003;</span>`;
+          } else if (p.dd_status === "conflict") {
+            ddHtml += `<span class="dd-mini-flag dd-mini-conflict" title="Check D&amp;D: Film vs Calc disagree">!</span>`;
+          }
+
+          let resultHtml = escapeHtml(p.result);
+          if (p.score_flag === "likely_td" && p.result !== "TD") {
+            resultHtml += `<span class="dd-mini-flag dd-mini-td" title="Likely TD before PAT/2-Pt + Kickoff">TD?</span>`;
+          } else if (p.score_flag === "pat") {
+            resultHtml += `<span class="dd-mini-flag dd-mini-conflict" title="PAT Kick">PAT</span>`;
+          } else if (p.score_flag === "possible_score") {
+            resultHtml += `<span class="dd-mini-flag dd-mini-td" title="Possible Score (TD / FG / Safety)">Score?</span>`;
+          }
+
           const ydsCls = p.yards_gained > 0 ? "yds-pos" : p.yards_gained < 0 ? "yds-neg" : "";
           const sm = statusMeta(p.status);
           return `
@@ -561,12 +608,12 @@
               <td class="mono">${fmtTime(p.start_sec)}</td>
               <td>Q${escapeHtml(p.quarter)}</td>
               <td>${escapeHtml(p.phase === "Special Teams" ? "ST" : p.phase.slice(0, 3))}</td>
-              <td class="mono">${escapeHtml(dd)}</td>
+              <td class="mono">${ddHtml}</td>
               <td class="mono">${escapeHtml(p.hash)}</td>
               <td>${escapeHtml(p.play_type)}</td>
               <td>${escapeHtml(p.formation)}</td>
               <td>${escapeHtml(p.direction)}</td>
-              <td>${escapeHtml(p.result)}</td>
+              <td>${resultHtml}</td>
               <td class="mono ${ydsCls}">${p.yards_gained > 0 ? "+" : ""}${p.yards_gained}</td>
               <td class="mono">${p.jersey_number ? `#${escapeHtml(p.jersey_number)}` : "—"}</td>
               <td><span class="status-pill ${sm.cls}">${sm.label}</span></td>
@@ -580,14 +627,161 @@
     strip.innerHTML = state.plays
       .map((p) => {
         const sm = statusMeta(p.status);
+        const flagBadge =
+          p.is_two_pt || p.score_flag === "likely_2pt"
+            ? `<span class="dd-mini-flag dd-mini-2pt">2PT</span>`
+            : p.dd_status === "conflict"
+            ? `<span class="dd-mini-flag dd-mini-conflict">!</span>`
+            : "";
         return `
           <button class="mobile-play-chip ${p.id === state.selectedPlayId ? "active" : ""}" data-play-id="${p.id}">
             <span class="dot-mini ${sm.dot}"></span>
             <span>#${p.play_number}</span>
             <span class="muted">${escapeHtml(p.play_type)}</span>
+            ${flagBadge}
           </button>`;
       })
       .join("");
+  }
+
+  function renderDDRedundancyAndScoreBoxes(play) {
+    const ddBox = $("ddRedundancyBox");
+    const sfBox = $("scoreSequenceBox");
+    if (!ddBox || !sfBox) return;
+
+    const isTwoPt = Boolean(play.is_two_pt) || play.score_flag === "likely_2pt";
+    const status = play.dd_status || "none";
+    const hasCalc = play.calculated_down != null && play.calculated_distance != null;
+    const hasAi = play.ai_down != null && play.ai_distance != null && (play.ai_dd_confidence || "none") !== "none";
+    const isPenalty = play.result === "Penalty";
+    const isScrimmage = ["Run", "Pass"].includes(play.play_type) && play.phase !== "Special Teams" && !isTwoPt;
+    const idx = getSelectedPlayIndex();
+    const hasFollowing = idx >= 0 && idx < state.plays.length - 1;
+
+    // 1. Redundant Down & Distance Box
+    if (!isTwoPt && (status === "verified" || status === "conflict" || status === "calc_only" || status === "ai_only" || play.dd_locked || isPenalty)) {
+      ddBox.className = `dd-redundancy-box${status === "verified" ? " dd-verified" : status === "conflict" ? " dd-conflict" : ""}`;
+      const rows = [];
+
+      // Header row with badge & lock indicator
+      let badgeHtml = "";
+      let metaHtml = "";
+      if (status === "verified") {
+        badgeHtml = `<span class="dd-badge dd-badge-verified">&#10003; Verified (Film + Calc)</span>`;
+        metaHtml = `<span class="muted mono">Film &amp; Drive Math agree: ${escapeHtml(fmtDD(play.ai_down, play.ai_distance))}</span>`;
+      } else if (status === "conflict") {
+        badgeHtml = `<span class="dd-badge dd-badge-conflict">&#9888; Check D&amp;D</span>`;
+        metaHtml = `<span class="muted">Film &amp; Drive Math disagree — check for missed play, penalty, or yards</span>`;
+      } else if (status === "calc_only") {
+        badgeHtml = `<span class="dd-badge dd-badge-info">Calc D&amp;D: ${escapeHtml(fmtDD(play.calculated_down, play.calculated_distance))}</span>`;
+        metaHtml = `<span class="muted">Markers obscured on film</span>`;
+      } else if (status === "ai_only") {
+        badgeHtml = `<span class="dd-badge dd-badge-info">Film D&amp;D: ${escapeHtml(fmtDD(play.ai_down, play.ai_distance))}</span>`;
+        metaHtml = `<span class="muted">Confidence: ${escapeHtml(play.ai_dd_confidence || "medium")}</span>`;
+      } else if (play.dd_locked) {
+        badgeHtml = `<span class="dd-badge dd-badge-locked">D&amp;D Locked</span>`;
+      }
+
+      const lockPill = play.dd_locked && status !== "none" ? `<span class="dd-badge dd-badge-locked">Locked</span>` : "";
+      if (badgeHtml || lockPill) {
+        rows.push(`<div class="dd-top-row"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${badgeHtml}${lockPill}</div>${metaHtml}</div>`);
+      }
+
+      // Conflict one-tap choice buttons: Use Film vs Use Calc
+      if (status === "conflict" && hasAi && hasCalc) {
+        const filmLbl = fmtDD(play.ai_down, play.ai_distance);
+        const calcLbl = fmtDD(play.calculated_down, play.calculated_distance);
+        const filmActive = play.down === play.ai_down && play.distance === play.ai_distance ? " active" : "";
+        const calcActive = play.down === play.calculated_down && play.distance === play.calculated_distance ? " active" : "";
+        rows.push(`
+          <div class="dd-actions-row">
+            <button type="button" class="dd-pick-btn${filmActive}" data-use-dd-source="film" data-dd-down="${play.ai_down}" data-dd-dist="${play.ai_distance}">
+              Use Film: ${escapeHtml(filmLbl)} (${escapeHtml(play.ai_dd_confidence)})
+            </button>
+            <button type="button" class="dd-pick-btn${calcActive}" data-use-dd-source="calc" data-dd-down="${play.calculated_down}" data-dd-dist="${play.calculated_distance}">
+              Use Calc: ${escapeHtml(calcLbl)}
+            </button>
+          </div>`);
+      } else if (status === "calc_only" && hasCalc && (play.down !== play.calculated_down || play.distance !== play.calculated_distance)) {
+        rows.push(`
+          <div class="dd-actions-row">
+            <button type="button" class="dd-pick-btn" data-use-dd-source="calc" data-dd-down="${play.calculated_down}" data-dd-dist="${play.calculated_distance}">
+              Use Calc: ${escapeHtml(fmtDD(play.calculated_down, play.calculated_distance))}
+            </button>
+          </div>`);
+      }
+
+      // One-tap Penalty Effect buttons when Result === Penalty
+      if (isPenalty) {
+        const curEff = play.penalty_effect || "repeat_down";
+        rows.push(`
+          <div class="dd-actions-row">
+            <span class="muted" style="font-size:11.5px;font-weight:600">Penalty D&amp;D:</span>
+            <button type="button" class="dd-pick-btn ${curEff === "repeat_down" ? "active" : ""}" data-penalty-effect="repeat_down">Repeat Down</button>
+            <button type="button" class="dd-pick-btn ${curEff === "auto_first" ? "active" : ""}" data-penalty-effect="auto_first">Auto 1st</button>
+            <button type="button" class="dd-pick-btn ${curEff === "loss_of_down" ? "active" : ""}" data-penalty-effect="loss_of_down">Loss of Down</button>
+          </div>`);
+      }
+
+      // One-tap Recalculate following drive plays button (shown when locked or after D&D/penalty edits)
+      if ((play.dd_locked || isPenalty || isScrimmage) && hasFollowing) {
+        rows.push(`
+          <div class="dd-actions-row">
+            <button type="button" id="btnRecalcDrive" class="btn btn-secondary btn-xs" data-recalc-drive="1">
+              &#8635; Recalculate following drive plays
+            </button>
+            ${play.dd_locked ? `<button type="button" class="btn btn-ghost btn-xs" data-unlock-dd="1">Unlock D&amp;D</button>` : ""}
+          </div>`);
+      }
+
+      ddBox.innerHTML = rows.join("");
+    } else {
+      ddBox.className = "dd-redundancy-box hidden";
+      ddBox.innerHTML = "";
+    }
+
+    // 2. Sequence-Based Score & 2-Pt Conversion Box
+    const sf = play.score_flag || "";
+    if (isTwoPt || sf) {
+      const boxCls = isTwoPt ? "sf-likely_2pt" : `sf-${sf}`;
+      sfBox.className = `score-sequence-box ${boxCls}`;
+      if (isTwoPt) {
+        const resVal = play.two_pt_result || "";
+        sfBox.innerHTML = `
+          <div class="dd-top-row">
+            <span class="dd-badge dd-badge-info">Likely 2-Pt Conversion</span>
+            <span class="muted" style="font-size:11.5px">Kept out of normal D&amp;D &amp; separate from regular drive stats</span>
+          </div>
+          <div class="dd-actions-row">
+            <button type="button" class="dd-pick-btn ${resVal === "Good" ? "active" : ""}" data-two-pt-result="Good">&#10003; Good</button>
+            <button type="button" class="dd-pick-btn ${resVal === "No Good" ? "bad-active" : ""}" data-two-pt-result="No Good">&#10005; No Good</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-two-pt-clear="1">Not 2-Pt</button>
+          </div>`;
+      } else if (sf === "likely_td") {
+        sfBox.innerHTML = `
+          <div class="dd-top-row">
+            <span class="dd-badge dd-badge-verified">Likely TD</span>
+            <span class="muted" style="font-size:11.5px">Detected before PAT / 2-Pt + Kickoff sequence</span>
+          </div>
+          ${play.result !== "TD" ? `<div class="dd-actions-row"><button type="button" class="dd-pick-btn" data-mark-td="1">Set Result: TD</button></div>` : ""}`;
+      } else if (sf === "pat") {
+        sfBox.innerHTML = `
+          <div class="dd-top-row">
+            <span class="dd-badge dd-badge-conflict">PAT</span>
+            <span class="muted" style="font-size:11.5px">Extra-point kick before Kickoff · drive resets to 1st &amp; 10 after Kickoff</span>
+          </div>`;
+      } else if (sf === "possible_score") {
+        sfBox.innerHTML = `
+          <div class="dd-top-row">
+            <span class="dd-badge dd-badge-verified">Possible Score (TD / FG / Safety)</span>
+            <span class="muted" style="font-size:11.5px">Scrimmage play followed directly by Kickoff</span>
+          </div>
+          ${play.result !== "TD" ? `<div class="dd-actions-row"><button type="button" class="dd-pick-btn" data-mark-td="1">Set Result: TD</button></div>` : ""}`;
+      }
+    } else {
+      sfBox.className = "score-sequence-box hidden";
+      sfBox.innerHTML = "";
+    }
   }
 
   function renderTagger() {
@@ -595,6 +789,8 @@
     if (!play) {
       $("taggerPlayHeading").textContent = "No Play Selected";
       $("taggerConfidence").textContent = "";
+      if ($("ddRedundancyBox")) $("ddRedundancyBox").classList.add("hidden");
+      if ($("scoreSequenceBox")) $("scoreSequenceBox").classList.add("hidden");
       return;
     }
 
@@ -622,6 +818,8 @@
     $("inpFormation").value = play.formation || "";
     $("inpNotes").value = play.notes || "";
 
+    renderDDRedundancyAndScoreBoxes(play);
+
     // Quick jersey chips combining Team Roster + jerseys tagged in this game
     const rosterList = state.teamBundle?.roster || [];
     const rosterByNum = {};
@@ -647,6 +845,22 @@
 
   // ==================== PLAY MUTATIONS ====================
 
+  const DD_RELOAD_KEYS = new Set([
+    "start_sec",
+    "phase",
+    "down",
+    "distance",
+    "yards_gained",
+    "result",
+    "play_type",
+    "formation",
+    "penalty_effect",
+    "dd_locked",
+    "is_two_pt",
+    "two_pt_result",
+    "score_flag",
+  ]);
+
   async function patchActivePlay(patch, quiet = true) {
     const play = getSelectedPlay();
     if (!play) return null;
@@ -656,13 +870,13 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-      const idx = state.plays.findIndex((p) => p.id === updated.id);
-      if (idx >= 0) {
-        state.plays[idx] = { ...state.plays[idx], ...updated };
-      }
-      // If timestamps changed, reload list order
-      if ("start_sec" in patch) {
+      if (Object.keys(patch).some((k) => DD_RELOAD_KEYS.has(k))) {
         state.plays = await api(`/api/games/${state.activeGameId}/plays`);
+      } else {
+        const idx = state.plays.findIndex((p) => p.id === updated.id);
+        if (idx >= 0) {
+          state.plays[idx] = { ...state.plays[idx], ...updated };
+        }
       }
       renderPlayQueue();
       renderTagger();
@@ -672,6 +886,47 @@
     } catch (err) {
       showToast(err.message, true);
       return null;
+    }
+  }
+
+  async function recalculateDriveFromCurrentPlay() {
+    const play = getSelectedPlay();
+    if (!play) return;
+    try {
+      const res = await api(`/api/plays/${play.id}/recalculate-drive`, { method: "POST" });
+      state.plays = res.plays || (await api(`/api/games/${state.activeGameId}/plays`));
+      renderPlayQueue();
+      renderTagger();
+      const reasonLabels = {
+        drive_ended: "stopped at drive end",
+        locked_play: "stopped at next manually locked play",
+        phase_changed: "stopped at phase change",
+        end_of_game: "reached end of game",
+      };
+      const why = reasonLabels[res.stopped_reason] ? ` (${reasonLabels[res.stopped_reason]})` : "";
+      showToast(`Recalculated ${res.updated_count} following play(s)${why}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function recalculateGameDDAndScoreFlags() {
+    if (!state.activeGameId) return;
+    const btns = [$("btnRecalcGameDD"), $("btnRecalcGameDDMobile")].filter(Boolean);
+    btns.forEach((b) => (b.disabled = true));
+    try {
+      const res = await api(`/api/games/${state.activeGameId}/recalculate-dd`, { method: "POST" });
+      state.plays = res.plays || [];
+      renderPlayQueue();
+      renderTagger();
+      if (state.activeView === "stats") loadStats();
+      showToast(
+        `Recalculated D&D & Score Flags: ${res.verified_count} verified · ${res.conflict_count} to check · ${res.score_flags_count} score/2-pt flag(s)`
+      );
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btns.forEach((b) => (b.disabled = false));
     }
   }
 
@@ -972,6 +1227,287 @@
     importBtn.textContent = `Download & Import Selected (${selCount})`;
   }
 
+  // ==================== LIVE FILM PROCESSING PIPELINE TRACKER ====================
+
+  const PIPELINE_STAGE_LABELS = {
+    idle: "Idle",
+    downloading: "Downloading",
+    importing: "Importing / Probing",
+    proxying: "Building 15-min Proxies",
+    analyzing: "Uploading & Analysing",
+    slicing: "Slicing Clips",
+    cleanup: "Cleanup",
+    completed: "Completed",
+    failed: "Failed",
+  };
+
+  function renderStepPillsHtml(steps) {
+    const list = steps && steps.length
+      ? steps
+      : [
+          { id: "download", label: "Download", status: "pending" },
+          { id: "proxy_clip", label: "Proxy / Clip", status: "pending" },
+          { id: "analyze", label: "AI Analyse", status: "pending" },
+          { id: "cleanup", label: "Cleanup", status: "pending" },
+        ];
+    return list
+      .map((s, idx) => {
+        const icon =
+          s.status === "done"
+            ? "&#10003;"
+            : s.status === "failed"
+            ? "&#10005;"
+            : s.status === "active"
+            ? "&#9679;"
+            : "&#9675;";
+        const arrow = idx < list.length - 1 ? `<span class="pipeline-step-arrow">&#8594;</span>` : "";
+        return `<span class="pipeline-step-pill ${escapeHtml(s.status)}">${icon} ${escapeHtml(s.label)}</span>${arrow}`;
+      })
+      .join("");
+  }
+
+  function renderPipelineTracker(p) {
+    state.pipeline = p;
+    const bar = $("globalPipelineBar");
+    const card = $("pipelineTrackerCard");
+    if (!p) return;
+
+    const stageText = PIPELINE_STAGE_LABELS[p.stage] || p.stage || "Idle";
+    const elapsedText = fmtElapsed(p.elapsed_sec || 0);
+    const pct = Math.max(0, Math.min(100, Number(p.progress_pct) || 0));
+    const dl = p.download || {};
+    const seg = p.segments || {};
+    const clips = p.clips || {};
+    const exactError = (p.errors && p.errors.length ? p.errors.join("\n") : p.error) || "";
+    const canRetry = !p.active && p.state === "failed" && Boolean(p.retry_payload);
+    const canDismiss = !p.active && p.state !== "idle";
+
+    // Build compact counters summary
+    const counterParts = [];
+    if (dl.bytes_downloaded > 0) {
+      const dlStr = dl.total_bytes > 0
+        ? `${fmtBytes(dl.bytes_downloaded)} / ${fmtBytes(dl.total_bytes)} (${dl.pct || 0}%)`
+        : fmtBytes(dl.bytes_downloaded);
+      const spd = dl.speed_bps > 0 ? ` · ${fmtBytes(dl.speed_bps)}/s` : "";
+      counterParts.push(`${dlStr}${spd}`);
+    }
+    if (seg.total > 0) counterParts.push(`Seg ${seg.current}/${seg.total}`);
+    if (clips.total > 0) counterParts.push(`Clip ${clips.current}/${clips.total}`);
+    if (p.plays_detected > 0) counterParts.push(`${p.plays_detected} plays`);
+    const countersStr = counterParts.join(" · ");
+
+    const stepsHtml = renderStepPillsHtml(p.steps);
+
+    // 1. Global persistent status bar (visible across all tabs when active or un-dismissed completed/failed)
+    if (bar) {
+      const showBar = p.state !== "idle" && !p.dismissed;
+      bar.classList.toggle("hidden", !showBar);
+      if (showBar) {
+        bar.className = `pipeline-bar state-${p.state}`;
+        $("globalPipelineDot").className = `pipeline-dot ${p.state}`;
+        $("globalPipelineTitle").textContent = p.title || "Film Processing";
+        $("globalPipelineStage").textContent = stageText;
+        $("globalPipelineElapsed").textContent = elapsedText;
+        $("globalPipelineMsg").textContent = p.message || stageText;
+        $("globalPipelineCounters").textContent = countersStr;
+        $("globalPipelinePct").textContent = `${pct}%`;
+        const fill = $("globalPipelineFill");
+        fill.style.width = `${pct}%`;
+        fill.className = `pipeline-progress-fill ${p.state}`;
+
+        $("btnGlobalPipelineRetry").classList.toggle("hidden", !canRetry);
+        $("btnGlobalPipelineDismiss").classList.toggle("hidden", !canDismiss);
+
+        const expanded = state.pipelineExpanded || p.state === "failed";
+        $("globalPipelineDetails").classList.toggle("hidden", !expanded);
+        $("btnGlobalPipelineExpand").setAttribute("aria-expanded", String(expanded));
+        $("btnGlobalPipelineExpand").textContent = expanded ? "Hide" : "Details";
+        $("globalPipelineSteps").innerHTML = stepsHtml;
+
+        const metaBits = [];
+        if (dl.filename) metaBits.push(`File: ${dl.filename}`);
+        if (dl.bytes_downloaded > 0) {
+          metaBits.push(
+            `Download: ${fmtBytes(dl.bytes_downloaded)}` +
+              (dl.total_bytes > 0 ? ` / ${fmtBytes(dl.total_bytes)} (${dl.pct || 0}%)` : "") +
+              (dl.speed_bps > 0 ? ` @ ${fmtBytes(dl.speed_bps)}/s` : "")
+          );
+        }
+        if (seg.total > 0) metaBits.push(`Proxy / AI Segments: ${seg.current} of ${seg.total}`);
+        if (clips.total > 0) metaBits.push(`Sliced Clips: ${clips.current} of ${clips.total}`);
+        if (p.plays_detected > 0) metaBits.push(`Plays Detected: ${p.plays_detected}`);
+        metaBits.push(`Elapsed: ${elapsedText}`);
+        $("globalPipelineMeta").innerHTML = metaBits.map((m) => `<span>${escapeHtml(m)}</span>`).join("");
+
+        const errBox = $("globalPipelineError");
+        if (exactError) {
+          errBox.classList.remove("hidden");
+          errBox.innerHTML = `<strong>Error details:</strong> ${escapeHtml(exactError).replace(/\n/g, "<br/>")}`;
+        } else {
+          errBox.classList.add("hidden");
+          errBox.textContent = "";
+        }
+      }
+    }
+
+    // 2. Detailed Pipeline Tracker Card inside Import & Sync
+    if (card) {
+      $("cardPipelineDot").className = `pipeline-dot ${p.state}`;
+      $("cardPipelineTitle").textContent = p.title ? `Film Processing — ${p.title}` : "Film Processing Pipeline";
+      $("cardPipelineSub").textContent = p.state === "idle"
+        ? "Live status across Download, Proxy / Clip, Gemini AI Analyse, and Cleanup"
+        : `Stage: ${stageText}`;
+      const stBadge = $("cardPipelineStateBadge");
+      stBadge.textContent = p.state === "running" ? stageText : p.state.charAt(0).toUpperCase() + p.state.slice(1);
+      stBadge.className = `status-pill ${
+        p.state === "completed" ? "status-confirmed" : p.state === "failed" ? "status-ai" : "status-manual"
+      }`;
+      $("cardPipelineElapsed").textContent = elapsedText;
+      $("btnCardPipelineRetry").classList.toggle("hidden", !canRetry);
+      $("btnCardPipelineDismiss").classList.toggle("hidden", !canDismiss);
+
+      $("cardPipelineSteps").innerHTML = stepsHtml;
+      $("cardPipelineMsg").textContent =
+        p.message || "Idle — start a Veo import, Gemini AI analysis, or ffmpeg clip slice to track live progress here.";
+      $("cardPipelinePct").textContent = `${pct}%`;
+      const cFill = $("cardPipelineFill");
+      cFill.style.width = `${pct}%`;
+      cFill.className = `pipeline-progress-fill ${p.state}`;
+
+      const dlCellVal = dl.bytes_downloaded > 0
+        ? `${fmtBytes(dl.bytes_downloaded)}${dl.total_bytes > 0 ? ` / ${fmtBytes(dl.total_bytes)}` : ""}${dl.speed_bps > 0 ? ` · ${fmtBytes(dl.speed_bps)}/s` : ""}`
+        : dl.filename || "—";
+      const segClipVal = clips.total > 0
+        ? `Clip ${clips.current} / ${clips.total}`
+        : seg.total > 0
+        ? `Segment ${seg.current} / ${seg.total}`
+        : "—";
+
+      $("cardPipelineStats").innerHTML = `
+        <div class="pipeline-stat-cell">
+          <div class="pipeline-stat-label">Download</div>
+          <div class="pipeline-stat-val mono" title="${escapeHtml(dl.filename || "")}">${escapeHtml(dlCellVal)}</div>
+        </div>
+        <div class="pipeline-stat-cell">
+          <div class="pipeline-stat-label">Segments / Clips</div>
+          <div class="pipeline-stat-val mono">${escapeHtml(segClipVal)}</div>
+        </div>
+        <div class="pipeline-stat-cell">
+          <div class="pipeline-stat-label">Plays Detected</div>
+          <div class="pipeline-stat-val mono">${p.plays_detected || 0}</div>
+        </div>
+        <div class="pipeline-stat-cell">
+          <div class="pipeline-stat-label">Elapsed / Stage</div>
+          <div class="pipeline-stat-val mono">${escapeHtml(elapsedText)} · ${escapeHtml(stageText)}</div>
+        </div>`;
+
+      const cErr = $("cardPipelineError");
+      if (exactError) {
+        cErr.classList.remove("hidden");
+        cErr.innerHTML = `<strong>Exact Error:</strong> ${escapeHtml(exactError).replace(/\n/g, "<br/>")}`;
+      } else {
+        cErr.classList.add("hidden");
+        cErr.textContent = "";
+      }
+    }
+  }
+
+  function stopPipelinePolling() {
+    if (state.pipelinePollTimer) {
+      clearInterval(state.pipelinePollTimer);
+      state.pipelinePollTimer = null;
+    }
+  }
+
+  function startPipelinePolling() {
+    if (state.pipelinePollTimer) return;
+    state.pipelinePollTimer = setInterval(pollPipelineStatusOnce, 2000);
+  }
+
+  async function pollPipelineStatusOnce() {
+    try {
+      const p = await api("/api/pipeline/status");
+      const prevActive = state.wasPipelineActive;
+      state.wasPipelineActive = Boolean(p.active);
+      renderPipelineTracker(p);
+
+      if (p.active) {
+        startPipelinePolling();
+      } else {
+        stopPipelinePolling();
+        if (prevActive) {
+          await loadGames(p.game_id || state.activeGameId);
+          await loadHealthAndAutomation();
+          await loadCachedVeoRecordings();
+          if (p.state === "failed") {
+            showToast(p.error || p.message || "Film processing failed", true);
+          } else if (p.state === "completed") {
+            showToast(p.message || "Film processing complete");
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function dismissPipelineStatus() {
+    try {
+      const p = await api("/api/pipeline/dismiss", { method: "POST" });
+      state.pipelineExpanded = false;
+      renderPipelineTracker(p);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function retryPipelineJob() {
+    const rp = state.pipeline?.retry_payload;
+    if (!rp || !rp.action) {
+      showToast("No retryable job details available", true);
+      return;
+    }
+    try {
+      if (rp.action === "veo_selective") {
+        await api("/api/veo/import-selected", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            matches: rp.matches,
+            run_analysis: rp.run_analysis,
+            delete_raw_after_slice: rp.delete_raw_after_slice,
+          }),
+        });
+        showToast("Retrying Veo selective import...");
+        startVeoSyncPolling();
+      } else if (rp.action === "veo_auto") {
+        await api("/api/veo/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            club_url: rp.club_url,
+            dry_run: rp.dry_run,
+            limit: rp.limit,
+            skip_analyze: rp.skip_analyze,
+            delete_raw_after_slice: rp.delete_raw_after_slice,
+          }),
+        });
+        showToast("Retrying Veo auto-sync...");
+        startVeoSyncPolling();
+      } else if (rp.action === "gemini_analysis" && rp.game_id) {
+        await api(`/api/games/${rp.game_id}/analyze?replace_ai=${rp.replace_ai !== false}`, { method: "POST" });
+        showToast("Retrying Gemini AI analysis...");
+        startJobPolling();
+      } else if (rp.action === "slice_clips" && rp.game_id) {
+        showToast("Retrying ffmpeg clip slicing...");
+        await api(`/api/games/${rp.game_id}/slice-all`, { method: "POST" });
+        await loadGames(rp.game_id);
+        await loadHealthAndAutomation();
+      }
+      await pollPipelineStatusOnce();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   async function importSelectedVeo() {
     const selected = state.veoRecordings.filter((r) => state.veoSelectedIds.has(r.external_id) && !r.already_imported);
     if (!selected.length) {
@@ -996,6 +1532,8 @@
       const modeLabel = state.veoRunAnalysisOnImport ? "+ Gemini AI analysis" : "(video only)";
       $("veoSyncOutput").textContent = `Downloading ${selected.length} selected recording(s) ${modeLabel}...`;
       showToast(`Started importing ${selected.length} Veo recording(s)`);
+      state.wasPipelineActive = true;
+      await pollPipelineStatusOnce();
       startVeoSyncPolling();
     } catch (err) {
       $("veoSyncOutput").textContent = err.message;
@@ -1005,9 +1543,11 @@
 
   function startVeoSyncPolling() {
     clearInterval(state.veoSyncPollTimer);
+    startPipelinePolling();
     state.veoSyncPollTimer = setInterval(async () => {
       try {
         const st = await api("/api/veo/sync/status");
+        if (st.pipeline) renderPipelineTracker(st.pipeline);
         const msg = st.last_error || st.message || (st.running ? "Running Veo import..." : "");
         $("veoSyncOutput").textContent = msg;
         $("veoAutoSyncOutput").textContent = msg;
@@ -1016,6 +1556,7 @@
           await loadGames();
           await loadHealthAndAutomation();
           await loadCachedVeoRecordings();
+          await pollPipelineStatusOnce();
           if (st.last_error) {
             showToast(st.last_error, true);
           } else if (st.message) {
@@ -1032,6 +1573,8 @@
       const job = await api(`/api/games/${state.activeGameId}/analyze`, { method: "POST" });
       showToast("Started Gemini 720p/5fps proxy analysis...");
       updateAnalysisBanner(job);
+      state.wasPipelineActive = true;
+      await pollPipelineStatusOnce();
       startJobPolling();
     } catch (err) {
       showToast(err.message, true);
@@ -1045,7 +1588,8 @@
       banner.classList.add("hidden");
       return;
     }
-    statusText.textContent = `[${job.status}] ${job.message || ""}`;
+    if (job.pipeline) renderPipelineTracker(job.pipeline);
+    statusText.textContent = `[${job.status}] ${job.error || job.message || ""}`;
     if (["queued", "chunking", "uploading", "analyzing"].includes(job.status)) {
       banner.classList.remove("hidden");
       $("analysisBannerText").textContent = job.message || "Analyzing film...";
@@ -1369,6 +1913,7 @@
     $("btnSliceAllClips").addEventListener("click", async () => {
       if (!state.activeGameId) return;
       $("btnSliceAllClips").disabled = true;
+      startPipelinePolling();
       try {
         const res = await api(`/api/games/${state.activeGameId}/slice-all`, { method: "POST" });
         showToast(
@@ -1382,6 +1927,7 @@
         showToast(err.message, true);
       } finally {
         $("btnSliceAllClips").disabled = false;
+        await pollPipelineStatusOnce();
       }
     });
 
@@ -1393,6 +1939,7 @@
         confirmLabel: "Slice & Delete Raw",
       });
       if (!ok) return;
+      startPipelinePolling();
       try {
         const res = await api(`/api/games/${state.activeGameId}/raw-video?slice_clips_first=true`, {
           method: "DELETE",
@@ -1402,6 +1949,8 @@
         await loadHealthAndAutomation();
       } catch (err) {
         showToast(err.message, true);
+      } finally {
+        await pollPipelineStatusOnce();
       }
     });
 
@@ -1617,6 +2166,8 @@
         });
         $("veoAutoSyncOutput").textContent = "Automatic Veo sync started in background...";
         showToast("Started automatic Veo sync");
+        state.wasPipelineActive = true;
+        await pollPipelineStatusOnce();
         startVeoSyncPolling();
       } catch (err) {
         $("veoAutoSyncOutput").textContent = err.message;
@@ -1822,6 +2373,71 @@
         patchActivePlay({ hash: "R" });
       }
     });
+
+    // Redundant D&D & Penalty Effect controls
+    $("ddRedundancyBox").addEventListener("click", async (e) => {
+      const pickBtn = e.target.closest("[data-use-dd-source]");
+      if (pickBtn) {
+        const down = Number(pickBtn.dataset.ddDown);
+        const distance = Number(pickBtn.dataset.ddDist);
+        const src = pickBtn.dataset.useDdSource === "film" ? "Film" : "Calc";
+        await patchActivePlay({ down, distance, dd_locked: 1 }, true);
+        showToast(`Applied ${src} D&D: ${fmtDD(down, distance)} (locked)`);
+        return;
+      }
+      const penBtn = e.target.closest("[data-penalty-effect]");
+      if (penBtn) {
+        const eff = penBtn.dataset.penaltyEffect;
+        await patchActivePlay({ penalty_effect: eff }, true);
+        showToast(`Penalty effect set: ${penBtn.textContent.trim()}`);
+        return;
+      }
+      if (e.target.closest("[data-recalc-drive]")) {
+        await recalculateDriveFromCurrentPlay();
+        return;
+      }
+      if (e.target.closest("[data-unlock-dd]")) {
+        await patchActivePlay({ dd_locked: 0 }, true);
+        showToast("D&D unlocked for this play");
+      }
+    });
+
+    // Sequence-Based Score & 2-Pt Conversion controls
+    $("scoreSequenceBox").addEventListener("click", async (e) => {
+      const twoPtBtn = e.target.closest("[data-two-pt-result]");
+      if (twoPtBtn) {
+        const res = twoPtBtn.dataset.twoPtResult;
+        await patchActivePlay(
+          { is_two_pt: 1, two_pt_result: res, down: null, distance: null, status: "confirmed" },
+          true
+        );
+        showToast(`2-Pt Conversion marked: ${res}`);
+        return;
+      }
+      if (e.target.closest("[data-two-pt-clear]")) {
+        await patchActivePlay({ is_two_pt: 0, two_pt_result: "not_2pt", score_flag: "" }, true);
+        showToast("Cleared 2-Pt flag for this play");
+        return;
+      }
+      if (e.target.closest("[data-mark-td]")) {
+        await patchActivePlay({ result: "TD" }, true);
+        showToast("Play result updated to TD");
+      }
+    });
+
+    // Retroactive Recalculate D&D & Score Flags buttons (Desktop + Mobile)
+    $("btnRecalcGameDD").addEventListener("click", recalculateGameDDAndScoreFlags);
+    $("btnRecalcGameDDMobile").addEventListener("click", recalculateGameDDAndScoreFlags);
+
+    // Live Pipeline Tracker controls
+    $("btnGlobalPipelineExpand").addEventListener("click", () => {
+      state.pipelineExpanded = !state.pipelineExpanded;
+      if (state.pipeline) renderPipelineTracker(state.pipeline);
+    });
+    $("btnGlobalPipelineDismiss").addEventListener("click", dismissPipelineStatus);
+    $("btnCardPipelineDismiss").addEventListener("click", dismissPipelineStatus);
+    $("btnGlobalPipelineRetry").addEventListener("click", retryPipelineJob);
+    $("btnCardPipelineRetry").addEventListener("click", retryPipelineJob);
   }
 
   // ==================== INIT ====================
@@ -1829,7 +2445,7 @@
   async function init() {
     bindEvents();
     try {
-      await Promise.all([loadHealthAndAutomation(), loadTeamProfile()]);
+      await Promise.all([loadHealthAndAutomation(), loadTeamProfile(), pollPipelineStatusOnce()]);
       await loadGames();
     } catch (err) {
       showToast(`Failed to initialize: ${err.message}`, true);

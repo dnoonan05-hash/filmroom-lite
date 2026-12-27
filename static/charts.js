@@ -48,6 +48,15 @@ window.FilmRoomCharts = (function () {
       },
     ];
 
+    const tp = stats.two_point_conversions;
+    if (tp && tp.attempts > 0) {
+      cards.push({
+        label: "2-Pt Conversions",
+        val: `${tp.good}/${tp.attempts} (${tp.conversion_pct}%)`,
+        sub: `${tp.good} Good · ${tp.no_good} No Good${tp.unconfirmed ? ` · ${tp.unconfirmed} Unconfirmed` : ""} (separate)`,
+      });
+    }
+
     container.innerHTML = cards
       .map(
         (c) => `

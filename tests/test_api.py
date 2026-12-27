@@ -715,7 +715,7 @@ def test_veo_download_interception_ranking_and_debug_dump(tmp_path: Path, monkey
 
     streamed = {}
 
-    def fake_stream(page, video_url, tmp_p, target_p):
+    def fake_stream(page, video_url, tmp_p, target_p, progress_cb=None):
         streamed["url"] = video_url
         target_p.write_bytes(b"fake-mp4-data")
         return target_p
@@ -738,6 +738,308 @@ def test_veo_download_interception_ranking_and_debug_dump(tmp_path: Path, monkey
     assert "Share | testid=share-btn" in err_msg
     assert "More options | aria=More options" in err_msg
     assert "supersecret" not in err_msg
+
+
+def test_pipeline_tracker_stages_exact_errors_and_dismiss(client, monkeypatch):
+    import scripts.veo_sync as veo_sync_mod
+    from backend.pipeline_status import PipelineTracker
+
+    c, app, settings = client
+    game_id = c.get("/api/games").json()[0]["id"]
+
+    # 1. Unit check PipelineTracker lifecycle across all stages + dismiss
+    pt = PipelineTracker()
+    assert pt.snapshot()["state"] == "idle"
+    pt.start("veo_selective", "Round 4 vs Sharks", stage="downloading", enabled_pills=["download", "proxy_clip", "analyze", "cleanup"])
+    pt.update(
+        stage="downloading",
+        progress_pct=20,
+        download={"filename": "round4.mp4", "bytes_downloaded": 5_000_000, "total_bytes": 10_000_000, "speed_bps": 2_500_000, "pct": 50},
+    )
+    snap = pt.snapshot()
+    assert snap["active"] is True
+    assert snap["download"]["filename"] == "round4.mp4"
+    assert snap["download"]["pct"] == 50
+    assert snap["steps"][0]["status"] == "active"
+
+    pt.update(stage="proxying", segments=(1, 3), progress_pct=45)
+    assert pt.snapshot()["steps"][0]["status"] == "done"
+    assert pt.snapshot()["steps"][1]["status"] == "active"
+    assert pt.snapshot()["segments"] == {"current": 1, "total": 3}
+
+    pt.update(stage="analyzing", segments=(2, 3), plays_detected=14, progress_pct=75)
+    assert pt.snapshot()["plays_detected"] == 14
+    pt.complete(message="Done", plays_detected=22)
+    done_snap = pt.snapshot()
+    assert done_snap["state"] == "completed"
+    assert done_snap["progress_pct"] == 100
+    assert all(s["status"] == "done" for s in done_snap["steps"])
+    assert pt.dismiss()["dismissed"] is True
+
+    # 2. Live clip slicing updates /api/pipeline/status & /api/games/{id}/analysis-job
+    s_res = c.post(f"/api/games/{game_id}/slice-all")
+    assert s_res.status_code == 200
+    p_stat = c.get("/api/pipeline/status").json()
+    assert p_stat["state"] == "completed"
+    assert p_stat["clips"]["total"] == 10
+    assert p_stat["clips"]["current"] == 10
+    job_stat = c.get(f"/api/games/{game_id}/analysis-job").json()
+    assert "pipeline" in job_stat
+    assert job_stat["pipeline"]["state"] == "completed"
+
+    # Dismiss endpoint marks completed status dismissed
+    d_stat = c.post("/api/pipeline/dismiss").json()
+    assert d_stat["dismissed"] is True
+
+    # 3. Exact error string surfaced (never hidden behind silent "1 error(s)") in /api/veo/sync/status & /api/pipeline/status
+    settings.veo_cookies_path.write_text(json.dumps({"cookies": [{"name": "sid", "value": "x", "domain": ".veo.co", "path": "/"}]}))
+    exact_err = "Could not locate a downloadable MP4 link on Veo page https://app.veo.co/matches/m1/ (HTTP 403)"
+
+    def fake_import_selected(**kwargs):
+        tr = kwargs.get("tracker")
+        if tr:
+            tr.update(stage="downloading", add_error=exact_err)
+        return {"imported_count": 0, "skipped_count": 0, "imported": [], "errors": [exact_err]}
+
+    monkeypatch.setattr(veo_sync_mod, "import_selected_veo_recordings", fake_import_selected)
+
+    resp = c.post(
+        "/api/veo/import-selected",
+        json={
+            "matches": [{"external_id": "veo:m1", "title": "Round 4", "match_url": "https://app.veo.co/matches/m1/"}],
+            "run_analysis": True,
+        },
+    )
+    assert resp.status_code == 200
+    v_stat = c.get("/api/veo/sync/status").json()
+    assert exact_err in v_stat["last_error"]
+    assert exact_err in v_stat["errors"]
+    assert "1 error(s)" not in v_stat["message"]
+    assert v_stat["pipeline"]["state"] == "failed"
+    assert exact_err in v_stat["pipeline"]["error"]
+    assert v_stat["pipeline"]["retry_payload"]["action"] == "veo_selective"
+
+
+def test_redundant_dd_math_conflicts_penalties_and_recalculate_drive(client):
+    from backend.down_distance import compute_next_down_distance
+    from backend.gemini_analyzer import PLAY_EXTRACTION_PROMPT, normalize_play_record
+
+    # 1. Verify Gemini prompt checks markers/chains/scoreboard/ref signals without guessing when obscured
+    low_prompt = PLAY_EXTRACTION_PROMPT.lower()
+    assert "down markers" in low_prompt or "down box" in low_prompt
+    assert "chains" in low_prompt
+    assert "scoreboard" in low_prompt
+    assert "referee" in low_prompt
+    assert "do not guess" in low_prompt or "never guess" in low_prompt
+
+    # Normalizer keeps ai_down/ai_distance null when ai_dd_confidence == "none"
+    obscured = normalize_play_record(
+        {"start_sec": 1, "end_sec": 6, "ai_down": 3, "ai_distance": 5, "ai_dd_confidence": "none"}
+    )
+    assert obscured is not None
+    assert obscured["ai_down"] is None
+    assert obscured["ai_distance"] is None
+    assert obscured["ai_dd_confidence"] == "none"
+
+    # 2. Pure sequential math checks
+    assert compute_next_down_distance({"phase": "Offense", "down": 1, "distance": 10, "result": "Gain", "yards_gained": 12}) == (1, 10)
+    assert compute_next_down_distance({"phase": "Offense", "down": 1, "distance": 10, "result": "Gain", "yards_gained": 4}) == (2, 6)
+    assert compute_next_down_distance({"phase": "Offense", "down": 2, "distance": 6, "result": "Sack", "yards_gained": -7}) == (3, 13)
+    assert compute_next_down_distance({"phase": "Offense", "down": 2, "distance": 6, "result": "Incomplete", "yards_gained": 0}) == (3, 6)
+    assert compute_next_down_distance({"phase": "Offense", "down": 3, "distance": 4, "result": "TD", "yards_gained": 18}) == (1, 10)
+    assert compute_next_down_distance({"phase": "Offense", "down": 2, "distance": 8, "result": "Penalty", "yards_gained": -5, "penalty_effect": "repeat_down"}) == (2, 13)
+    assert compute_next_down_distance({"phase": "Offense", "down": 3, "distance": 12, "result": "Penalty", "yards_gained": 5, "penalty_effect": "auto_first"}) == (1, 10)
+    assert compute_next_down_distance({"phase": "Offense", "down": 2, "distance": 10, "result": "Penalty", "yards_gained": -5, "penalty_effect": "loss_of_down"}) == (3, 15)
+
+    # 3. API integration: verified vs conflict, manual lock, and ripple recalculation stopping at locked/turnover plays
+    c, _, settings = client
+    g_res = c.post(
+        "/api/games/local",
+        json={"title": "D&D Drive Test", "video_path": str(settings.videos_dir / "demo_westlake_oakridge.mp4")},
+    )
+    gid = g_res.json()["id"]
+
+    # Play 1: 1st & 10 Gain +4 -> next calc should be 2nd & 6
+    p1 = c.post(f"/api/games/{gid}/plays", json={"start_sec": 1, "end_sec": 5, "phase": "Offense", "down": 1, "distance": 10, "ai_down": 1, "ai_distance": 10, "ai_dd_confidence": "high", "result": "Gain", "yards_gained": 4}).json()
+    # Play 2: Film says 2nd & 6 -> Verified (Film + Calc)
+    p2 = c.post(f"/api/games/{gid}/plays", json={"start_sec": 6, "end_sec": 10, "phase": "Offense", "down": 2, "distance": 6, "ai_down": 2, "ai_distance": 6, "ai_dd_confidence": "high", "result": "Incomplete", "yards_gained": 0}).json()
+    # Play 3: Calc is 3rd & 6, Film says 2nd & 6 -> Conflict!
+    p3 = c.post(f"/api/games/{gid}/plays", json={"start_sec": 11, "end_sec": 15, "phase": "Offense", "down": 2, "distance": 6, "ai_down": 2, "ai_distance": 6, "ai_dd_confidence": "medium", "result": "Gain", "yards_gained": 2}).json()
+    # Play 4: Manually locked play (should stop drive recalculation!)
+    p4 = c.post(f"/api/games/{gid}/plays", json={"start_sec": 16, "end_sec": 20, "phase": "Offense", "down": 4, "distance": 4, "dd_locked": 1, "result": "Gain", "yards_gained": 5}).json()
+    # Play 5: After locked play (should NOT be touched by recalculating from Play 1!)
+    p5 = c.post(f"/api/games/{gid}/plays", json={"start_sec": 21, "end_sec": 25, "phase": "Offense", "down": 1, "distance": 10, "result": "Gain", "yards_gained": 3}).json()
+
+    plays = c.get(f"/api/games/{gid}/plays").json()
+    by_id = {p["id"]: p for p in plays}
+    assert by_id[p2["id"]]["dd_status"] == "verified"
+    assert by_id[p3["id"]]["dd_status"] == "conflict"
+    assert by_id[p3["id"]]["calculated_down"] == 3 and by_id[p3["id"]]["calculated_distance"] == 6
+
+    # Manual edit to Play 1 D&D auto-locks Play 1
+    upd_p1 = c.patch(f"/api/plays/{p1['id']}", json={"down": 2, "distance": 8, "yards_gained": 3}).json()
+    assert upd_p1["dd_locked"] == 1
+
+    # Recalculate following drive plays ripples through p2 and p3, stops at locked p4!
+    recalc = c.post(f"/api/plays/{p1['id']}/recalculate-drive").json()
+    assert recalc["updated_count"] == 2
+    assert recalc["stopped_reason"] == "locked_play"
+    after = {p["id"]: p for p in recalc["plays"]}
+    assert after[p2["id"]]["down"] == 3 and after[p2["id"]]["distance"] == 5
+    assert after[p3["id"]]["down"] == 4 and after[p3["id"]]["distance"] == 5
+    # Locked Play 4 keeps its active 4 & 4 untouched while updating calculated_down for conflict visibility
+    assert after[p4["id"]]["down"] == 4 and after[p4["id"]]["distance"] == 4
+    assert after[p5["id"]]["down"] == 1 and after[p5["id"]]["distance"] == 10
+
+
+def test_sequence_based_score_and_two_pt_detection_and_stats_separation(client):
+    c, _, settings = client
+    gid = c.post(
+        "/api/games/local",
+        json={"title": "2-Pt & Score Sequences", "video_path": str(settings.videos_dir / "demo_westlake_oakridge.mp4")},
+    ).json()["id"]
+
+    # Sequence 1: Scrimmage Play -> PAT Kick -> Kickoff -> Next Drive Play (resets to 1st & 10)
+    s1_td = c.post(f"/api/games/{gid}/plays", json={"start_sec": 1, "end_sec": 5, "phase": "Offense", "down": 2, "distance": 5, "play_type": "Pass", "result": "Complete", "yards_gained": 18, "status": "confirmed"}).json()
+    s1_pat = c.post(f"/api/games/{gid}/plays", json={"start_sec": 6, "end_sec": 9, "phase": "Special Teams", "down": None, "distance": None, "play_type": "Kick", "formation": "Special", "notes": "Extra point kick", "result": "Gain", "yards_gained": 0}).json()
+    c.post(f"/api/games/{gid}/plays", json={"start_sec": 10, "end_sec": 14, "phase": "Special Teams", "down": None, "distance": None, "play_type": "Kickoff", "formation": "Special", "notes": "Kickoff to the 20"}).json()
+    after_ko1 = c.post(f"/api/games/{gid}/plays", json={"start_sec": 15, "end_sec": 19, "phase": "Defense", "down": 1, "distance": 10, "play_type": "Run", "result": "Gain", "yards_gained": 3, "status": "confirmed"}).json()
+
+    # Sequence 2: Scrimmage Play -> Single Scrimmage Play near goal line -> Kickoff -> Next Drive Play (resets to 1st & 10)
+    s2_td = c.post(f"/api/games/{gid}/plays", json={"start_sec": 20, "end_sec": 24, "phase": "Offense", "down": 1, "distance": 10, "play_type": "Run", "result": "Gain", "yards_gained": 25, "status": "confirmed"}).json()
+    s2_two_pt = c.post(f"/api/games/{gid}/plays", json={"start_sec": 25, "end_sec": 29, "phase": "Offense", "down": 1, "distance": 2, "play_type": "Pass", "formation": "Goal Line", "notes": "Quick fade near goal line from the 2", "result": "Complete", "yards_gained": 2, "status": "confirmed"}).json()
+    c.post(f"/api/games/{gid}/plays", json={"start_sec": 30, "end_sec": 34, "phase": "Special Teams", "down": None, "distance": None, "play_type": "Kickoff", "formation": "Special"}).json()
+    after_ko2 = c.post(f"/api/games/{gid}/plays", json={"start_sec": 35, "end_sec": 39, "phase": "Offense", "down": 2, "distance": 7, "play_type": "Run", "result": "Gain", "yards_gained": 4, "status": "confirmed"}).json()
+
+    # Sequence 3: Scrimmage Play -> Kickoff directly -> Next Drive Play
+    s3_score = c.post(f"/api/games/{gid}/plays", json={"start_sec": 40, "end_sec": 44, "phase": "Offense", "down": 3, "distance": 8, "play_type": "Pass", "result": "Complete", "yards_gained": 22, "status": "confirmed"}).json()
+    c.post(f"/api/games/{gid}/plays", json={"start_sec": 45, "end_sec": 49, "phase": "Special Teams", "down": None, "distance": None, "play_type": "Kickoff", "formation": "Special"}).json()
+    after_ko3 = c.post(f"/api/games/{gid}/plays", json={"start_sec": 50, "end_sec": 54, "phase": "Offense", "down": None, "distance": None, "play_type": "Run", "result": "Gain", "yards_gained": 5, "status": "confirmed"}).json()
+
+    plays = {p["id"]: p for p in c.get(f"/api/games/{gid}/plays").json()}
+
+    # Verify Pattern 1
+    assert plays[s1_td["id"]]["score_flag"] == "likely_td"
+    assert plays[s1_pat["id"]]["score_flag"] == "pat"
+    assert plays[after_ko1["id"]]["calculated_down"] == 1 and plays[after_ko1["id"]]["calculated_distance"] == 10
+
+    # Verify Pattern 2 (Likely TD + Likely 2-Pt kept out of normal D&D)
+    assert plays[s2_td["id"]]["score_flag"] == "likely_td"
+    assert plays[s2_two_pt["id"]]["score_flag"] == "likely_2pt"
+    assert plays[s2_two_pt["id"]]["is_two_pt"] == 1
+    assert plays[s2_two_pt["id"]]["down"] is None and plays[s2_two_pt["id"]]["distance"] is None
+    assert plays[s2_two_pt["id"]]["calculated_down"] is None
+    assert plays[s2_two_pt["id"]]["dd_status"] == "two_pt"
+    assert plays[after_ko2["id"]]["calculated_down"] == 1 and plays[after_ko2["id"]]["calculated_distance"] == 10
+
+    # Verify Pattern 3 (Scrimmage -> Kickoff directly)
+    assert plays[s3_score["id"]]["score_flag"] == "possible_score"
+    assert plays[after_ko3["id"]]["calculated_down"] == 1 and plays[after_ko3["id"]]["calculated_distance"] == 10
+
+    # One-tap mark 2-pt conversion "Good" and verify it stays separate from regular Offense drive stats
+    upd_2pt = c.patch(f"/api/plays/{s2_two_pt['id']}", json={"two_pt_result": "Good", "is_two_pt": 1}).json()
+    assert upd_2pt["two_pt_result"] == "Good"
+    assert upd_2pt["down"] is None
+
+    off_stats = c.get(f"/api/games/{gid}/stats?phase=Offense").json()
+    # 5 regular Offense plays (s1_td, s2_td, after_ko2, s3_score, after_ko3) — s2_two_pt MUST be excluded!
+    assert off_stats["summary"]["total_plays"] == 5
+    assert off_stats["run_pass_overall"]["total"] == 5
+    assert off_stats["two_point_conversions"]["attempts"] == 1
+    assert off_stats["two_point_conversions"]["good"] == 1
+    assert off_stats["two_point_conversions"]["conversion_pct"] == 100.0
+
+
+def test_legacy_sqlite_migration_and_retroactive_recalculate_dd(tmp_path: Path):
+    import sqlite3
+
+    settings = make_test_settings(tmp_path)
+
+    # Create a legacy SQLite DB missing all new D&D / 2-pt / score_flag columns, with an existing game & plays
+    conn = sqlite3.connect(str(settings.db_path))
+    conn.executescript(
+        """
+        CREATE TABLE games (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            opponent TEXT DEFAULT '',
+            game_date TEXT DEFAULT '',
+            video_path TEXT DEFAULT '',
+            video_source TEXT NOT NULL DEFAULT 'upload',
+            external_id TEXT UNIQUE,
+            duration_sec REAL DEFAULT 0.0,
+            width INTEGER DEFAULT 0,
+            height INTEGER DEFAULT 0,
+            raw_video_deleted INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE plays (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+            play_number INTEGER NOT NULL,
+            start_sec REAL NOT NULL,
+            end_sec REAL NOT NULL,
+            quarter TEXT DEFAULT '1',
+            phase TEXT DEFAULT 'Offense',
+            down INTEGER,
+            distance INTEGER,
+            hash TEXT DEFAULT 'M',
+            play_type TEXT DEFAULT 'Run',
+            formation TEXT DEFAULT 'Shotgun',
+            direction TEXT DEFAULT 'Middle',
+            result TEXT DEFAULT 'Gain',
+            yards_gained INTEGER DEFAULT 0,
+            jersey_number TEXT DEFAULT '',
+            notes TEXT DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'ai_suggested',
+            ai_confidence REAL,
+            clip_path TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO games (id, title, opponent, game_date, video_path, created_at)
+        VALUES (1, 'Existing Legacy Game', 'Sharks', '2026-08-01', '', '2026-08-01T00:00:00Z');
+        INSERT INTO plays (game_id, play_number, start_sec, end_sec, quarter, phase, down, distance, play_type, formation, result, yards_gained, notes, created_at, updated_at)
+        VALUES
+          (1, 1, 10, 15, '1', 'Offense', 1, 10, 'Run', 'Shotgun', 'Gain', 6, 'Inside zone', '2026-08-01T00:00:00Z', '2026-08-01T00:00:00Z'),
+          (1, 2, 20, 25, '1', 'Offense', NULL, NULL, 'Pass', 'Shotgun', 'Complete', 14, 'Slant for score', '2026-08-01T00:00:00Z', '2026-08-01T00:00:00Z'),
+          (1, 3, 30, 35, '1', 'Offense', NULL, NULL, 'Run', 'Goal Line', 'Gain', 2, '2-pt conversion from the 2', '2026-08-01T00:00:00Z', '2026-08-01T00:00:00Z'),
+          (1, 4, 40, 45, '1', 'Special Teams', NULL, NULL, 'Kickoff', 'Special', 'Gain', 55, 'Kickoff', '2026-08-01T00:00:00Z', '2026-08-01T00:00:00Z'),
+          (1, 5, 50, 55, '1', 'Defense', NULL, NULL, 'Run', 'I-Form', 'Gain', 3, 'First play after kickoff', '2026-08-01T00:00:00Z', '2026-08-01T00:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Boot app against legacy DB (must migrate non-destructively without wiping existing game or plays!)
+    app = create_app(settings=settings, seed_demo=False)
+    with TestClient(app) as c:
+        games = c.get("/api/games").json()
+        assert len(games) == 1
+        assert games[0]["title"] == "Existing Legacy Game"
+        assert games[0]["play_count"] == 5
+
+        # Retroactively run Recalculate D&D & Score Flags without re-running Gemini or downloading film
+        rec = c.post("/api/games/1/recalculate-dd").json()
+        assert rec["play_count"] == 5
+        assert rec["score_flags_count"] == 2  # Likely TD + Likely 2-Pt Conversion
+        assert rec["two_pt_count"] == 1
+
+        plays = rec["plays"]
+        # Play 2 chained from Play 1 (1st & 10 +6 -> 2nd & 4) AND flagged Likely TD
+        assert plays[1]["calculated_down"] == 2 and plays[1]["calculated_distance"] == 4
+        assert plays[1]["down"] == 2 and plays[1]["distance"] == 4
+        assert plays[1]["score_flag"] == "likely_td"
+
+        # Play 3 flagged Likely 2-Pt Conversion and kept out of normal D&D
+        assert plays[2]["score_flag"] == "likely_2pt"
+        assert plays[2]["is_two_pt"] == 1
+        assert plays[2]["down"] is None and plays[2]["distance"] is None
+
+        # Play 5 after Kickoff automatically reset to 1st & 10
+        assert plays[4]["calculated_down"] == 1 and plays[4]["calculated_distance"] == 10
+        assert plays[4]["down"] == 1 and plays[4]["distance"] == 10
+
 
 
 

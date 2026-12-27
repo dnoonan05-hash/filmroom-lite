@@ -20,6 +20,9 @@ DEMO_PLAYS: list[dict[str, Any]] = [
         "phase": "Offense",
         "down": 1,
         "distance": 10,
+        "ai_down": 1,
+        "ai_distance": 10,
+        "ai_dd_confidence": "high",
         "hash": "L",
         "play_type": "Run",
         "formation": "Shotgun",
@@ -39,6 +42,9 @@ DEMO_PLAYS: list[dict[str, Any]] = [
         "phase": "Offense",
         "down": 2,
         "distance": 4,
+        "ai_down": 2,
+        "ai_distance": 4,
+        "ai_dd_confidence": "high",
         "hash": "R",
         "play_type": "Pass",
         "formation": "Shotgun",
@@ -58,6 +64,9 @@ DEMO_PLAYS: list[dict[str, Any]] = [
         "phase": "Offense",
         "down": 1,
         "distance": 10,
+        "ai_down": 1,
+        "ai_distance": 10,
+        "ai_dd_confidence": "high",
         "hash": "M",
         "play_type": "Run",
         "formation": "Pistol",
@@ -77,6 +86,9 @@ DEMO_PLAYS: list[dict[str, Any]] = [
         "phase": "Offense",
         "down": 2,
         "distance": 8,
+        "ai_down": 2,
+        "ai_distance": 8,
+        "ai_dd_confidence": "medium",
         "hash": "L",
         "play_type": "Pass",
         "formation": "Empty",
@@ -96,6 +108,9 @@ DEMO_PLAYS: list[dict[str, Any]] = [
         "phase": "Offense",
         "down": 3,
         "distance": 3,
+        "ai_down": 3,
+        "ai_distance": 3,
+        "ai_dd_confidence": "medium",
         "hash": "R",
         "play_type": "Run",
         "formation": "Under Center",
@@ -115,6 +130,9 @@ DEMO_PLAYS: list[dict[str, Any]] = [
         "phase": "Special Teams",
         "down": 4,
         "distance": 5,
+        "ai_down": 4,
+        "ai_distance": 5,
+        "ai_dd_confidence": "high",
         "hash": "M",
         "play_type": "Punt",
         "formation": "Special",
@@ -134,6 +152,9 @@ DEMO_PLAYS: list[dict[str, Any]] = [
         "phase": "Offense",
         "down": 1,
         "distance": 10,
+        "ai_down": 1,
+        "ai_distance": 10,
+        "ai_dd_confidence": "high",
         "hash": "M",
         "play_type": "Pass",
         "formation": "Shotgun",
@@ -153,6 +174,9 @@ DEMO_PLAYS: list[dict[str, Any]] = [
         "phase": "Offense",
         "down": 3,
         "distance": 9,
+        "ai_down": 3,
+        "ai_distance": 9,
+        "ai_dd_confidence": "medium",
         "hash": "L",
         "play_type": "Pass",
         "formation": "Trips",
@@ -172,6 +196,10 @@ DEMO_PLAYS: list[dict[str, Any]] = [
         "phase": "Offense",
         "down": 2,
         "distance": 6,
+        "ai_down": None,
+        "ai_distance": None,
+        "ai_dd_confidence": "none",
+        "penalty_effect": "repeat_down",
         "hash": "R",
         "play_type": "Run",
         "formation": "I-Form",
@@ -191,6 +219,9 @@ DEMO_PLAYS: list[dict[str, Any]] = [
         "phase": "Defense",
         "down": 3,
         "distance": 2,
+        "ai_down": 3,
+        "ai_distance": 2,
+        "ai_dd_confidence": "high",
         "hash": "M",
         "play_type": "Run",
         "formation": "Goal Line",
@@ -207,6 +238,8 @@ DEMO_PLAYS: list[dict[str, Any]] = [
 
 def ensure_demo_seed(db: Database, settings: Settings) -> dict[str, Any]:
     """Ensure the seeded demo game & playable 60s MP4 exist (idempotent)."""
+    from backend.down_distance import recompute_all_calculated_dd
+
     existing = db.get_game_by_external_id(DEMO_EXTERNAL_ID)
     demo_video_path = settings.videos_dir / "demo_westlake_oakridge.mp4"
 
@@ -221,6 +254,23 @@ def ensure_demo_seed(db: Database, settings: Settings) -> dict[str, Any]:
                 width=meta.width,
                 height=meta.height,
             )
+        # Backfill D&D redundancy on existing demo plays if newly migrated
+        plays = db.list_plays(existing["id"])
+        if plays and all(p.get("calculated_down") is None for p in plays):
+            demo_by_num = {p["play_number"]: p for p in DEMO_PLAYS}
+            for p in plays:
+                src = demo_by_num.get(p["play_number"])
+                if src:
+                    db.update_play(
+                        p["id"],
+                        {
+                            "ai_down": src.get("ai_down"),
+                            "ai_distance": src.get("ai_distance"),
+                            "ai_dd_confidence": src.get("ai_dd_confidence", "none"),
+                            "penalty_effect": src.get("penalty_effect", ""),
+                        },
+                    )
+            recompute_all_calculated_dd(db, existing["id"], update_unlocked_active=False)
         ensure_demo_team_profile(db)
         return db.get_game(existing["id"])  # type: ignore[return-value]
 
@@ -244,6 +294,7 @@ def ensure_demo_seed(db: Database, settings: Settings) -> dict[str, Any]:
     for play_data in DEMO_PLAYS:
         db.create_play(game["id"], play_data)
 
+    recompute_all_calculated_dd(db, game["id"], update_unlocked_active=False)
     ensure_demo_team_profile(db)
     return db.get_game(game["id"])  # type: ignore[return-value]
 

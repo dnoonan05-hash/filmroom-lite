@@ -1553,11 +1553,21 @@ kbd {
 
   .topbar-left {
     width: 100%;
+    flex-wrap: wrap;
     justify-content: space-between;
+    gap: 8px;
+  }
+
+  .game-picker-wrap {
+    flex: 1 1 220px;
+    max-width: 100%;
   }
 
   .game-select {
-    max-width: 195px;
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
   }
 
   .nav-tabs {
@@ -1636,5 +1646,471 @@ kbd {
 
   .pill {
     min-height: 40px;
+  }
+}
+
+/* ==================== LIVE FILM PROCESSING PIPELINE TRACKER ==================== */
+
+.pipeline-bar {
+  margin-bottom: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: var(--shadow);
+}
+
+.pipeline-bar.state-running {
+  border-color: rgba(56, 189, 248, 0.4);
+}
+
+.pipeline-bar.state-completed {
+  border-color: rgba(34, 197, 94, 0.42);
+}
+
+.pipeline-bar.state-failed {
+  border-color: rgba(239, 68, 68, 0.5);
+}
+
+.pipeline-bar-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.pipeline-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.pipeline-bar-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.pipeline-bar-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.pipeline-bar-msg {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pipeline-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pipeline-counters {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.pipeline-pct {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  min-width: 34px;
+  text-align: right;
+}
+
+.pipeline-stage-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--sky-bg);
+  color: var(--sky);
+}
+
+.state-completed .pipeline-stage-tag {
+  background: var(--emerald-bg);
+  color: var(--emerald);
+}
+
+.state-failed .pipeline-stage-tag {
+  background: var(--red-bg);
+  color: var(--red);
+}
+
+.pipeline-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  flex-shrink: 0;
+}
+
+.pipeline-dot.running {
+  background: var(--sky);
+  box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.22);
+  animation: pipelinePulse 1.4s ease-in-out infinite;
+}
+
+.pipeline-dot.completed {
+  background: var(--emerald);
+}
+
+.pipeline-dot.failed {
+  background: var(--red);
+}
+
+@keyframes pipelinePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.88); }
+}
+
+.pipeline-progress-track {
+  height: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  width: 100%;
+  overflow: hidden;
+}
+
+.pipeline-progress-track-lg {
+  height: 7px;
+  border-radius: 999px;
+  margin-top: 6px;
+}
+
+.pipeline-progress-fill {
+  height: 100%;
+  background: var(--sky);
+  transition: width 0.25s ease;
+}
+
+.state-completed .pipeline-progress-fill,
+.pipeline-progress-fill.completed {
+  background: var(--emerald);
+}
+
+.state-failed .pipeline-progress-fill,
+.pipeline-progress-fill.failed {
+  background: var(--red);
+}
+
+.pipeline-bar-details {
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pipeline-steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pipeline-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text-muted);
+}
+
+.pipeline-step-pill.active {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: var(--sky-bg);
+  color: var(--sky);
+}
+
+.pipeline-step-pill.done {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: var(--emerald-bg);
+  color: var(--emerald);
+}
+
+.pipeline-step-pill.failed {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: var(--red-bg);
+  color: var(--red);
+}
+
+.pipeline-step-pill.skipped {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
+.pipeline-step-arrow {
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.pipeline-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.pipeline-error-box {
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  color: #fecaca;
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.pipeline-card-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.pipeline-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pipeline-card-progress-wrap {
+  margin-top: 12px;
+}
+
+.pipeline-card-progress-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.pipeline-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.pipeline-stat-cell {
+  background: var(--surface-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  min-width: 0;
+}
+
+.pipeline-stat-label {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  font-weight: 600;
+}
+
+.pipeline-stat-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ==================== REDUNDANT D&D + SCORE & 2-PT BOXES ==================== */
+
+.dd-redundancy-box,
+.score-sequence-box {
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.dd-redundancy-box.dd-verified {
+  border-color: rgba(34, 197, 94, 0.4);
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.dd-redundancy-box.dd-conflict {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.score-sequence-box.sf-likely_td,
+.score-sequence-box.sf-possible_score {
+  border-color: rgba(34, 197, 94, 0.42);
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.score-sequence-box.sf-likely_2pt {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.score-sequence-box.sf-pat {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.dd-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dd-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.dd-badge-verified {
+  background: var(--emerald-bg);
+  color: var(--emerald);
+}
+
+.dd-badge-conflict {
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+
+.dd-badge-info {
+  background: var(--sky-bg);
+  color: var(--sky);
+}
+
+.dd-badge-locked {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text);
+}
+
+.dd-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dd-pick-btn {
+  padding: 5px 9px;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dd-pick-btn:hover {
+  background: var(--surface-hover);
+}
+
+.dd-pick-btn.active {
+  border-color: var(--emerald);
+  background: var(--emerald-bg);
+  color: var(--emerald);
+}
+
+.dd-pick-btn.bad-active {
+  border-color: var(--red);
+  background: var(--red-bg);
+  color: #fecaca;
+}
+
+.dd-mini-flag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+.dd-mini-verified {
+  background: var(--emerald-bg);
+  color: var(--emerald);
+}
+
+.dd-mini-conflict {
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+
+.dd-mini-2pt {
+  background: var(--sky-bg);
+  color: var(--sky);
+}
+
+.dd-mini-td {
+  background: var(--emerald-bg);
+  color: var(--emerald);
+}
+
+.mobile-recalc-row {
+  display: none;
+  justify-content: flex-end;
+  margin-top: -2px;
+}
+
+@media (max-width: 900px) {
+  .pipeline-stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 768px) {
+  .mobile-recalc-row {
+    display: flex;
+  }
+
+  .pipeline-bar-main {
+    padding: 9px 10px;
+  }
+
+  .pipeline-bar-msg {
+    white-space: normal;
+  }
+
+  .pipeline-stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

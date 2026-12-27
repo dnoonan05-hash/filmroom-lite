@@ -79,9 +79,13 @@ def compute_coaching_stats(
     if confirmed_only:
         filtered = [p for p in filtered if p.get("status") == "confirmed"]
 
-    total_plays = len(filtered)
-    confirmed_plays = sum(1 for p in filtered if p.get("status") == "confirmed")
-    scrimmage_plays = [p for p in filtered if p.get("play_type") in ("Run", "Pass")]
+    # Keep 2-point conversion tries separate from regular drive stats
+    two_pt_plays = [p for p in filtered if p.get("is_two_pt") or p.get("score_flag") == "likely_2pt"]
+    regular_plays = [p for p in filtered if not (p.get("is_two_pt") or p.get("score_flag") == "likely_2pt")]
+
+    total_plays = len(regular_plays)
+    confirmed_plays = sum(1 for p in regular_plays if p.get("status") == "confirmed")
+    scrimmage_plays = [p for p in regular_plays if p.get("play_type") in ("Run", "Pass")]
     run_plays = [p for p in scrimmage_plays if p.get("play_type") == "Run"]
     pass_plays = [p for p in scrimmage_plays if p.get("play_type") == "Pass"]
 
@@ -161,9 +165,9 @@ def compute_coaching_stats(
             }
         )
 
-    # Formation Frequency & Success Rate
+    # Formation Frequency & Success Rate (regular drive plays only)
     form_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for p in filtered:
+    for p in regular_plays:
         form = (p.get("formation") or "Unknown").strip() or "Unknown"
         form_groups[form].append(p)
 
@@ -203,12 +207,12 @@ def compute_coaching_stats(
         "thresholds": {"run_yards": 10, "pass_yards": 15},
     }
 
-    # Turnovers, Sacks, Penalties
-    ints = sum(1 for p in filtered if p.get("result") == "INT")
-    fumbles = sum(1 for p in filtered if p.get("result") == "Fumble")
-    sacks = sum(1 for p in filtered if p.get("result") == "Sack")
-    penalties_list = [p for p in filtered if p.get("result") == "Penalty"]
-    tds = sum(1 for p in filtered if p.get("result") == "TD")
+    # Turnovers, Sacks, Penalties (regular drive plays only)
+    ints = sum(1 for p in regular_plays if p.get("result") == "INT")
+    fumbles = sum(1 for p in regular_plays if p.get("result") == "Fumble")
+    sacks = sum(1 for p in regular_plays if p.get("result") == "Sack")
+    penalties_list = [p for p in regular_plays if p.get("result") == "Penalty"]
+    tds = sum(1 for p in regular_plays if p.get("result") == "TD")
     discipline = {
         "turnovers": ints + fumbles,
         "interceptions": ints,
@@ -219,8 +223,21 @@ def compute_coaching_stats(
         "touchdowns": tds,
     }
 
-    # Per-Player Summary (filtered by confirmed jersey # by default, plus optional jersey search)
-    player_source = filtered
+    # Separate 2-Point Conversion Summary (kept out of regular drive stats)
+    two_pt_good = sum(1 for p in two_pt_plays if p.get("two_pt_result") == "Good")
+    two_pt_no_good = sum(1 for p in two_pt_plays if p.get("two_pt_result") == "No Good")
+    two_pt_unconfirmed = len(two_pt_plays) - two_pt_good - two_pt_no_good
+    two_pt_decided = two_pt_good + two_pt_no_good
+    two_point_conversions = {
+        "attempts": len(two_pt_plays),
+        "good": two_pt_good,
+        "no_good": two_pt_no_good,
+        "unconfirmed": two_pt_unconfirmed,
+        "conversion_pct": pct(two_pt_good, two_pt_decided if two_pt_decided else len(two_pt_plays)),
+    }
+
+    # Per-Player Summary (regular drive plays; filtered by confirmed jersey # by default)
+    player_source = regular_plays
     if confirmed_players_only:
         player_source = [p for p in player_source if p.get("status") == "confirmed"]
 
@@ -242,7 +259,7 @@ def compute_coaching_stats(
         yds = sum(int(p.get("yards_gained") or 0) for p in items)
         runs = sum(1 for p in items if p.get("play_type") == "Run")
         passes = sum(1 for p in items if p.get("play_type") == "Pass")
-        special = sum(1 for p in items if p.get("play_type") in ("Kick", "Punt"))
+        special = sum(1 for p in items if p.get("play_type") in ("Kick", "Punt", "Kickoff", "PAT"))
         p_tds = sum(1 for p in items if p.get("result") == "TD")
         p_exp = sum(1 for p in items if is_explosive_play(p))
         p_to = sum(1 for p in items if p.get("result") in TURNOVER_RESULTS)
@@ -270,7 +287,7 @@ def compute_coaching_stats(
     all_confirmed_jerseys = sorted(
         {
             str(p.get("jersey_number") or "").replace("#", "").strip()
-            for p in filtered
+            for p in regular_plays
             if p.get("status") == "confirmed" and str(p.get("jersey_number") or "").strip()
         },
         key=lambda x: (int(x) if x.isdigit() else 999, x),
@@ -301,6 +318,7 @@ def compute_coaching_stats(
         "formations": formations,
         "explosive": explosive_stats,
         "discipline": discipline,
+        "two_point_conversions": two_point_conversions,
         "players": players,
         "confirmed_jerseys": all_confirmed_jerseys,
     }

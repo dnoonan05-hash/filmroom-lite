@@ -450,8 +450,22 @@ def collect_page_debug_summary(
     return "; ".join(parts)
 
 
-def _stream_download_url(page: Any, video_url: str, tmp_path: Path, target_path: Path) -> Path:
-    """Stream a large Veo MP4 directly to disk with low memory usage using browser cookies."""
+def _fmt_bytes_short(b: int) -> str:
+    if b < 1024 * 1024:
+        return f"{b / 1024:.0f} KB"
+    if b < 1024 * 1024 * 1024:
+        return f"{b / (1024 * 1024):.1f} MB"
+    return f"{b / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _stream_download_url(
+    page: Any,
+    video_url: str,
+    tmp_path: Path,
+    target_path: Path,
+    progress_cb: Any = None,
+) -> Path:
+    """Stream a large Veo MP4 directly to disk with low memory usage and live progress callbacks."""
     import httpx
 
     cookies_dict: dict[str, str] = {}
@@ -476,12 +490,43 @@ def _stream_download_url(page: Any, video_url: str, tmp_path: Path, target_path:
         ) as resp:
             if resp.status_code >= 400:
                 raise RuntimeError(f"HTTP {resp.status_code}")
+            total_bytes = int(resp.headers.get("content-length") or 0)
+            downloaded = 0
+            start_t = time.monotonic()
+            last_emit = 0.0
+            if progress_cb:
+                progress_cb(
+                    filename=target_path.name,
+                    bytes_downloaded=0,
+                    total_bytes=total_bytes,
+                    speed_bps=0.0,
+                )
             with tmp_path.open("wb") as out:
                 for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
                     if chunk:
                         out.write(chunk)
-        if tmp_path.stat().st_size == 0:
+                        downloaded += len(chunk)
+                        now = time.monotonic()
+                        if progress_cb and (now - last_emit >= 0.25 or (total_bytes and downloaded >= total_bytes)):
+                            elapsed = max(0.05, now - start_t)
+                            progress_cb(
+                                filename=target_path.name,
+                                bytes_downloaded=downloaded,
+                                total_bytes=total_bytes,
+                                speed_bps=downloaded / elapsed,
+                            )
+                            last_emit = now
+        final_size = tmp_path.stat().st_size
+        if final_size == 0:
             raise RuntimeError("Downloaded empty file")
+        if progress_cb:
+            elapsed = max(0.05, time.monotonic() - start_t)
+            progress_cb(
+                filename=target_path.name,
+                bytes_downloaded=final_size,
+                total_bytes=max(total_bytes, final_size),
+                speed_bps=final_size / elapsed,
+            )
         tmp_path.replace(target_path)
         return target_path
     except Exception:
@@ -491,12 +536,26 @@ def _stream_download_url(page: Any, video_url: str, tmp_path: Path, target_path:
     resp = page.context.request.get(video_url, timeout=300000)
     if not resp.ok:
         raise RuntimeError(f"Failed downloading Veo MP4 ({resp.status}): {_redact_url_for_debug(video_url)}")
-    tmp_path.write_bytes(resp.body())
+    data = resp.body()
+    tmp_path.write_bytes(data)
+    if progress_cb:
+        progress_cb(
+            filename=target_path.name,
+            bytes_downloaded=len(data),
+            total_bytes=len(data),
+            speed_bps=0.0,
+        )
     tmp_path.replace(target_path)
     return target_path
 
 
-def _try_click_download_trigger(page: Any, selectors: list[str], tmp_path: Path, target_path: Path) -> Path | None:
+def _try_click_download_trigger(
+    page: Any,
+    selectors: list[str],
+    tmp_path: Path,
+    target_path: Path,
+    progress_cb: Any = None,
+) -> Path | None:
     """Try clicking visible download buttons/menu items and capture a Playwright download event."""
     for sel in selectors:
         try:
@@ -510,7 +569,22 @@ def _try_click_download_trigger(page: Any, selectors: list[str], tmp_path: Path,
                     with page.expect_download(timeout=20000) as dl_info:
                         item.click(timeout=5000)
                     dl = dl_info.value
+                    if progress_cb:
+                        progress_cb(
+                            filename=target_path.name,
+                            bytes_downloaded=0,
+                            total_bytes=0,
+                            speed_bps=0.0,
+                        )
                     dl.save_as(str(tmp_path))
+                    size = tmp_path.stat().st_size if tmp_path.is_file() else 0
+                    if progress_cb:
+                        progress_cb(
+                            filename=target_path.name,
+                            bytes_downloaded=size,
+                            total_bytes=size,
+                            speed_bps=0.0,
+                        )
                     tmp_path.replace(target_path)
                     return target_path
                 except Exception:
@@ -522,7 +596,12 @@ def _try_click_download_trigger(page: Any, selectors: list[str], tmp_path: Path,
     return None
 
 
-def download_veo_match_mp4(page: Any, match: VeoMatchInfo, videos_dir: Path) -> Path:
+def download_veo_match_mp4(
+    page: Any,
+    match: VeoMatchInfo,
+    videos_dir: Path,
+    progress_cb: Any = None,
+) -> Path:
     """Open a Veo match page, intercept background video/API URLs or click Download menu, and save MP4."""
     videos_dir.mkdir(parents=True, exist_ok=True)
     target_path = videos_dir / f"{sanitize_filename(match.external_id.replace('veo:', ''))}_{sanitize_filename(match.title)}.mp4"
@@ -587,7 +666,9 @@ def download_veo_match_mp4(page: Any, match: VeoMatchInfo, videos_dir: Path) -> 
             'a:has-text("Download")',
             '[role="menuitem"]:has-text("Download")',
         ]
-        downloaded = _try_click_download_trigger(page, direct_download_selectors, tmp_path, target_path)
+        downloaded = _try_click_download_trigger(
+            page, direct_download_selectors, tmp_path, target_path, progress_cb=progress_cb
+        )
         if downloaded is not None:
             return downloaded
 
@@ -615,7 +696,9 @@ def download_veo_match_mp4(page: Any, match: VeoMatchInfo, videos_dir: Path) -> 
                     continue
                 btn.click(timeout=5000)
                 page.wait_for_timeout(900)
-                downloaded = _try_click_download_trigger(page, direct_download_selectors, tmp_path, target_path)
+                downloaded = _try_click_download_trigger(
+                    page, direct_download_selectors, tmp_path, target_path, progress_cb=progress_cb
+                )
                 if downloaded is not None:
                     return downloaded
             except Exception:
@@ -646,7 +729,7 @@ def download_veo_match_mp4(page: Any, match: VeoMatchInfo, videos_dir: Path) -> 
         # 4. Pick best intercepted API/CDN signed MP4 URL and stream-download it
         best_url = pick_best_mp4_url(mp4_candidates)
         if best_url:
-            return _stream_download_url(page, best_url, tmp_path, target_path)
+            return _stream_download_url(page, best_url, tmp_path, target_path, progress_cb=progress_cb)
 
         # 5. Fallback debug dump so exact Veo UI labels & intercepted endpoints are visible
         debug_info = collect_page_debug_summary(
@@ -666,6 +749,36 @@ def download_veo_match_mp4(page: Any, match: VeoMatchInfo, videos_dir: Path) -> 
             pass
 
 
+def _make_download_tracker_cb(tracker: Any, match_title: str) -> Any:
+    if tracker is None:
+        return None
+
+    def _cb(filename: str, bytes_downloaded: int, total_bytes: int, speed_bps: float) -> None:
+        dl_pct = int((bytes_downloaded / total_bytes) * 100) if total_bytes > 0 else 0
+        overall_pct = 5 + int((dl_pct / 100.0) * 30) if total_bytes > 0 else 15
+        speed_txt = f" · {_fmt_bytes_short(int(speed_bps))}/s" if speed_bps > 0 else ""
+        if total_bytes > 0:
+            msg = f"Downloading {filename} — {_fmt_bytes_short(bytes_downloaded)} / {_fmt_bytes_short(total_bytes)} ({dl_pct}%){speed_txt}"
+        elif bytes_downloaded > 0:
+            msg = f"Downloading {filename} — {_fmt_bytes_short(bytes_downloaded)}{speed_txt}"
+        else:
+            msg = f"Downloading {filename} ({match_title})..."
+        tracker.update(
+            stage="downloading",
+            progress_pct=overall_pct,
+            message=msg,
+            download={
+                "filename": filename,
+                "bytes_downloaded": bytes_downloaded,
+                "total_bytes": total_bytes,
+                "speed_bps": round(speed_bps, 1),
+                "pct": dl_pct,
+            },
+        )
+
+    return _cb
+
+
 def process_downloaded_game(
     db: Database,
     settings: Settings,
@@ -673,8 +786,15 @@ def process_downloaded_game(
     video_path: Path,
     skip_analyze: bool = False,
     delete_raw_after_slice: bool = False,
+    tracker: Any = None,
 ) -> dict[str, Any]:
     """Register a downloaded Veo MP4 in SQLite, run 15-min Gemini proxy tagging, and clean up."""
+    if tracker:
+        tracker.update(
+            stage="importing",
+            progress_pct=36,
+            message=f"Probing {video_path.name} with ffprobe & registering game...",
+        )
     meta = probe_video(video_path)
     game = db.create_game(
         title=match.title,
@@ -687,18 +807,42 @@ def process_downloaded_game(
         width=meta.width,
         height=meta.height,
     )
+    if tracker:
+        tracker.update(
+            game_id=game["id"],
+            mark_pill_done="download",
+            progress_pct=38,
+            message=f"Imported \"{match.title}\" ({meta.width}x{meta.height}, {meta.duration_sec:.0f}s).",
+        )
 
     job_result = None
     if not skip_analyze:
         job = db.create_analysis_job(game["id"], message="Triggered by Veo sync automation")
-        job_result = run_gemini_analysis_job(db, settings, game["id"], job["id"])
+        job_result = run_gemini_analysis_job(
+            db,
+            settings,
+            game["id"],
+            job["id"],
+            tracker=tracker,
+            manage_tracker_lifecycle=False,
+        )
 
         if delete_raw_after_slice and job_result.get("status") == "completed":
             plays = db.list_plays(game["id"])
-            for p in plays:
+            total_clips = len(plays)
+            for idx, p in enumerate(plays, start=1):
+                if tracker:
+                    tracker.update(
+                        stage="slicing",
+                        clips=(idx, total_clips),
+                        progress_pct=90 + int((idx / max(1, total_clips)) * 6),
+                        message=f"Slicing play clip {idx} of {total_clips} via ffmpeg...",
+                    )
                 clip_out = settings.clips_dir / f"game_{game['id']}" / f"play_{p['id']}.mp4"
                 slice_play_clip(video_path, p["start_sec"], p["end_sec"], clip_out, accurate=True)
                 db.update_play(p["id"], {"clip_path": str(clip_out)})
+            if tracker:
+                tracker.update(stage="cleanup", progress_pct=97, message="Deleting raw full-game MP4 to reclaim disk space...")
             deleted, _ = delete_raw_video_file(video_path, settings.videos_dir)
             if deleted:
                 db.update_game(game["id"], raw_video_deleted=1)
@@ -775,6 +919,7 @@ def import_selected_veo_recordings(
     delete_raw_after_slice: bool = False,
     email: str | None = None,
     password: str | None = None,
+    tracker: Any = None,
 ) -> dict[str, Any]:
     """Download and import only the user-selected Veo recordings."""
     from playwright.sync_api import sync_playwright
@@ -808,9 +953,21 @@ def import_selected_veo_recordings(
             context = browser.new_context(storage_state=state_obj, accept_downloads=True)
             page = context.new_page()
             try:
-                for match in to_import:
+                for idx, match in enumerate(to_import, start=1):
                     try:
-                        mp4_path = download_veo_match_mp4(page, match, settings.videos_dir)
+                        if tracker:
+                            tracker.update(
+                                stage="downloading",
+                                title=match.title,
+                                progress_pct=5,
+                                message=f"[{idx}/{len(to_import)}] Opening Veo match page for \"{match.title}\"...",
+                            )
+                        mp4_path = download_veo_match_mp4(
+                            page,
+                            match,
+                            settings.videos_dir,
+                            progress_cb=_make_download_tracker_cb(tracker, match.title),
+                        )
                         res = process_downloaded_game(
                             db=db,
                             settings=settings,
@@ -818,12 +975,16 @@ def import_selected_veo_recordings(
                             video_path=mp4_path,
                             skip_analyze=not run_analysis,
                             delete_raw_after_slice=delete_raw_after_slice,
+                            tracker=tracker,
                         )
                         imported.append(res)
                     except VeoAuthError:
                         raise
                     except Exception as exc:
-                        errors.append(f"{match.title} ({match.external_id}): {exc}")
+                        err_msg = f"{match.title} ({match.external_id}): {exc}"
+                        errors.append(err_msg)
+                        if tracker:
+                            tracker.update(add_error=err_msg)
             finally:
                 browser.close()
 
@@ -832,6 +993,8 @@ def import_selected_veo_recordings(
         _download_all(storage_state)
     except VeoAuthError:
         if veo_email and veo_password:
+            if tracker:
+                tracker.update(stage="downloading", message="Session expired; refreshing Veo login from .env...")
             login_with_credentials_and_save_cookies(c_path, veo_email, veo_password, headless=True)
             storage_state = load_playwright_storage_state(c_path)
             _download_all(storage_state)
@@ -857,6 +1020,7 @@ def sync_veo_matches(
     delete_raw_after_slice: bool = False,
     email: str | None = None,
     password: str | None = None,
+    tracker: Any = None,
 ) -> dict[str, Any]:
     """Run one Veo sync cycle using saved Playwright login cookies (auto-signing in from .env if needed)."""
     from playwright.sync_api import sync_playwright
@@ -891,14 +1055,28 @@ def sync_veo_matches(
             context = browser.new_context(storage_state=state_obj, accept_downloads=True)
             page = context.new_page()
             try:
+                if tracker:
+                    tracker.update(stage="downloading", progress_pct=3, message="Scanning Veo club page for new recordings...")
                 discovered_list = discover_veo_matches(page, target_url)
                 new_list = filter_new_matches(db, discovered_list)[: max(1, limit)]
                 if dry_run:
                     return discovered_list
 
-                for match in new_list:
+                for idx, match in enumerate(new_list, start=1):
                     try:
-                        mp4_path = download_veo_match_mp4(page, match, settings.videos_dir)
+                        if tracker:
+                            tracker.update(
+                                stage="downloading",
+                                title=match.title,
+                                progress_pct=5,
+                                message=f"[{idx}/{len(new_list)}] Opening Veo match page for \"{match.title}\"...",
+                            )
+                        mp4_path = download_veo_match_mp4(
+                            page,
+                            match,
+                            settings.videos_dir,
+                            progress_cb=_make_download_tracker_cb(tracker, match.title),
+                        )
                         res = process_downloaded_game(
                             db=db,
                             settings=settings,
@@ -906,10 +1084,16 @@ def sync_veo_matches(
                             video_path=mp4_path,
                             skip_analyze=skip_analyze,
                             delete_raw_after_slice=delete_raw_after_slice,
+                            tracker=tracker,
                         )
                         synced.append(res)
+                    except VeoAuthError:
+                        raise
                     except Exception as exc:
-                        errors.append(f"{match.title} ({match.external_id}): {exc}")
+                        err_msg = f"{match.title} ({match.external_id}): {exc}"
+                        errors.append(err_msg)
+                        if tracker:
+                            tracker.update(add_error=err_msg)
                 return discovered_list
             finally:
                 browser.close()

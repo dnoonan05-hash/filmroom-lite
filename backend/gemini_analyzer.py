@@ -20,7 +20,7 @@ UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB resumable upload chunks
 VALID_QUARTERS = {"1", "2", "3", "4", "OT"}
 VALID_PHASES = {"Offense", "Defense", "Special Teams"}
 VALID_HASHES = {"L", "M", "R"}
-VALID_PLAY_TYPES = {"Run", "Pass", "Kick", "Punt"}
+VALID_PLAY_TYPES = {"Run", "Pass", "Kick", "Punt", "Kickoff", "PAT"}
 VALID_DIRECTIONS = {"Left", "Middle", "Right"}
 VALID_RESULTS = {
     "Gain",
@@ -36,24 +36,29 @@ VALID_RESULTS = {
 
 PLAY_EXTRACTION_PROMPT = """
 You are an expert American football video coordinator breaking down raw Veo sideline/endzone game footage.
-Watch this video segment carefully and detect EVERY live snap-to-whistle football play.
+Watch this video segment carefully and detect EVERY live snap-to-whistle football play (including kickoffs, PAT extra-point kicks, and 2-point conversion tries near the goal line).
 
 For each play, return accurate timestamps RELATIVE TO THE START OF THIS VIDEO SEGMENT (in seconds) and pre-tag all fields:
 - start_sec: float (about 1.0s before the snap so coaches see alignment and motion)
 - end_sec: float (about 1.0s after the whistle / tackle / ball dead)
 - quarter: "1", "2", "3", "4", or "OT"
 - phase: "Offense", "Defense", or "Special Teams"
-- down: integer 1, 2, 3, or 4 (null for kickoffs/PATs if unclear)
-- distance: integer yards to go (e.g., 10, 4, null if unclear)
+- ai_down: integer 1, 2, 3, or 4 ONLY if visibly confirmed from sideline down markers, chains, scoreboard, or referee signals — NEVER guess when obscured or off-screen (return null when not visible or for kickoffs/PAT/2-pt tries)
+- ai_distance: integer yards to go (e.g., 10, 4) ONLY if visibly confirmed from the chain crew/first-down marker or scoreboard — NEVER guess when obscured (return null when not visible)
+- ai_dd_confidence: "high" (clear down box/chains/scoreboard), "medium" (partially visible marker or ref signal), "low" (brief/distant visual cue), or "none" (markers/chains/scoreboard not visible — ai_down and ai_distance must be null)
+- down: same as ai_down (nullable integer 1-4)
+- distance: same as ai_distance (nullable integer)
 - hash: "L" (left hash), "M" (middle), or "R" (right hash)
-- play_type: "Run", "Pass", "Kick", or "Punt"
+- play_type: "Run", "Pass", "Kick", "Punt", "Kickoff", or "PAT" (use "Kickoff" for kickoffs and "PAT" for extra-point kicks)
 - formation: e.g. "Shotgun", "Under Center", "Pistol", "Empty", "I-Form", "Trips", "Bunch", "Goal Line", "Special"
 - direction: "Left", "Middle", or "Right"
 - result: one of "Gain", "Loss", "Complete", "Incomplete", "TD", "Sack", "INT", "Fumble", "Penalty"
 - yards_gained: signed integer estimate of yards gained/lost
 - jersey_number: string of ball carrier or primary pass target jersey number if visible ("" if unreadable)
-- notes: concise 1-sentence coaching observation (e.g. concept, pressure, coverage, tackle)
+- notes: concise 1-sentence coaching observation (explicitly mention if it is a kickoff, PAT, or goal-line 2-point conversion try)
 - confidence: float between 0.0 and 1.0
+
+IMPORTANT ON DOWN & DISTANCE: Always check the sideline down box, chain crew, scoreboard, and referee arm/down signals in every clip. If those cues are obscured, out of frame, or unreadable, DO NOT GUESS — set ai_down: null, ai_distance: null, ai_dd_confidence: "none".
 
 Return ONLY valid JSON matching:
 {
@@ -63,6 +68,9 @@ Return ONLY valid JSON matching:
       "end_sec": 18.2,
       "quarter": "1",
       "phase": "Offense",
+      "ai_down": 1,
+      "ai_distance": 10,
+      "ai_dd_confidence": "high",
       "down": 1,
       "distance": 10,
       "hash": "L",
@@ -80,6 +88,8 @@ Return ONLY valid JSON matching:
 If no football plays occur in this segment (e.g. halftime or warmups), return {"plays": []}.
 """.strip()
 
+VALID_DD_CONFIDENCE = {"high", "medium", "low", "none"}
+
 
 def _pick_valid(val: Any, valid: set[str], default: str) -> str:
     if val is None:
@@ -94,6 +104,22 @@ def _pick_valid(val: Any, valid: set[str], default: str) -> str:
     return default
 
 
+def _parse_optional_down(val: Any) -> int | None:
+    try:
+        d = int(val) if val not in (None, "") else None
+        return d if (d is not None and 1 <= d <= 4) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_optional_distance(val: Any) -> int | None:
+    try:
+        d = int(val) if val not in (None, "") else None
+        return d if (d is not None and 0 <= d <= 99) else None
+    except (TypeError, ValueError):
+        return None
+
+
 def normalize_play_record(raw: dict[str, Any], offset_sec: float = 0.0) -> dict[str, Any] | None:
     """Normalize a single AI-detected play dict and shift timestamps by segment offset."""
     try:
@@ -106,19 +132,20 @@ def normalize_play_record(raw: dict[str, Any], offset_sec: float = 0.0) -> dict[
     if end <= start + 0.5:
         end = start + 4.5
 
-    down_val = raw.get("down")
-    try:
-        down = int(down_val) if down_val not in (None, "") else None
-        if down is not None and not (1 <= down <= 4):
-            down = None
-    except (TypeError, ValueError):
-        down = None
+    ai_down = _parse_optional_down(raw.get("ai_down", raw.get("down")))
+    ai_distance = _parse_optional_distance(raw.get("ai_distance", raw.get("distance")))
+    dd_conf_raw = raw.get("ai_dd_confidence")
+    if dd_conf_raw is not None:
+        ai_dd_confidence = _pick_valid(dd_conf_raw, VALID_DD_CONFIDENCE, "none")
+    else:
+        ai_dd_confidence = "medium" if (ai_down is not None and ai_distance is not None) else "none"
 
-    dist_val = raw.get("distance")
-    try:
-        distance = int(dist_val) if dist_val not in (None, "") else None
-    except (TypeError, ValueError):
-        distance = None
+    if ai_dd_confidence == "none":
+        ai_down = None
+        ai_distance = None
+
+    down = _parse_optional_down(raw.get("down")) if raw.get("down") is not None else ai_down
+    distance = _parse_optional_distance(raw.get("distance")) if raw.get("distance") is not None else ai_distance
 
     try:
         yards = int(raw.get("yards_gained") or 0)
@@ -138,6 +165,9 @@ def normalize_play_record(raw: dict[str, Any], offset_sec: float = 0.0) -> dict[
         "phase": _pick_valid(raw.get("phase"), VALID_PHASES, "Offense"),
         "down": down,
         "distance": distance,
+        "ai_down": ai_down,
+        "ai_distance": ai_distance,
+        "ai_dd_confidence": ai_dd_confidence,
         "hash": _pick_valid(raw.get("hash"), VALID_HASHES, "M"),
         "play_type": _pick_valid(raw.get("play_type"), VALID_PLAY_TYPES, "Run"),
         "formation": str(raw.get("formation") or "Shotgun").strip()[:40] or "Shotgun",
@@ -504,24 +534,33 @@ def run_gemini_analysis_job(
     job_id: int,
     replace_ai: bool = True,
     segment_analyzer: Callable[..., list[dict[str, Any]]] = analyze_segment_with_gemini,
+    tracker: Any = None,
+    manage_tracker_lifecycle: bool = True,
 ) -> dict[str, Any]:
     """End-to-end 15-min 720p/5fps proxy creation -> Gemini resumable tagging with playbook context -> proxy deletion."""
     import inspect
 
     game = db.get_game(game_id)
     if not game:
-        db.update_analysis_job(job_id, status="failed", error="Game not found.", message="Game not found.")
+        msg = "Game not found."
+        db.update_analysis_job(job_id, status="failed", error=msg, message=msg)
+        if tracker and manage_tracker_lifecycle:
+            tracker.fail(msg)
         return db.get_analysis_job(job_id)  # type: ignore[return-value]
 
     if not settings.gemini_api_key:
         msg = "GEMINI_API_KEY is not configured in .env. Add your key and restart to run AI tagging."
         db.update_analysis_job(job_id, status="failed", error=msg, message=msg)
+        if tracker and manage_tracker_lifecycle:
+            tracker.fail(msg)
         return db.get_analysis_job(job_id)  # type: ignore[return-value]
 
     video_path = Path(game["video_path"])
     if not video_path.is_file():
         msg = "Raw video file is missing on disk; cannot run Gemini analysis."
         db.update_analysis_job(job_id, status="failed", error=msg, message=msg)
+        if tracker and manage_tracker_lifecycle:
+            tracker.fail(msg)
         return db.get_analysis_job(job_id)  # type: ignore[return-value]
 
     # Automatically load Team Profile, Roster & Playbook files for prompt & multimodal context
@@ -546,15 +585,43 @@ def run_gemini_analysis_job(
             if (roster or playbook_files or team_profile.get("playbook_text"))
             else ""
         )
-        db.update_analysis_job(
-            job_id,
-            status="chunking",
-            progress_pct=10,
-            message=(
-                f"Creating {settings.proxy_height}p/{settings.proxy_fps}fps "
-                f"({settings.proxy_video_bitrate}) 15-minute proxy segments{ctx_note}..."
-            ),
+        start_msg = (
+            f"Creating {settings.proxy_height}p/{settings.proxy_fps}fps "
+            f"({settings.proxy_video_bitrate}) 15-minute proxy segments{ctx_note}..."
         )
+        db.update_analysis_job(job_id, status="chunking", progress_pct=5, message=start_msg)
+        if tracker:
+            tracker.update(
+                stage="proxying",
+                game_id=game_id,
+                progress_pct=10 if manage_tracker_lifecycle else 40,
+                message=start_msg,
+            )
+
+        def _on_proxy_progress(seg_num: int, seg_total: int, win_s: float, win_e: float, done: bool) -> None:
+            frac = (seg_num if done else (seg_num - 0.5)) / max(1, seg_total)
+            job_pct = 5 + int(frac * 25)
+            msg = (
+                f"Built proxy segment {seg_num} of {seg_total} ({win_s:.0f}s–{win_e:.0f}s)"
+                if done
+                else f"Building 15-min proxy segment {seg_num} of {seg_total} ({win_s:.0f}s–{win_e:.0f}s)..."
+            )
+            db.update_analysis_job(
+                job_id,
+                status="chunking",
+                total_segments=seg_total,
+                progress_pct=job_pct,
+                message=msg,
+            )
+            if tracker:
+                t_pct = job_pct if manage_tracker_lifecycle else (40 + int(frac * 20))
+                tracker.update(
+                    stage="proxying",
+                    progress_pct=t_pct,
+                    segments=(seg_num, seg_total),
+                    message=msg,
+                )
+
         segments = create_proxy_segments(
             source_video=video_path,
             output_dir=proxy_dir,
@@ -563,25 +630,45 @@ def run_gemini_analysis_job(
             height=settings.proxy_height,
             fps=settings.proxy_fps,
             video_bitrate=settings.proxy_video_bitrate,
+            progress_cb=_on_proxy_progress,
         )
         total = max(1, len(segments))
+        up_msg = f"Built {len(segments)} proxy segment(s). Uploading & analysing with Gemini..."
         db.update_analysis_job(
             job_id,
             status="uploading",
             total_segments=len(segments),
             completed_segments=0,
-            progress_pct=25,
-            message=f"Built {len(segments)} proxy segment(s). Starting resumable Gemini Files API upload...",
+            progress_pct=30,
+            message=up_msg,
         )
+        if tracker:
+            tracker.update(
+                stage="analyzing",
+                mark_pill_done="proxy_clip",
+                segments=(0, len(segments)),
+                progress_pct=30 if manage_tracker_lifecycle else 60,
+                message=up_msg,
+            )
 
         for idx, seg in enumerate(segments, start=1):
-            base_pct = 25 + int(((idx - 1) / total) * 65)
+            base_pct = 30 + int(((idx - 1) / total) * 60)
+            seg_msg = f"Uploading & analysing segment {idx} of {len(segments)} ({seg.start_offset_sec:.0f}s–{seg.end_offset_sec:.0f}s)..."
             db.update_analysis_job(
                 job_id,
                 status="analyzing",
                 progress_pct=base_pct,
-                message=f"Uploading & tagging segment {idx}/{len(segments)} ({seg.start_offset_sec:.0f}s–{seg.end_offset_sec:.0f}s)...",
+                message=seg_msg,
             )
+            if tracker:
+                t_pct = base_pct if manage_tracker_lifecycle else (60 + int(((idx - 1) / total) * 30))
+                tracker.update(
+                    stage="analyzing",
+                    segments=(idx, len(segments)),
+                    plays_detected=len(all_detected),
+                    progress_pct=t_pct,
+                    message=seg_msg,
+                )
             if accepts_context:
                 seg_plays = segment_analyzer(
                     seg,
@@ -596,32 +683,63 @@ def run_gemini_analysis_job(
 
             # Immediately remove this temporary proxy segment to keep disk usage low
             seg.path.unlink(missing_ok=True)
-            done_pct = 25 + int((idx / total) * 65)
+            done_pct = 30 + int((idx / total) * 60)
+            done_msg = f"Analysed segment {idx} of {len(segments)} ({len(all_detected)} plays detected so far); cleaned temp proxy."
             db.update_analysis_job(
                 job_id,
                 completed_segments=idx,
                 plays_detected=len(all_detected),
                 progress_pct=done_pct,
-                message=f"Finished segment {idx}/{len(segments)} ({len(seg_plays)} plays); deleted temp proxy.",
+                message=done_msg,
+            )
+            if tracker:
+                t_pct = done_pct if manage_tracker_lifecycle else (60 + int((idx / total) * 30))
+                tracker.update(
+                    stage="analyzing",
+                    segments=(idx, len(segments)),
+                    plays_detected=len(all_detected),
+                    progress_pct=t_pct,
+                    message=done_msg,
+                )
+
+        if tracker:
+            tracker.update(
+                stage="cleanup",
+                mark_pill_done="analyze",
+                progress_pct=94,
+                plays_detected=len(all_detected),
+                message="Saving plays to SQLite & cleaning up temporary proxy segments...",
             )
 
         deduped = deduplicate_plays(all_detected)
         db.bulk_insert_plays(game_id, deduped, replace_ai=replace_ai)
+        from backend.down_distance import recompute_all_calculated_dd
+
+        recompute_all_calculated_dd(db, game_id, update_unlocked_active=True)
+        final_msg = f"Detected {len(deduped)} plays via {settings.gemini_model}{ctx_note}. Temporary proxy segments cleaned up."
         db.update_analysis_job(
             job_id,
             status="completed",
             progress_pct=100,
             plays_detected=len(deduped),
             proxies_cleaned=1,
-            message=f"Detected {len(deduped)} plays via {settings.gemini_model}{ctx_note}. Temporary proxy segments cleaned up.",
+            message=final_msg,
         )
+        if tracker and manage_tracker_lifecycle:
+            tracker.complete(message=final_msg, plays_detected=len(deduped))
     except Exception as exc:
+        err_str = str(exc)
         db.update_analysis_job(
             job_id,
             status="failed",
-            error=str(exc),
-            message=f"Analysis failed: {exc}",
+            error=err_str,
+            message=f"Analysis failed: {err_str}",
         )
+        if tracker:
+            if manage_tracker_lifecycle:
+                tracker.fail(err_str, message=f"Analysis failed: {err_str}")
+            else:
+                tracker.update(add_error=err_str)
     finally:
         cleanup_proxy_dir(proxy_dir)
         db.update_analysis_job(job_id, proxies_cleaned=1)

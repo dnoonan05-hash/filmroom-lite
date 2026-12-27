@@ -44,6 +44,38 @@
     <!-- Toast Notification -->
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
+    <!-- Persistent Global Film Processing Status Bar (visible across all tabs when active/recent) -->
+    <section id="globalPipelineBar" class="pipeline-bar hidden" aria-label="Live Film Processing Status">
+      <div class="pipeline-bar-main">
+        <div class="pipeline-bar-left">
+          <span id="globalPipelineDot" class="pipeline-dot"></span>
+          <div class="pipeline-bar-copy">
+            <div class="pipeline-bar-title-row">
+              <strong id="globalPipelineTitle">Film Processing</strong>
+              <span id="globalPipelineStage" class="pipeline-stage-tag">Downloading</span>
+              <span id="globalPipelineElapsed" class="muted mono">0s</span>
+            </div>
+            <div id="globalPipelineMsg" class="pipeline-bar-msg">Ready</div>
+          </div>
+        </div>
+        <div class="pipeline-bar-right">
+          <span id="globalPipelineCounters" class="pipeline-counters mono"></span>
+          <span id="globalPipelinePct" class="pipeline-pct mono">0%</span>
+          <button id="btnGlobalPipelineRetry" class="btn btn-amber btn-xs hidden">Retry</button>
+          <button id="btnGlobalPipelineExpand" class="btn btn-ghost btn-xs" aria-expanded="false">Details</button>
+          <button id="btnGlobalPipelineDismiss" class="btn btn-ghost btn-xs hidden" title="Dismiss status bar">Dismiss</button>
+        </div>
+      </div>
+      <div class="pipeline-progress-track">
+        <div id="globalPipelineFill" class="pipeline-progress-fill" style="width:0%"></div>
+      </div>
+      <div id="globalPipelineDetails" class="pipeline-bar-details hidden">
+        <div id="globalPipelineSteps" class="pipeline-steps"></div>
+        <div id="globalPipelineMeta" class="pipeline-meta-row mono"></div>
+        <div id="globalPipelineError" class="pipeline-error-box hidden"></div>
+      </div>
+    </section>
+
     <!-- ==================== VIEW 1: REVIEW FILM ==================== -->
     <section id="viewReview" class="view active" aria-label="Fast Film Review">
       <div class="review-layout">
@@ -120,6 +152,9 @@
 
           <!-- Compact Mobile Play Switcher -->
           <div id="mobilePlayStrip" class="mobile-play-strip" aria-label="Quick play switcher"></div>
+          <div class="mobile-recalc-row">
+            <button id="btnRecalcGameDDMobile" class="btn btn-secondary btn-xs">Recalculate D&amp;D &amp; Score Flags</button>
+          </div>
 
           <!-- Desktop Play Sheet Queue -->
           <div class="card queue-card">
@@ -129,6 +164,7 @@
                 <span id="queueProgressText" class="muted">0 / 0 confirmed</span>
               </div>
               <div class="queue-actions">
+                <button id="btnRecalcGameDD" class="btn btn-secondary btn-xs" title="Retroactively run D&amp;D chaining and sequence-based TD/2-Pt detection without re-running Gemini">Recalculate D&amp;D &amp; Score Flags</button>
                 <button id="btnAnalyzeFromQueue" class="btn btn-secondary btn-xs">AI Pre-Tag (Gemini)</button>
                 <button id="btnAddPlayQueue" class="btn btn-ghost btn-xs">+ Add Play</button>
               </div>
@@ -225,6 +261,12 @@
                 </div>
               </div>
 
+              <!-- Redundant Down & Distance Cross-Check + Penalty Effect + Drive Recalculate -->
+              <div id="ddRedundancyBox" class="dd-redundancy-box hidden"></div>
+
+              <!-- Sequence-Based Score & 2-Pt Conversion Box -->
+              <div id="scoreSequenceBox" class="score-sequence-box hidden"></div>
+
               <!-- Hash & Play Type -->
               <div class="field-row-2">
                 <div class="field-group">
@@ -237,11 +279,13 @@
                 </div>
                 <div class="field-group">
                   <label class="field-label">Play Type</label>
-                  <div class="pill-group" data-field="play_type">
+                  <div class="pill-group pill-wrap" data-field="play_type">
                     <button class="pill" data-val="Run">Run</button>
                     <button class="pill" data-val="Pass">Pass</button>
                     <button class="pill" data-val="Kick">Kick</button>
                     <button class="pill" data-val="Punt">Punt</button>
+                    <button class="pill" data-val="Kickoff">Kickoff</button>
+                    <button class="pill" data-val="PAT">PAT</button>
                   </div>
                 </div>
               </div>
@@ -438,6 +482,40 @@
     <!-- ==================== VIEW 3: IMPORT, GEMINI & VEO SYNC ==================== -->
     <section id="viewImport" class="view" aria-label="Import Game, Gemini Pre-Tagging and Veo Automation">
       <div class="import-grid">
+        <!-- Detailed Live Film Processing Pipeline Tracker -->
+        <div id="pipelineTrackerCard" class="card panel-card full-span pipeline-card">
+          <div class="card-header">
+            <div class="pipeline-card-heading">
+              <span id="cardPipelineDot" class="pipeline-dot"></span>
+              <div>
+                <h2 id="cardPipelineTitle">Film Processing Pipeline</h2>
+                <span id="cardPipelineSub" class="muted">Live status across Download, Proxy / Clip, Gemini AI Analyse, and Cleanup</span>
+              </div>
+            </div>
+            <div class="pipeline-card-actions">
+              <span id="cardPipelineStateBadge" class="status-pill status-manual">Idle</span>
+              <span id="cardPipelineElapsed" class="muted mono">0s</span>
+              <button id="btnCardPipelineRetry" class="btn btn-amber btn-xs hidden">Retry</button>
+              <button id="btnCardPipelineDismiss" class="btn btn-ghost btn-xs hidden">Dismiss</button>
+            </div>
+          </div>
+
+          <div id="cardPipelineSteps" class="pipeline-steps"></div>
+
+          <div class="pipeline-card-progress-wrap">
+            <div class="pipeline-card-progress-top">
+              <span id="cardPipelineMsg">Idle — start a Veo import, Gemini AI analysis, or ffmpeg clip slice to track live progress here.</span>
+              <strong id="cardPipelinePct" class="mono">0%</strong>
+            </div>
+            <div class="pipeline-progress-track pipeline-progress-track-lg">
+              <div id="cardPipelineFill" class="pipeline-progress-fill" style="width:0%"></div>
+            </div>
+          </div>
+
+          <div id="cardPipelineStats" class="pipeline-stats-grid"></div>
+          <div id="cardPipelineError" class="pipeline-error-box hidden"></div>
+        </div>
+
         <!-- Import New Game MP4 -->
         <div class="card panel-card">
           <div class="card-header">
