@@ -247,7 +247,7 @@ def compute_coaching_stats(
         j = str(p.get("jersey_number") or "").replace("#", "").strip()
         if not j:
             continue
-        if jersey_clean and jersey_clean not in j.lower():
+        if jersey_clean and j.lower() != jersey_clean:
             continue
         player_groups[j].append(p)
 

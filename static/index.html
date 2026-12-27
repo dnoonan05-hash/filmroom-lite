@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261227c" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261227d" />
 </head>
 <body>
   <header class="topbar">
@@ -586,7 +586,12 @@
 
           <div id="geminiStatusBox" class="info-box"></div>
 
-          <div class="action-row">
+          <div class="action-row wrap-row">
+            <select id="selProxySegDuration" class="game-select" style="max-width:210px" aria-label="Proxy segment length" title="Shorter segments (7-10 min) keep JSON compact on high-tempo games; cached segments are reused on retry">
+              <option value="900">15-min segments (default)</option>
+              <option value="600">10-min segments (dense)</option>
+              <option value="420">7-min segments (high-tempo)</option>
+            </select>
             <button id="btnRunGemini" class="btn btn-primary">Analyze Active Game with Gemini</button>
           </div>
           <div id="importJobStatus" class="muted mono small-gap"></div>
@@ -915,7 +920,7 @@
     </div>
   </div>
 
-  <script src="/static/charts.js?v=20261227c"></script>
-  <script src="/static/app.js?v=20261227c"></script>
+  <script src="/static/charts.js?v=20261227d"></script>
+  <script src="/static/app.js?v=20261227d"></script>
 </body>
 </html>

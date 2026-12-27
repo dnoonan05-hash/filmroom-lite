@@ -1573,15 +1573,21 @@ kbd {
   .nav-tabs {
     order: 3;
     width: 100%;
-    overflow-x: auto;
-    scrollbar-width: none;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+    overflow-x: visible;
   }
 
   .nav-tab {
-    flex: 1 0 auto;
+    flex: none;
     text-align: center;
-    padding: 7px 10px;
+    padding: 8px 6px;
+    min-height: 36px;
     font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .topbar-actions {

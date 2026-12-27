@@ -182,12 +182,37 @@ def create_proxy_segments(
     fps: int = 5,
     video_bitrate: str = "900k",
     progress_cb: Any = None,
+    reuse_existing: bool = True,
 ) -> list[ProxySegment]:
-    """Create lightweight 720p/5fps (~900kbps) 15-minute proxy segments for Gemini Files API."""
+    """Create lightweight 720p/5fps (~900kbps) proxy segments for Gemini Files API, reusing valid cached segments on disk."""
     ensure_ffmpeg_installed()
     src = Path(source_video)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    src_stat = src.stat()
+    expected_meta = {
+        "source_path": str(src.resolve()),
+        "source_size": int(src_stat.st_size),
+        "source_mtime_ns": int(src_stat.st_mtime_ns),
+        "segment_seconds": int(segment_seconds),
+        "overlap_seconds": int(overlap_seconds),
+        "height": int(height),
+        "fps": int(fps),
+        "video_bitrate": str(video_bitrate),
+    }
+    meta_path = out_dir / ".proxy_meta.json"
+    cache_valid = False
+    if reuse_existing and meta_path.is_file():
+        try:
+            existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            cache_valid = existing_meta == expected_meta
+        except Exception:
+            cache_valid = False
+    if not cache_valid:
+        for stale in out_dir.glob("proxy_seg_*.mp4"):
+            stale.unlink(missing_ok=True)
+        meta_path.write_text(json.dumps(expected_meta), encoding="utf-8")
 
     meta = probe_video(src)
     windows = compute_segment_windows(meta.duration_sec, segment_seconds, overlap_seconds)
@@ -196,46 +221,58 @@ def create_proxy_segments(
 
     vf = f"scale=-2:'min(ih,{int(height)})',fps={int(fps)}"
     for idx, (win_start, win_end) in enumerate(windows):
-        if progress_cb:
-            progress_cb(idx + 1, total_windows, win_start, win_end, False)
         seg_dur = max(1.0, win_end - win_start)
         seg_path = out_dir / f"proxy_seg_{idx:03d}.mp4"
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-ss",
-            f"{win_start:.2f}",
-            "-i",
-            str(src),
-            "-t",
-            f"{seg_dur:.2f}",
-            "-vf",
-            vf,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-b:v",
-            video_bitrate,
-            "-maxrate",
-            "1100k",
-            "-bufsize",
-            "1800k",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-ac",
-            "1",
-            "-b:a",
-            "32k",
-            "-movflags",
-            "+faststart",
-            str(seg_path),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"ffmpeg proxy generation failed on segment {idx}: {res.stderr[-400:]}")
+
+        reused = False
+        if reuse_existing and cache_valid and seg_path.is_file() and seg_path.stat().st_size > 1024:
+            try:
+                seg_meta = probe_video(seg_path)
+                if seg_meta.duration_sec >= max(0.5, min(seg_dur * 0.5, 2.0)):
+                    reused = True
+            except Exception:
+                reused = False
+
+        if not reused:
+            if progress_cb:
+                progress_cb(idx + 1, total_windows, win_start, win_end, False)
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                f"{win_start:.2f}",
+                "-i",
+                str(src),
+                "-t",
+                f"{seg_dur:.2f}",
+                "-vf",
+                vf,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-b:v",
+                video_bitrate,
+                "-maxrate",
+                "1100k",
+                "-bufsize",
+                "1800k",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-ac",
+                "1",
+                "-b:a",
+                "32k",
+                "-movflags",
+                "+faststart",
+                str(seg_path),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"ffmpeg proxy generation failed on segment {idx}: {res.stderr[-400:]}")
+
         segments.append(
             ProxySegment(
                 index=idx,

@@ -349,6 +349,8 @@
   }
 
   async function selectGame(gameId) {
+    clearInterval(state.jobPollTimer);
+    state.jobPollTimer = null;
     state.activeGameId = Number(gameId);
     state.activeGame = state.games.find((g) => g.id === state.activeGameId) || (await api(`/api/games/${gameId}`));
     state.plays = await api(`/api/games/${gameId}/plays`);
@@ -1613,9 +1615,10 @@
         showToast("Retrying Veo auto-sync...");
         startVeoSyncPolling();
       } else if (rp.action === "gemini_analysis" && rp.game_id) {
-        const job = await api(`/api/games/${rp.game_id}/analyze?replace_ai=${rp.replace_ai !== false}`, { method: "POST" });
+        const segQs = rp.segment_seconds ? `&segment_seconds=${encodeURIComponent(rp.segment_seconds)}` : "";
+        const job = await api(`/api/games/${rp.game_id}/analyze?replace_ai=${rp.replace_ai !== false}${segQs}`, { method: "POST" });
         updateAnalysisBanner(job);
-        showToast("Retrying Gemini AI analysis...");
+        showToast("Retrying Gemini AI analysis (reusing cached proxies)...");
         startJobPolling();
       } else if (rp.action === "slice_clips" && rp.game_id) {
         showToast("Retrying ffmpeg clip slicing...");
@@ -1691,7 +1694,10 @@
   async function startGeminiAnalysis() {
     if (!state.activeGameId) return;
     try {
-      const job = await api(`/api/games/${state.activeGameId}/analyze`, { method: "POST" });
+      const segSel = $("selProxySegDuration");
+      const segVal = segSel && segSel.value ? Number(segSel.value) : null;
+      const segQs = segVal ? `?segment_seconds=${encodeURIComponent(segVal)}` : "";
+      const job = await api(`/api/games/${state.activeGameId}/analyze${segQs}`, { method: "POST" });
       showToast("Started two-stage Gemini 3.x film analysis...");
       state.wasPipelineActive = true;
       updateAnalysisBanner(job);
@@ -1761,8 +1767,12 @@
           await pollPipelineStatusOnce();
         } else if (job.status === "failed") {
           clearInterval(state.jobPollTimer);
+          state.jobPollTimer = null;
           showToast(job.error || "Gemini analysis failed", true);
           await pollPipelineStatusOnce();
+        } else if (job.status === "idle" && !job.pipeline?.active) {
+          clearInterval(state.jobPollTimer);
+          state.jobPollTimer = null;
         }
       } catch (_) {}
     }, 2000);
@@ -2034,6 +2044,11 @@
 
     // Gemini & Storage buttons
     $("btnRunGemini").addEventListener("click", startGeminiAnalysis);
+    if ($("selProxySegDuration")) {
+      $("selProxySegDuration").addEventListener("change", (e) => {
+        e.target.dataset.userEdited = "1";
+      });
+    }
 
     $("chkAutoDeleteRaw").addEventListener("change", async (e) => {
       try {

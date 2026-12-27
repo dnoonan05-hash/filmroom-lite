@@ -6,9 +6,10 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import httpx
+from pydantic import BaseModel
 
 from backend.config import (
     DEFAULT_GEMINI_ANALYSIS_MODEL,
@@ -34,6 +35,8 @@ GEMINI_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/fil
 GEMINI_FILES_BASE = "https://generativelanguage.googleapis.com/v1beta"
 UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB resumable upload chunks
 INLINE_CLIP_MAX_BYTES = 15 * 1024 * 1024  # 15 MiB inline threshold for sliced play clips
+DEFAULT_MAX_OUTPUT_TOKENS = 32768
+SEGMENT_MAX_RETRIES = 2  # Up to 2 retries (3 total attempts) per segment on parse/transient failures
 FALLBACK_GEMINI_MODEL = DEFAULT_GEMINI_SEGMENTATION_MODEL
 VALID_THINKING_LEVELS = {"minimal", "low", "medium", "high"}
 
@@ -54,7 +57,59 @@ VALID_RESULTS = {
     "Penalty",
 }
 
-PLAY_SEGMENTATION_PROMPT = """
+
+class SegmentationPlaySchema(BaseModel):
+    start_sec: float
+    end_sec: float
+    confidence: float
+
+
+class SegmentationResponseSchema(BaseModel):
+    plays: list[SegmentationPlaySchema]
+
+
+class SingleClipPlaySchema(BaseModel):
+    quarter: str
+    phase: str
+    ai_down: Optional[int] = None
+    ai_distance: Optional[int] = None
+    ai_dd_confidence: str
+    down: Optional[int] = None
+    distance: Optional[int] = None
+    hash: str
+    play_type: str
+    formation: str
+    direction: str
+    result: str
+    yards_gained: int
+    jersey_number: str
+    notes: str
+    confidence: float
+
+
+class SingleClipResponseSchema(BaseModel):
+    play: SingleClipPlaySchema
+
+
+class BatchClipPlaySchema(SingleClipPlaySchema):
+    play_id: int
+
+
+class FullPlayTagSchema(SingleClipPlaySchema):
+    start_sec: float
+    end_sec: float
+
+
+class PlayExtractionResponseSchema(BaseModel):
+    plays: list[FullPlayTagSchema]
+
+
+COMPACT_JSON_OUTPUT_RULES = (
+    "OUTPUT FORMAT RULES (STRICT): Emit ONLY compact minified JSON on a single line with NO pretty-printing whitespace, "
+    "NO indentation, and NO markdown fences. Keep every `notes` string ultra-short (max 10 words, plain text, no quotes or newlines)."
+)
+
+PLAY_SEGMENTATION_PROMPT = f"""
 You are an American football film segmentation assistant processing a raw Veo sideline/endzone game video segment.
 Your ONLY task in Stage 1 is to detect EVERY live snap-to-whistle football play (including kickoffs, PAT extra-point kicks, and 2-point conversion tries) and return accurate clip timestamps RELATIVE TO THE START OF THIS VIDEO SEGMENT (in seconds).
 
@@ -64,18 +119,15 @@ For each live play, return:
 - end_sec: float (about 1.0s after the whistle / tackle / ball dead)
 - confidence: float between 0.0 and 1.0
 
-Return ONLY valid JSON matching:
-{
-  "plays": [
-    {"start_sec": 12.5, "end_sec": 18.2, "confidence": 0.92}
-  ]
-}
-If no live football plays occur in this segment, return {"plays": []}.
+{COMPACT_JSON_OUTPUT_RULES}
+Return ONLY compact JSON matching:
+{{"plays":[{{"start_sec":12.5,"end_sec":18.2,"confidence":0.92}}]}}
+If no live football plays occur in this segment, return {{"plays":[]}}.
 """.strip()
 
-CLIP_ANALYSIS_PROMPT = """
+CLIP_ANALYSIS_PROMPT = f"""
 You are an expert American football video coordinator analysing a single already-sliced snap-to-whistle play clip.
-Watch the play clip carefully and return detailed coaching tags in valid JSON:
+Watch the play clip carefully and return detailed coaching tags in compact JSON:
 - quarter: "1", "2", "3", "4", or "OT"
 - phase: "Offense", "Defense", or "Special Teams"
 - ai_down: integer 1, 2, 3, or 4 ONLY if visibly confirmed from sideline down markers, chains, scoreboard, or referee signals — NEVER guess when obscured or off-screen (return null when not visible or for kickoffs/PAT/2-pt tries)
@@ -90,35 +142,17 @@ Watch the play clip carefully and return detailed coaching tags in valid JSON:
 - result: one of "Gain", "Loss", "Complete", "Incomplete", "TD", "Sack", "INT", "Fumble", "Penalty"
 - yards_gained: signed integer estimate of yards gained/lost
 - jersey_number: string of ball carrier or primary pass target jersey number if visible ("" if unreadable)
-- notes: concise 1-sentence coaching observation (explicitly mention if it is a kickoff, PAT, or goal-line 2-point conversion try)
+- notes: ultra-short coaching observation (max 10 words, no quotes or newlines; note kickoff, PAT, or 2-pt try)
 - confidence: float between 0.0 and 1.0
 
 IMPORTANT ON DOWN & DISTANCE: Always check the sideline down box, chain crew, scoreboard, and referee arm/down signals in the clip. If those cues are obscured, out of frame, or unreadable, DO NOT GUESS — set ai_down: null, ai_distance: null, ai_dd_confidence: "none".
 
-Return ONLY valid JSON matching:
-{
-  "play": {
-    "quarter": "1",
-    "phase": "Offense",
-    "ai_down": 1,
-    "ai_distance": 10,
-    "ai_dd_confidence": "high",
-    "down": 1,
-    "distance": 10,
-    "hash": "L",
-    "play_type": "Run",
-    "formation": "Shotgun",
-    "direction": "Right",
-    "result": "Gain",
-    "yards_gained": 6,
-    "jersey_number": "24",
-    "notes": "Inside zone bounce right.",
-    "confidence": 0.91
-  }
-}
+{COMPACT_JSON_OUTPUT_RULES}
+Return ONLY compact JSON matching:
+{{"play":{{"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","play_type":"Run","formation":"Shotgun","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"Inside zone bounce right","confidence":0.91}}}}
 """.strip()
 
-PLAY_EXTRACTION_PROMPT = """
+PLAY_EXTRACTION_PROMPT = f"""
 You are an expert American football video coordinator breaking down raw Veo sideline/endzone game footage.
 Watch this video segment carefully and detect EVERY live snap-to-whistle football play (including kickoffs, PAT extra-point kicks, and 2-point conversion tries near the goal line).
 
@@ -139,37 +173,15 @@ For each play, return accurate timestamps RELATIVE TO THE START OF THIS VIDEO SE
 - result: one of "Gain", "Loss", "Complete", "Incomplete", "TD", "Sack", "INT", "Fumble", "Penalty"
 - yards_gained: signed integer estimate of yards gained/lost
 - jersey_number: string of ball carrier or primary pass target jersey number if visible ("" if unreadable)
-- notes: concise 1-sentence coaching observation (explicitly mention if it is a kickoff, PAT, or goal-line 2-point conversion try)
+- notes: ultra-short coaching observation (max 10 words, no quotes or newlines; note kickoff, PAT, or 2-pt try)
 - confidence: float between 0.0 and 1.0
 
 IMPORTANT ON DOWN & DISTANCE: Always check the sideline down box, chain crew, scoreboard, and referee arm/down signals in every clip. If those cues are obscured, out of frame, or unreadable, DO NOT GUESS — set ai_down: null, ai_distance: null, ai_dd_confidence: "none".
 
-Return ONLY valid JSON matching:
-{
-  "plays": [
-    {
-      "start_sec": 12.5,
-      "end_sec": 18.2,
-      "quarter": "1",
-      "phase": "Offense",
-      "ai_down": 1,
-      "ai_distance": 10,
-      "ai_dd_confidence": "high",
-      "down": 1,
-      "distance": 10,
-      "hash": "L",
-      "play_type": "Run",
-      "formation": "Shotgun",
-      "direction": "Right",
-      "result": "Gain",
-      "yards_gained": 6,
-      "jersey_number": "24",
-      "notes": "Inside zone bounce right.",
-      "confidence": 0.88
-    }
-  ]
-}
-If no football plays occur in this segment (e.g. halftime or warmups), return {"plays": []}.
+{COMPACT_JSON_OUTPUT_RULES}
+Return ONLY compact JSON matching:
+{{"plays":[{{"start_sec":12.5,"end_sec":18.2,"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","play_type":"Run","formation":"Shotgun","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"Inside zone bounce right","confidence":0.88}}]}}
+If no football plays occur in this segment (e.g. halftime or warmups), return {{"plays":[]}}.
 """.strip()
 
 VALID_DD_CONFIDENCE = {"high", "medium", "low", "none"}
@@ -265,21 +277,144 @@ def normalize_play_record(raw: dict[str, Any], offset_sec: float = 0.0) -> dict[
     }
 
 
-def parse_gemini_plays_json(text: str, offset_sec: float = 0.0) -> list[dict[str, Any]]:
-    """Parse Gemini JSON text (tolerating fenced code blocks) into normalized play dicts."""
+def strip_markdown_fences(text: str) -> str:
+    """Strip leading/trailing markdown code fences even when output was truncated before the closing fence."""
     cleaned = (text or "").strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
-        if lines and lines[0].startswith("```"):
+        if lines and lines[0].lstrip().startswith("```"):
             lines = lines[1:]
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         cleaned = "\n".join(lines).strip()
+    return cleaned
 
-    data = json.loads(cleaned)
-    raw_plays = data.get("plays", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+
+def _escape_control_chars_in_json_strings(text: str) -> str:
+    """Escape raw newlines/tabs/control chars inside JSON string literals so json.loads succeeds."""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                out.append(ch)
+                escaped = False
+            elif ch == "\\":
+                out.append(ch)
+                escaped = True
+            elif ch == '"':
+                out.append(ch)
+                in_string = False
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            elif ord(ch) < 0x20:
+                out.append(" ")
+            else:
+                out.append(ch)
+        else:
+            out.append(ch)
+            if ch == '"':
+                in_string = True
+    return "".join(out)
+
+
+def _repair_json_fragment(text: str) -> str:
+    """Apply safe syntactic repairs (escape raw string control chars, strip trailing commas)."""
+    fixed = _escape_control_chars_in_json_strings(text)
+    fixed = re.sub(r",(\s*[}\]])", r"\1", fixed)
+    return fixed
+
+
+def _salvage_complete_json_objects_from_array(text: str) -> list[dict[str, Any]]:
+    """Salvage every complete top-level JSON object from a truncated/malformed plays array."""
+    # Prefer the array after `"plays"` if present; otherwise use the first `[` in the text.
+    arr_idx = -1
+    m_plays = re.search(r'"plays"\s*:\s*\[', text)
+    if m_plays:
+        arr_idx = m_plays.end() - 1
+    else:
+        arr_idx = text.find("[")
+    if arr_idx == -1:
+        return []
+
+    salvaged: list[dict[str, Any]] = []
+    in_string = False
+    escaped = False
+    depth = 0
+    obj_start = -1
+
+    for idx in range(arr_idx + 1, len(text)):
+        ch = text[idx]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            if depth == 0:
+                obj_start = idx
+            depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and obj_start != -1:
+                    chunk = text[obj_start : idx + 1]
+                    obj_start = -1
+                    parsed_obj: Any = None
+                    try:
+                        parsed_obj = json.loads(chunk)
+                    except json.JSONDecodeError:
+                        try:
+                            parsed_obj = json.loads(_repair_json_fragment(chunk))
+                        except json.JSONDecodeError:
+                            parsed_obj = None
+                    if isinstance(parsed_obj, dict):
+                        salvaged.append(parsed_obj)
+        elif ch == "]" and depth == 0:
+            break
+
+    return salvaged
+
+
+def parse_gemini_plays_json(text: str, offset_sec: float = 0.0) -> list[dict[str, Any]]:
+    """Parse Gemini JSON text defensively, salvaging complete play objects from truncated arrays."""
+    cleaned = strip_markdown_fences(text)
+    if not cleaned:
+        raise json.JSONDecodeError("Empty Gemini JSON response", cleaned, 0)
+
+    raw_plays: list[Any] | None = None
+    first_err: json.JSONDecodeError | None = None
+    try:
+        data = json.loads(cleaned)
+        raw_plays = data.get("plays", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    except json.JSONDecodeError as exc:
+        first_err = exc
+        # 1. Try lightweight repair (escaped raw control chars + trailing commas)
+        repaired = _repair_json_fragment(cleaned)
+        try:
+            data = json.loads(repaired)
+            raw_plays = data.get("plays", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        except json.JSONDecodeError:
+            # 2. Salvage all complete play objects before a truncated or malformed tail
+            salvaged = _salvage_complete_json_objects_from_array(cleaned)
+            if salvaged:
+                raw_plays = salvaged
+            else:
+                raise first_err
+
     results: list[dict[str, Any]] = []
-    for item in raw_plays:
+    for item in raw_plays or []:
         if isinstance(item, dict):
             norm = normalize_play_record(item, offset_sec=offset_sec)
             if norm:
@@ -531,22 +666,33 @@ def build_play_extraction_prompt(
     return PLAY_EXTRACTION_PROMPT + ctx
 
 
-def build_gemini_generation_config(thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL) -> Any:
-    """Build a Gemini 3.8-compatible GenerateContentConfig.
+def build_gemini_generation_config(
+    thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL,
+    response_schema: Any = None,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+) -> Any:
+    """Build a Gemini 3.x-compatible GenerateContentConfig with compact structured JSON output.
 
+    - Enforces response_mime_type="application/json" and strict Pydantic response_schema when supplied.
+    - Sets max_output_tokens safely (default 32768) to avoid output truncation on dense segments.
     - Omits deprecated sampling parameters (temperature, top_p, top_k,
       frequency_penalty, presence_penalty, candidate_count).
-    - Uses thinking_level ('medium' or 'low') instead of deprecated thinking_budget.
+    - Uses thinking_level ('minimal', 'low', 'medium', 'high') instead of deprecated thinking_budget.
     """
     from google.genai import types
 
     level = str(thinking_level or DEFAULT_GEMINI_THINKING_LEVEL).strip().lower()
     if level not in VALID_THINKING_LEVELS:
         level = DEFAULT_GEMINI_THINKING_LEVEL
-    return types.GenerateContentConfig(
-        response_mime_type="application/json",
-        thinking_config=types.ThinkingConfig(thinking_level=level),
-    )
+
+    kwargs: dict[str, Any] = {
+        "response_mime_type": "application/json",
+        "max_output_tokens": max(1024, int(max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS)),
+        "thinking_config": types.ThinkingConfig(thinking_level=level),
+    }
+    if response_schema is not None:
+        kwargs["response_schema"] = response_schema
+    return types.GenerateContentConfig(**kwargs)
 
 
 def is_rate_limit_error(exc: Exception) -> bool:
@@ -686,7 +832,10 @@ def analyze_segment_with_gemini(
             contents.append(active_prompt)
 
             genai_client = genai.Client(api_key=api_key)
-            gen_config = build_gemini_generation_config(thinking_level=thinking_level)
+            gen_config = build_gemini_generation_config(
+                thinking_level=thinking_level,
+                response_schema=PlayExtractionResponseSchema,
+            )
             response = call_with_rate_limit_backoff(
                 lambda: genai_client.models.generate_content(
                     model=model_name,
@@ -696,7 +845,7 @@ def analyze_segment_with_gemini(
                 sleep_fn=sleep_fn,
                 on_retry=on_retry,
             )
-            raw_text = response.text or '{"plays": []}'
+            raw_text = response.text or '{"plays":[]}'
 
         return parse_gemini_plays_json(raw_text, offset_sec=segment.start_offset_sec)
     finally:
@@ -716,24 +865,21 @@ def build_clip_analysis_prompt(
 
 
 def parse_clip_analysis_json(raw_text: str, start_sec: float, end_sec: float) -> dict[str, Any]:
-    """Parse Stage 2 single-clip Gemini JSON response into a normalized play tag dict."""
-    text = (raw_text or "").strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
+    """Parse Stage 2 single-clip Gemini JSON response defensively into a normalized play tag dict."""
+    text = strip_markdown_fences(raw_text)
 
     parsed: Any = {}
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
-        s_obj = text.find("{")
-        e_obj = text.rfind("}")
-        if s_obj != -1 and e_obj != -1 and e_obj > s_obj:
-            parsed = json.loads(text[s_obj : e_obj + 1])
+        repaired = _repair_json_fragment(text)
+        try:
+            parsed = json.loads(repaired)
+        except json.JSONDecodeError:
+            s_obj = repaired.find("{")
+            e_obj = repaired.rfind("}")
+            if s_obj != -1 and e_obj != -1 and e_obj > s_obj:
+                parsed = json.loads(repaired[s_obj : e_obj + 1])
 
     raw_play: dict[str, Any] = {}
     if isinstance(parsed, dict):
@@ -772,7 +918,7 @@ def segment_video_with_gemini(
     on_retry: Callable[[int, int, float, Exception], None] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
-    """Stage 1: Upload one 15-min 720p proxy segment and detect play start/end timestamps with minimal thinking."""
+    """Stage 1: Upload one proxy segment and detect play start/end timestamps with compact structured JSON."""
     active_prompt = prompt or PLAY_SEGMENTATION_PROMPT
     uploaded = call_with_rate_limit_backoff(
         lambda: uploader(
@@ -806,7 +952,10 @@ def segment_video_with_gemini(
                 active_prompt,
             ]
             genai_client = genai.Client(api_key=api_key)
-            gen_config = build_gemini_generation_config(thinking_level=thinking_level)
+            gen_config = build_gemini_generation_config(
+                thinking_level=thinking_level,
+                response_schema=SegmentationResponseSchema,
+            )
             response = call_with_rate_limit_backoff(
                 lambda: genai_client.models.generate_content(
                     model=model_name,
@@ -816,7 +965,7 @@ def segment_video_with_gemini(
                 sleep_fn=sleep_fn,
                 on_retry=on_retry,
             )
-            raw_text = response.text or '{"plays": []}'
+            raw_text = response.text or '{"plays":[]}'
 
         return parse_gemini_plays_json(raw_text, offset_sec=segment.start_offset_sec)
     finally:
@@ -908,7 +1057,10 @@ def analyze_clip_with_gemini(
             contents.append(active_prompt)
 
             genai_client = genai.Client(api_key=api_key)
-            gen_config = build_gemini_generation_config(thinking_level=thinking_level)
+            gen_config = build_gemini_generation_config(
+                thinking_level=thinking_level,
+                response_schema=SingleClipResponseSchema,
+            )
             response = call_with_rate_limit_backoff(
                 lambda: genai_client.models.generate_content(
                     model=model_name,
@@ -918,7 +1070,7 @@ def analyze_clip_with_gemini(
                 sleep_fn=sleep_fn,
                 on_retry=on_retry,
             )
-            raw_text = response.text or '{"play": {}}'
+            raw_text = response.text or '{"play":{}}'
 
         return parse_clip_analysis_json(raw_text, start_sec=start_sec, end_sec=end_sec)
     finally:
@@ -960,33 +1112,14 @@ For EVERY play listed above (expected play_id list: {expected_ids}), watch its e
 - result: one of "Gain", "Loss", "Complete", "Incomplete", "TD", "Sack", "INT", "Fumble", "Penalty"
 - yards_gained: signed integer estimate of yards gained/lost
 - jersey_number: string of ball carrier or primary pass target jersey number if visible ("" if unreadable)
-- notes: concise 1-sentence coaching observation (explicitly mention if it is a kickoff, PAT, or goal-line 2-point conversion try)
+- notes: ultra-short coaching observation (max 10 words, no quotes or newlines; note kickoff, PAT, or 2-pt try)
 - confidence: float between 0.0 and 1.0
 
 IMPORTANT ON DOWN & DISTANCE: Always check the sideline down box, chain crew, scoreboard, and referee arm/down signals in every clip. If obscured or unreadable, DO NOT GUESS — set ai_down: null, ai_distance: null, ai_dd_confidence: "none".
 
-Return ONLY a strict JSON array with EXACTLY {len(batch_manifest)} objects — one object per play_id in {expected_ids}:
-[
-  {{
-    "play_id": {expected_ids[0]},
-    "quarter": "1",
-    "phase": "Offense",
-    "ai_down": 1,
-    "ai_distance": 10,
-    "ai_dd_confidence": "high",
-    "down": 1,
-    "distance": 10,
-    "hash": "L",
-    "play_type": "Run",
-    "formation": "Shotgun",
-    "direction": "Right",
-    "result": "Gain",
-    "yards_gained": 6,
-    "jersey_number": "24",
-    "notes": "Inside zone bounce right.",
-    "confidence": 0.91
-  }}
-]
+{COMPACT_JSON_OUTPUT_RULES}
+Return ONLY a compact JSON array with EXACTLY {len(batch_manifest)} objects — one object per play_id in {expected_ids}:
+[{{"play_id":{expected_ids[0]},"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","play_type":"Run","formation":"Shotgun","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"Inside zone bounce right","confidence":0.91}}]
 """.strip()
     ctx = build_team_playbook_context(team_profile, roster, playbook_files)
     return base_prompt + ctx
@@ -996,29 +1129,30 @@ def parse_batch_clip_analysis_json(
     raw_text: str,
     batch_plays_by_id: dict[int, dict[str, Any]],
 ) -> tuple[dict[int, dict[str, Any]], list[int]]:
-    """Parse Stage 2 strict JSON array mapped by play_id and return (mapped_by_id, missing_play_ids)."""
-    text = (raw_text or "").strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        text = "\n".join(lines).strip()
+    """Parse Stage 2 strict JSON array mapped by play_id defensively and return (mapped_by_id, missing_play_ids)."""
+    text = strip_markdown_fences(raw_text)
 
     parsed: Any = []
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
-        s_arr = text.find("[")
-        e_arr = text.rfind("]")
-        if s_arr != -1 and e_arr != -1 and e_arr > s_arr:
-            parsed = json.loads(text[s_arr : e_arr + 1])
-        else:
-            s_obj = text.find("{")
-            e_obj = text.rfind("}")
-            if s_obj != -1 and e_obj != -1 and e_obj > s_obj:
-                parsed = json.loads(text[s_obj : e_obj + 1])
+        repaired = _repair_json_fragment(text)
+        try:
+            parsed = json.loads(repaired)
+        except json.JSONDecodeError:
+            salvaged = _salvage_complete_json_objects_from_array(text)
+            if salvaged:
+                parsed = salvaged
+            else:
+                s_arr = repaired.find("[")
+                e_arr = repaired.rfind("]")
+                if s_arr != -1 and e_arr != -1 and e_arr > s_arr:
+                    parsed = json.loads(repaired[s_arr : e_arr + 1])
+                else:
+                    s_obj = repaired.find("{")
+                    e_obj = repaired.rfind("}")
+                    if s_obj != -1 and e_obj != -1 and e_obj > s_obj:
+                        parsed = json.loads(repaired[s_obj : e_obj + 1])
 
     if isinstance(parsed, dict):
         items = parsed.get("plays") if isinstance(parsed.get("plays"), list) else []
@@ -1152,7 +1286,10 @@ def analyze_clip_batch_with_gemini(
             contents.append(batch_prompt)
 
             genai_client = genai.Client(api_key=api_key)
-            gen_config = build_gemini_generation_config(thinking_level=thinking_level)
+            gen_config = build_gemini_generation_config(
+                thinking_level=thinking_level,
+                response_schema=list[BatchClipPlaySchema],
+            )
             response = call_with_rate_limit_backoff(
                 lambda: genai_client.models.generate_content(
                     model=model_name,
@@ -1231,6 +1368,15 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
     except (TypeError, ValueError):
         stage2_batch_size = DEFAULT_STAGE2_BATCH_SIZE
 
+    seg_sec_env = read_dotenv_pair(env_path, "PROXY_SEGMENT_SECONDS", "")
+    if seg_sec_env:
+        try:
+            proxy_segment_seconds = max(30, min(1800, int(seg_sec_env)))
+        except (TypeError, ValueError):
+            proxy_segment_seconds = int(settings.proxy_segment_seconds)
+    else:
+        proxy_segment_seconds = int(settings.proxy_segment_seconds)
+
     return {
         "segmentation_model": seg_model,
         "segmentation_thinking_level": seg_thinking,
@@ -1238,6 +1384,7 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
         "analysis_thinking_level": ana_thinking,
         "analysis_rpm_delay_sec": rpm_delay_sec,
         "stage2_batch_size": stage2_batch_size,
+        "proxy_segment_seconds": proxy_segment_seconds,
     }
 
 
@@ -1259,12 +1406,14 @@ def run_gemini_analysis_job(
     tracker: Any = None,
     manage_tracker_lifecycle: bool = True,
     sleep_fn: Callable[[float], None] = time.sleep,
+    segment_seconds: int | None = None,
+    segment_max_retries: int = SEGMENT_MAX_RETRIES,
 ) -> dict[str, Any]:
-    """Two-stage Gemini 3.x pipeline:
+    """Two-stage Gemini 3.x pipeline with per-segment checkpointing, retry, and disk proxy reuse.
 
-    Stage 1: Build 15-min 720p/5fps proxies -> detect snap-to-whistle play timestamps
+    Stage 1: Build (or reuse cached) 720p/5fps proxies -> detect snap-to-whistle play timestamps
              via GEMINI_SEGMENTATION_MODEL (default models/gemini-3.5-flash-lite, thinking_level=minimal)
-             -> slice individual play clips via ffmpeg.
+             with per-segment SQLite checkpointing + up to 2 retries -> slice individual play clips via ffmpeg.
     Stage 2: Run detailed play/stat + playbook analysis ONLY on sliced play clips
              via GEMINI_ANALYSIS_MODEL (default models/gemini-3.8-flash, thinking_level=medium)
              with <= 5 RPM rate-limit pacing + 429 exponential backoff -> run D&D + 2-pt detection.
@@ -1301,6 +1450,15 @@ def run_gemini_analysis_job(
     ana_thinking: str = gcfg["analysis_thinking_level"]
     rpm_delay_sec: float = gcfg["analysis_rpm_delay_sec"]
     stage2_batch_size: int = max(1, int(gcfg["stage2_batch_size"]))
+    effective_seg_sec: int = max(
+        10,
+        int(segment_seconds) if segment_seconds is not None else int(gcfg["proxy_segment_seconds"]),
+    )
+    seg_min_label = (
+        f"{effective_seg_sec // 60}-min"
+        if effective_seg_sec >= 60 and effective_seg_sec % 60 == 0
+        else f"{effective_seg_sec}s"
+    )
 
     # Determine whether we're running the full two-stage pipeline or a legacy single-stage test mock
     use_two_stage = (segment_analyzer is None) or (clip_analyzer is not None) or (batch_analyzer is not None)
@@ -1334,8 +1492,13 @@ def run_gemini_analysis_job(
     s2_accepts_on_retry = "on_retry" in s2_params or s2_has_var_kw
     s2_accepts_sleep = "sleep_fn" in s2_params or s2_has_var_kw
 
-    proxy_dir = settings.proxies_dir / f"job_{job_id}_game_{game_id}"
-    all_detected: list[dict[str, Any]] = []
+    # Stable per-game + proxy-spec directory so retries reuse valid cached proxy segments on disk
+    proxy_dir = (
+        settings.proxies_dir
+        / f"cache_seg{effective_seg_sec}s_{settings.proxy_height}p_{settings.proxy_fps}fps_game_{game_id}"
+    )
+    checkpointed_plays: list[dict[str, Any]] = []
+    job_succeeded = False
 
     try:
         ctx_note = (
@@ -1344,8 +1507,8 @@ def run_gemini_analysis_job(
             else ""
         )
         start_msg = (
-            f"Stage 1: Creating {settings.proxy_height}p/{settings.proxy_fps}fps "
-            f"({settings.proxy_video_bitrate}) 15-minute proxy segments..."
+            f"Stage 1: Preparing {settings.proxy_height}p/{settings.proxy_fps}fps "
+            f"({settings.proxy_video_bitrate}) {seg_min_label} proxy segments (reusing cache if present)..."
         )
         db.update_analysis_job(job_id, status="chunking", progress_pct=5, message=start_msg)
         if tracker:
@@ -1360,9 +1523,9 @@ def run_gemini_analysis_job(
             frac = (seg_num if done else (seg_num - 0.5)) / max(1, seg_total)
             job_pct = 5 + int(frac * 15)
             msg = (
-                f"Stage 1: Built proxy segment {seg_num} of {seg_total} ({win_s:.0f}s–{win_e:.0f}s)"
+                f"Stage 1: Ready proxy segment {seg_num} of {seg_total} ({win_s:.0f}s–{win_e:.0f}s)"
                 if done
-                else f"Stage 1: Building 15-min proxy segment {seg_num} of {seg_total} ({win_s:.0f}s–{win_e:.0f}s)..."
+                else f"Stage 1: Building {seg_min_label} proxy segment {seg_num} of {seg_total} ({win_s:.0f}s–{win_e:.0f}s)..."
             )
             db.update_analysis_job(
                 job_id,
@@ -1383,12 +1546,13 @@ def run_gemini_analysis_job(
         segments = create_proxy_segments(
             source_video=video_path,
             output_dir=proxy_dir,
-            segment_seconds=settings.proxy_segment_seconds,
+            segment_seconds=effective_seg_sec,
             overlap_seconds=settings.proxy_overlap_seconds,
             height=settings.proxy_height,
             fps=settings.proxy_fps,
             video_bitrate=settings.proxy_video_bitrate,
             progress_cb=_on_proxy_progress,
+            reuse_existing=True,
         )
         total_segs = max(1, len(segments))
         stage1_model_used = seg_model if use_two_stage else ana_model
@@ -1413,6 +1577,12 @@ def run_gemini_analysis_job(
                 message=up_msg,
             )
 
+        # Clear previous AI-suggested plays once before checkpointing fresh segments (confirmed/manual plays are kept)
+        if replace_ai:
+            db.bulk_insert_plays(game_id, [], replace_ai=True)
+
+        max_seg_attempts = 1 + max(0, int(segment_max_retries))
+
         for idx, seg in enumerate(segments, start=1):
             base_pct = 20 + int(((idx - 1) / total_segs) * (25 if use_two_stage else 70))
             seg_msg = (
@@ -1425,7 +1595,7 @@ def run_gemini_analysis_job(
                 tracker.update(
                     stage="analyzing",
                     segments=(idx, len(segments)),
-                    plays_detected=len(all_detected),
+                    plays_detected=len(checkpointed_plays),
                     progress_pct=t_pct,
                     message=seg_msg,
                 )
@@ -1457,19 +1627,56 @@ def run_gemini_analysis_job(
             if s1_accepts_sleep:
                 s1_kwargs["sleep_fn"] = sleep_fn
 
-            seg_plays = active_stage1_fn(seg, settings.gemini_api_key, stage1_model_used, **s1_kwargs)
-            all_detected.extend(seg_plays)
+            # Retry a failed segment (JSON parse/truncation/transient error) up to segment_max_retries times
+            seg_plays: list[dict[str, Any]] = []
+            for seg_attempt in range(1, max_seg_attempts + 1):
+                try:
+                    seg_plays = active_stage1_fn(seg, settings.gemini_api_key, stage1_model_used, **s1_kwargs)
+                    break
+                except Exception as seg_exc:
+                    if seg_attempt >= max_seg_attempts:
+                        raise RuntimeError(
+                            f"Segment {idx}/{len(segments)} failed after {max_seg_attempts} attempt(s): {seg_exc}"
+                        ) from seg_exc
+                    wait_s = min(4.0, 1.5 * seg_attempt)
+                    err_retry_msg = (
+                        f"Stage 1: Segment {idx}/{len(segments)} error ({str(seg_exc)[:100]}) — "
+                        f"retrying (attempt {seg_attempt + 1}/{max_seg_attempts})..."
+                    )
+                    db.update_analysis_job(job_id, status="analyzing", message=err_retry_msg)
+                    if tracker:
+                        tracker.update(
+                            stage="analyzing",
+                            segments=(idx, len(segments)),
+                            plays_detected=len(checkpointed_plays),
+                            message=err_retry_msg,
+                        )
+                    sleep_fn(wait_s)
 
-            # Immediately remove this temporary proxy segment to keep disk usage low
-            seg.path.unlink(missing_ok=True)
+            # Checkpoint this segment's plays into SQLite immediately (deduplicating overlap windows)
+            for play in sorted(seg_plays, key=lambda p: (p["start_sec"], -(p.get("ai_confidence") or 0.0))):
+                overlap_match = next(
+                    (ex for ex in checkpointed_plays if abs(ex["start_sec"] - play["start_sec"]) <= 3.5),
+                    None,
+                )
+                if overlap_match is not None:
+                    if (play.get("ai_confidence") or 0.0) > (overlap_match.get("ai_confidence") or 0.0):
+                        updated_row = db.update_play(overlap_match["id"], play)
+                        if updated_row:
+                            overlap_match.update(updated_row)
+                else:
+                    created_row = db.create_play(game_id, play)
+                    checkpointed_plays.append(created_row)
+            db.renumber_plays(game_id)
+
             done_pct = 20 + int((idx / total_segs) * (25 if use_two_stage else 70))
             done_msg = (
-                f"Stage 1: Segmented {idx}/{len(segments)} ({len(all_detected)} plays detected so far); cleaned temp proxy."
+                f"Stage 1: Checkpointed segment {idx}/{len(segments)} ({len(checkpointed_plays)} plays saved in SQLite)."
             )
             db.update_analysis_job(
                 job_id,
                 completed_segments=idx,
-                plays_detected=len(all_detected),
+                plays_detected=len(checkpointed_plays),
                 progress_pct=done_pct,
                 message=done_msg,
             )
@@ -1478,16 +1685,14 @@ def run_gemini_analysis_job(
                 tracker.update(
                     stage="analyzing",
                     segments=(idx, len(segments)),
-                    plays_detected=len(all_detected),
+                    plays_detected=len(checkpointed_plays),
                     progress_pct=t_pct,
                     message=done_msg,
                 )
 
-        # Deduplicate across overlap boundaries and persist detected play windows
-        deduped = deduplicate_plays(all_detected)
-        existing_ids_before = {p["id"] for p in db.list_plays(game_id) if not (replace_ai and p["status"] == "ai_suggested")}
-        all_game_plays = db.bulk_insert_plays(game_id, deduped, replace_ai=replace_ai)
-        target_plays = [p for p in all_game_plays if p["id"] not in existing_ids_before]
+        checkpointed_ids = {p["id"] for p in checkpointed_plays}
+        target_plays = [p for p in db.list_plays(game_id) if p["id"] in checkpointed_ids]
+        deduped = target_plays
 
         # Stage 1c (Clip Slicing) + Stage 2 (Detailed Per-Clip Analysis via models/gemini-3.8-flash)
         if use_two_stage and target_plays:
@@ -1745,6 +1950,8 @@ def run_gemini_analysis_job(
         else:
             final_msg = f"Detected {len(deduped)} plays via {ana_model}{ctx_note}. Temporary proxy segments cleaned up."
 
+        job_succeeded = True
+        cleanup_proxy_dir(proxy_dir)
         db.update_analysis_job(
             job_id,
             status="completed",
@@ -1757,20 +1964,35 @@ def run_gemini_analysis_job(
             tracker.complete(message=final_msg, plays_detected=len(deduped))
     except Exception as exc:
         err_str = str(exc)
+        saved_note = (
+            f" ({len(checkpointed_plays)} play(s) from earlier segments kept in SQLite; cached proxies preserved for fast retry.)"
+            if checkpointed_plays
+            else " (Cached proxy segments preserved on disk for fast retry.)"
+        )
+        fail_msg = f"Analysis failed: {err_str}{saved_note}"
         db.update_analysis_job(
             job_id,
             status="failed",
             error=err_str,
-            message=f"Analysis failed: {err_str}",
+            plays_detected=len(checkpointed_plays),
+            proxies_cleaned=0,
+            message=fail_msg,
         )
         if tracker:
             if manage_tracker_lifecycle:
-                tracker.fail(err_str, message=f"Analysis failed: {err_str}")
+                tracker.fail(err_str, message=fail_msg)
             else:
                 tracker.update(add_error=err_str)
     finally:
-        cleanup_proxy_dir(proxy_dir)
-        db.update_analysis_job(job_id, proxies_cleaned=1)
+        if job_succeeded:
+            cleanup_proxy_dir(proxy_dir)
+            db.update_analysis_job(job_id, proxies_cleaned=1)
+        elif proxy_dir.is_dir():
+            # Clean any temporary Stage 2 mini-reel scratch files while preserving cached proxy_seg_*.mp4 files
+            for tmp_reel in proxy_dir.glob("stage2_batch_*.mp4"):
+                tmp_reel.unlink(missing_ok=True)
+            for tmp_list in proxy_dir.glob("stage2_batch_*.concat.txt"):
+                tmp_list.unlink(missing_ok=True)
 
     return db.get_analysis_job(job_id)  # type: ignore[return-value]
 

@@ -1438,3 +1438,213 @@ def test_pipeline_cache_busting_headers_and_stage_transitions(tmp_path: Path, mo
     pt.complete(message="All done", plays_detected=18)
     s6 = pt.snapshot()
     assert s6["active"] is False and s6["state"] == "completed" and s6["progress_pct"] == 100
+
+
+def test_gemini_truncated_malformed_json_recovery_and_schema_config():
+    from backend.gemini_analyzer import (
+        BatchClipPlaySchema,
+        CLIP_ANALYSIS_PROMPT,
+        PLAY_EXTRACTION_PROMPT,
+        PLAY_SEGMENTATION_PROMPT,
+        PlayExtractionResponseSchema,
+        SegmentationResponseSchema,
+        build_gemini_generation_config,
+        parse_batch_clip_analysis_json,
+        parse_gemini_plays_json,
+    )
+
+    # 1. Strict response_schema + safe max_output_tokens + zero deprecated sampling params
+    cfg_seg = build_gemini_generation_config(
+        thinking_level="minimal",
+        response_schema=SegmentationResponseSchema,
+    )
+    assert cfg_seg.response_mime_type == "application/json"
+    assert cfg_seg.response_schema is SegmentationResponseSchema
+    assert cfg_seg.max_output_tokens >= 16384
+    assert cfg_seg.temperature is None
+    assert cfg_seg.top_p is None
+    assert cfg_seg.top_k is None
+
+    cfg_batch = build_gemini_generation_config(
+        thinking_level="medium",
+        response_schema=list[BatchClipPlaySchema],
+    )
+    assert cfg_batch.response_schema == list[BatchClipPlaySchema]
+    assert cfg_batch.max_output_tokens >= 16384
+
+    cfg_full = build_gemini_generation_config(
+        thinking_level="medium",
+        response_schema=PlayExtractionResponseSchema,
+    )
+    assert cfg_full.response_schema is PlayExtractionResponseSchema
+
+    # Prompts enforce compact JSON & ultra-short notes
+    for p_txt in (PLAY_SEGMENTATION_PROMPT, CLIP_ANALYSIS_PROMPT, PLAY_EXTRACTION_PROMPT):
+        low = p_txt.lower()
+        assert "compact" in low
+        assert "max 10 words" in low
+
+    # 2. Markdown fences (even without closing fence) + unescaped newline + trailing comma
+    fenced_malformed = (
+        "```json\n"
+        '{"plays": [\n'
+        '  {"start_sec": 10.0, "end_sec": 15.5, "play_type": "Run", "notes": "Inside zone\nbounce right", "confidence": 0.9,},\n'
+        '  {"start_sec": 30.0, "end_sec": 36.0, "play_type": "Pass", "notes": "Quick slant", "confidence": 0.85,},\n'
+        "]}\n"
+    )
+    repaired_plays = parse_gemini_plays_json(fenced_malformed, offset_sec=900.0)
+    assert len(repaired_plays) == 2
+    assert repaired_plays[0]["start_sec"] == 910.0
+    assert repaired_plays[1]["start_sec"] == 930.0
+
+    # 3. Truncated trailing array mid-object (simulating real 135KB Warriors game truncation!)
+    truncated_tail = (
+        "```json\n"
+        '{"plays": ['
+        '{"start_sec": 12.0, "end_sec": 18.0, "play_type": "Run", "yards_gained": 5, "confidence": 0.91},'
+        '{"start_sec": 45.5, "end_sec": 52.0, "play_type": "Pass", "yards_gained": 14, "confidence": 0.88},'
+        '{"start_sec": 78.0, "end_sec": 83.0, "play_type": "Run", "notes": "Cut off mid-stream without closing quote or brace'
+    )
+    salvaged = parse_gemini_plays_json(truncated_tail, offset_sec=1800.0)
+    assert len(salvaged) == 2
+    assert salvaged[0]["start_sec"] == 1812.0
+    assert salvaged[1]["start_sec"] == 1845.5
+
+    # 4. Truncated Stage 2 batch array salvages completed play_ids and reports only the truncated tail as missing
+    batch_plays = {
+        101: {"id": 101, "start_sec": 10.0, "end_sec": 15.0},
+        102: {"id": 102, "start_sec": 20.0, "end_sec": 25.0},
+        103: {"id": 103, "start_sec": 30.0, "end_sec": 35.0},
+    }
+    truncated_batch = (
+        '[{"play_id":101,"quarter":"1","phase":"Offense","play_type":"Run","yards_gained":4,"notes":"Power right","confidence":0.9},'
+        '{"play_id":102,"quarter":"1","phase":"Offense","play_type":"Pass","yards_gained":11,"notes":"Out route","confidence":0.87},'
+        '{"play_id":103,"quarter":"1","phase":"Offense","notes":"truncated mid-obj'
+    )
+    mapped, missing = parse_batch_clip_analysis_json(truncated_batch, batch_plays)
+    assert sorted(mapped.keys()) == [101, 102]
+    assert missing == [103]
+
+    # 5. Completely unparseable response with zero recoverable objects still raises JSONDecodeError
+    with pytest.raises(json.JSONDecodeError):
+        parse_gemini_plays_json("not json at all {{{ broken", offset_sec=0.0)
+
+
+def test_per_segment_retry_sqlite_checkpointing_and_proxy_cache_reuse(tmp_path: Path, cached_demo_mp4: Path, monkeypatch):
+    from dataclasses import replace
+    import subprocess
+    import backend.video as video_mod
+    from backend.database import Database
+    from backend.gemini_analyzer import parse_gemini_plays_json, run_gemini_analysis_job
+
+    settings = replace(
+        make_test_settings(tmp_path, gemini_key="fake-key"),
+        proxy_segment_seconds=30,  # 2 segments for 60s demo video
+        proxy_overlap_seconds=5,
+    )
+    settings.ensure_dirs()
+    video_dst = settings.videos_dir / "warriors_test.mp4"
+    shutil.copy2(cached_demo_mp4, video_dst)
+
+    db = Database(settings.db_path)
+    game = db.create_game(title="Warriors Dense Game", video_path=str(video_dst), duration_sec=60.0)
+
+    # --- Phase A: Segment 1 fails twice with malformed JSON then succeeds on retry #2; Segment 2 fails permanently ---
+    seg_attempts = {0: 0, 1: 0}
+    sleeps: list[float] = []
+
+    def flaky_analyzer(seg, api_key, model_name, **kwargs):
+        seg_attempts[seg.index] += 1
+        if seg.index == 0:
+            if seg_attempts[0] < 3:
+                # Fails twice, succeeds on 3rd attempt (2nd retry)!
+                return parse_gemini_plays_json("{{{ completely broken", offset_sec=seg.start_offset_sec)
+            return parse_gemini_plays_json(
+                json.dumps(
+                    {
+                        "plays": [
+                            {"start_sec": 4.0, "end_sec": 9.0, "play_type": "Run", "yards_gained": 6, "confidence": 0.9},
+                            {"start_sec": 18.0, "end_sec": 23.0, "play_type": "Pass", "yards_gained": 12, "confidence": 0.88},
+                        ]
+                    }
+                ),
+                offset_sec=seg.start_offset_sec,
+            )
+        # Segment 2 fails all 3 attempts
+        return parse_gemini_plays_json("<<< broken tail with no objects", offset_sec=seg.start_offset_sec)
+
+    job1 = db.create_analysis_job(game["id"])
+    res1 = run_gemini_analysis_job(
+        db,
+        settings,
+        game["id"],
+        job1["id"],
+        replace_ai=True,
+        segment_analyzer=flaky_analyzer,
+        sleep_fn=sleeps.append,
+    )
+    assert res1["status"] == "failed"
+    assert seg_attempts[0] == 3  # 1 initial + 2 retries -> succeeded!
+    assert seg_attempts[1] == 3  # 1 initial + 2 retries -> failed!
+    assert res1["completed_segments"] == 1
+    assert res1["proxies_cleaned"] == 0  # Cached proxy segments preserved on disk for fast retry!
+
+    # Segment 1's 2 plays were checkpointed into SQLite immediately and NOT wiped when Segment 2 failed!
+    saved_after_fail = db.list_plays(game["id"])
+    assert len(saved_after_fail) == 2
+    assert [p["start_sec"] for p in saved_after_fail] == [4.0, 18.0]
+
+    # Cached proxy MP4 files still exist on disk
+    cached_proxies = sorted(settings.proxies_dir.rglob("proxy_seg_*.mp4"))
+    assert len(cached_proxies) == 2
+
+    # --- Phase B: Retry job MUST reuse existing cached proxy MP4s on disk without invoking ffmpeg! ---
+    ffmpeg_calls: list[list[str]] = []
+    orig_run = subprocess.run
+
+    def spying_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and str(cmd[0]) == "ffmpeg":
+            ffmpeg_calls.append(cmd)
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(video_mod.subprocess, "run", spying_run)
+
+    def succeeding_analyzer(seg, api_key, model_name, **kwargs):
+        return parse_gemini_plays_json(
+            json.dumps(
+                {
+                    "plays": [
+                        {"start_sec": 5.0, "end_sec": 10.0, "play_type": "Run", "yards_gained": 7, "confidence": 0.92}
+                    ]
+                }
+            ),
+            offset_sec=seg.start_offset_sec,
+        )
+
+    job2 = db.create_analysis_job(game["id"])
+    res2 = run_gemini_analysis_job(
+        db,
+        settings,
+        game["id"],
+        job2["id"],
+        replace_ai=True,
+        segment_analyzer=succeeding_analyzer,
+        sleep_fn=sleeps.append,
+    )
+    assert res2["status"] == "completed"
+    assert res2["plays_detected"] == 2
+    assert res2["proxies_cleaned"] == 1
+    # Zero ffmpeg proxy re-encode invocations on retry because cached segments were reused!
+    assert ffmpeg_calls == []
+    # After completion, temporary cached proxy dir is cleaned up cleanly
+    assert list(settings.proxies_dir.rglob("proxy_seg_*.mp4")) == []
+
+
+def test_exact_jersey_filter_does_not_cross_match_substrings(client):
+    c, _, _ = client
+    game_id = c.get("/api/games").json()[0]["id"]
+    # Demo game has both #4 and #24 confirmed; filtering by jersey=4 must ONLY return #4, not #24!
+    res = c.get(f"/api/games/{game_id}/stats?phase=All&confirmed_players_only=true&jersey=4").json()
+    jerseys = [p["jersey_number"] for p in res["players"]]
+    assert jerseys == ["4"]
+

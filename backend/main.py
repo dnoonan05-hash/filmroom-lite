@@ -300,7 +300,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 "height": cfg.proxy_height,
                 "fps": cfg.proxy_fps,
                 "video_bitrate": cfg.proxy_video_bitrate,
-                "segment_seconds": cfg.proxy_segment_seconds,
+                "segment_seconds": gcfg["proxy_segment_seconds"],
                 "overlap_seconds": cfg.proxy_overlap_seconds,
             },
             "veo_cookies": get_cookies_status(cfg.veo_cookies_path),
@@ -775,6 +775,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         game_id: int,
         background_tasks: BackgroundTasks,
         replace_ai: bool = Query(default=True),
+        segment_seconds: int | None = Query(default=None, ge=180, le=1800),
     ) -> dict[str, Any]:
         game = db.get_game(game_id)
         if not game:
@@ -787,15 +788,26 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         if not game.get("video_path") or not Path(game["video_path"]).is_file():
             raise HTTPException(status_code=400, detail="Raw full-game video file is missing on disk.")
 
-        job = db.create_analysis_job(game_id, message="Queued for 720p/5fps 15-min proxy Gemini analysis...")
+        seg_label = (
+            f"{segment_seconds // 60}-min"
+            if segment_seconds and segment_seconds % 60 == 0
+            else f"{cfg.proxy_segment_seconds // 60}-min"
+        )
+        queue_msg = f"Queued for 720p/5fps {seg_label} proxy Gemini analysis..."
+        job = db.create_analysis_job(game_id, message=queue_msg)
         tracker.start(
             job_type="gemini_analysis",
             title=game["title"],
             game_id=game_id,
             stage="proxying",
-            message="Queued for 720p/5fps 15-min proxy Gemini analysis...",
+            message=queue_msg,
             enabled_pills=["proxy_clip", "analyze", "cleanup"],
-            retry_payload={"action": "gemini_analysis", "game_id": game_id, "replace_ai": replace_ai},
+            retry_payload={
+                "action": "gemini_analysis",
+                "game_id": game_id,
+                "replace_ai": replace_ai,
+                "segment_seconds": segment_seconds,
+            },
         )
         background_tasks.add_task(
             run_gemini_analysis_job,
@@ -806,6 +818,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             replace_ai,
             tracker=tracker,
             manage_tracker_lifecycle=True,
+            segment_seconds=segment_seconds,
         )
         return {**job, "pipeline": tracker.snapshot()}
 
