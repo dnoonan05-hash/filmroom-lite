@@ -1069,7 +1069,7 @@ def test_gemini_38_config_thinking_level_429_backoff_and_env_override(client, mo
     assert DEFAULT_GEMINI_ANALYSIS_MODEL == "models/gemini-3.8-flash"
     h0 = c.get("/api/health").json()
     assert h0["gemini_segmentation_model"] == "models/gemini-3.5-flash-lite"
-    assert h0["gemini_segmentation_thinking_level"] == "minimal"
+    assert h0["gemini_segmentation_thinking_level"] == "low"
     assert h0["gemini_analysis_model"] == "models/gemini-3.8-flash"
     assert h0["gemini_analysis_thinking_level"] == "medium"
     assert h0["gemini_analysis_rpm_delay_sec"] == 13.0
@@ -1307,7 +1307,7 @@ def test_two_stage_batched_mini_reel_validation_retry_and_cleanup(tmp_path: Path
         # Stage 1 checks
         assert len(stage1_calls) == 1
         assert stage1_calls[0]["model"] == "models/gemini-3.5-flash-lite"
-        assert stage1_calls[0]["thinking_level"] == "minimal"
+        assert stage1_calls[0]["thinking_level"] == "low"
         assert stage1_calls[0]["prompt"] == PLAY_SEGMENTATION_PROMPT
         assert not stage1_calls[0]["segment_path"].exists()
 
@@ -1648,3 +1648,47 @@ def test_exact_jersey_filter_does_not_cross_match_substrings(client):
     jerseys = [p["jersey_number"] for p in res["players"]]
     assert jerseys == ["4"]
 
+
+
+# ---- Stage 1 padding / overlap / defaults ----
+def test_pad_play_window_math_and_clamps():
+    from backend.gemini_analyzer import pad_play_window
+
+    plays = [
+        {"start_sec": 2.0, "end_sec": 8.0},
+        {"start_sec": 30.0, "end_sec": 36.0},
+        {"start_sec": 37.0, "end_sec": 99.0},
+    ]
+    out = pad_play_window(plays, duration_sec=100.0)
+    assert out[0]["start_sec"] == 0.0  # clamped at 0
+    assert out[0]["end_sec"] == 10.5  # +2.5
+    assert out[1]["start_sec"] == 26.5  # -3.5
+    assert out[1]["end_sec"] == 37.0  # capped at next play's snap
+    assert out[2]["start_sec"] == 37.0  # does not reach back into previous end
+    assert out[2]["end_sec"] == 100.0  # clamped to duration
+    assert plays[0]["start_sec"] == 2.0  # inputs untouched
+
+
+def test_stage1_defaults_5min_20s_overlap_low(monkeypatch):
+    from backend.config import DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL
+    from backend.gemini_analyzer import PLAY_SEGMENTATION_PROMPT
+    from backend.video import compute_segment_windows
+
+    monkeypatch.delenv("PROXY_SEGMENT_SECONDS", raising=False)
+    monkeypatch.delenv("PROXY_OVERLAP_SECONDS", raising=False)
+    assert DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL == "low"
+    assert "EVERY live snap" in PLAY_SEGMENTATION_PROMPT
+    wins = compute_segment_windows(700, 300, 20)
+    assert wins == [(0.0, 320.0), (300.0, 620.0), (600.0, 700.0)]
+
+
+def test_overlap_dedup_across_segments():
+    from backend.gemini_analyzer import deduplicate_plays
+
+    plays = [
+        {"start_sec": 305.0, "end_sec": 310.0, "ai_confidence": 0.6},
+        {"start_sec": 306.5, "end_sec": 311.0, "ai_confidence": 0.9},
+        {"start_sec": 340.0, "end_sec": 345.0, "ai_confidence": 0.8},
+    ]
+    out = deduplicate_plays(plays)
+    assert len(out) == 2 and out[0]["ai_confidence"] == 0.9

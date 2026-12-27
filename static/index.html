@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261227d" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261227f" />
 </head>
 <body>
   <header class="topbar">
@@ -153,7 +153,17 @@
           <!-- Compact Mobile Play Switcher -->
           <div id="mobilePlayStrip" class="mobile-play-strip" aria-label="Quick play switcher"></div>
           <div class="mobile-recalc-row">
+            <button id="btnNeedsReviewFilterMobile" class="btn btn-ghost btn-xs">Needs Review (0)</button>
             <button id="btnRecalcGameDDMobile" class="btn btn-secondary btn-xs">Recalculate D&amp;D &amp; Score Flags</button>
+          </div>
+
+          <!-- Active Cut-Up Playlist Playback Banner -->
+          <div id="playlistActiveBanner" class="playlist-active-banner hidden">
+            <div>
+              <strong id="playlistActiveTitle">Playlist</strong>
+              <span id="playlistActiveMeta" class="muted mono"></span>
+            </div>
+            <button id="btnExitPlaylist" class="btn btn-ghost btn-xs">Exit Cut-Up</button>
           </div>
 
           <!-- Desktop Play Sheet Queue -->
@@ -164,11 +174,53 @@
                 <span id="queueProgressText" class="muted">0 / 0 confirmed</span>
               </div>
               <div class="queue-actions">
+                <button id="btnNeedsReviewFilter" class="btn btn-ghost btn-xs" title="Show only flagged plays (low AI confidence, D&amp;D conflict, score/2-pt flag, or missing phase)">Needs Review (0)</button>
                 <button id="btnRecalcGameDD" class="btn btn-secondary btn-xs" title="Retroactively run D&amp;D chaining and sequence-based TD/2-Pt detection without re-running Gemini">Recalculate D&amp;D &amp; Score Flags</button>
                 <button id="btnAnalyzeFromQueue" class="btn btn-secondary btn-xs">AI Pre-Tag (Gemini)</button>
                 <button id="btnAddPlayQueue" class="btn btn-ghost btn-xs">+ Add Play</button>
               </div>
             </div>
+
+            <!-- Quick Queue Filter & Cut-Up Playlists Bar -->
+            <div class="playlist-bar">
+              <div class="playlist-filters-row">
+                <select id="qfDown" class="mini-select" aria-label="Filter down">
+                  <option value="">All Downs</option>
+                  <option value="1">1st Down</option>
+                  <option value="2">2nd Down</option>
+                  <option value="3">3rd Down</option>
+                  <option value="4">4th Down</option>
+                </select>
+                <select id="qfType" class="mini-select" aria-label="Filter play type">
+                  <option value="">All Types</option>
+                  <option value="Run">Run</option>
+                  <option value="Pass">Pass</option>
+                  <option value="Kick">Kick</option>
+                  <option value="Punt">Punt</option>
+                  <option value="Kickoff">Kickoff</option>
+                  <option value="PAT">PAT</option>
+                </select>
+                <select id="qfZone" class="mini-select" aria-label="Filter field zone">
+                  <option value="">All Zones</option>
+                  <option value="Backed Up">Backed Up</option>
+                  <option value="Own Half">Own Half</option>
+                  <option value="Midfield">Midfield</option>
+                  <option value="Red Zone">Red Zone</option>
+                  <option value="Goal Line">Goal Line</option>
+                </select>
+                <input id="qfMinYards" class="mini-num-input" type="number" placeholder="Min yds" aria-label="Minimum yards" />
+                <input id="inpPlaylistName" class="mini-text-input" type="text" placeholder="Cut-up name (e.g. 3rd Down Passes)" aria-label="Cut-up playlist name" />
+                <button id="btnSavePlaylist" class="btn btn-secondary btn-xs" title="Save active filters as a Cut-Up Playlist">Save Cut-Up</button>
+              </div>
+              <div class="playlist-select-row">
+                <select id="selPlaylist" class="mini-select" aria-label="Saved cut-up playlists">
+                  <option value="">Saved Cut-Up Playlists...</option>
+                </select>
+                <button id="btnPlayPlaylist" class="btn btn-primary btn-xs">Play Cut-Up</button>
+                <button id="btnDeletePlaylist" class="btn btn-danger-ghost btn-xs hidden" title="Delete selected playlist">Del</button>
+              </div>
+            </div>
+
             <div id="analysisBanner" class="analysis-banner hidden">
               <div class="analysis-banner-top">
                 <span id="analysisBannerText">Analyzing with Gemini...</span>
@@ -212,7 +264,10 @@
                 </div>
                 <span id="taggerConfidence" class="muted mono"></span>
               </div>
-              <button id="btnDeletePlay" class="btn btn-danger-ghost btn-xs" title="Delete play">Delete</button>
+              <div class="tagger-header-actions">
+                <button id="btnMergeNextPlay" class="btn btn-ghost btn-xs" title="Merge this clip with the next clip (fixes split hurry-up plays)">Merge Next</button>
+                <button id="btnDeletePlay" class="btn btn-danger-ghost btn-xs" title="Delete / mark false clip (dead ball, timeout, shift) with Undo">False Clip</button>
+              </div>
             </div>
 
             <div class="tagger-body">
@@ -267,7 +322,7 @@
               <!-- Sequence-Based Score & 2-Pt Conversion Box -->
               <div id="scoreSequenceBox" class="score-sequence-box hidden"></div>
 
-              <!-- Hash & Play Type -->
+              <!-- Hash & Field Zone -->
               <div class="field-row-2">
                 <div class="field-group">
                   <label class="field-label">Hash <span class="kbd-hint">Q/W/E</span></label>
@@ -277,6 +332,20 @@
                     <button class="pill" data-val="R">Right</button>
                   </div>
                 </div>
+                <div class="field-group">
+                  <label class="field-label">Field Zone</label>
+                  <div class="pill-group pill-wrap" data-field="field_zone">
+                    <button class="pill" data-val="Backed Up">Backed Up</button>
+                    <button class="pill" data-val="Own Half">Own Half</button>
+                    <button class="pill" data-val="Midfield">Midfield</button>
+                    <button class="pill" data-val="Red Zone">Red Zone</button>
+                    <button class="pill" data-val="Goal Line">Goal Line</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Play Type & Direction -->
+              <div class="field-row-2">
                 <div class="field-group">
                   <label class="field-label">Play Type</label>
                   <div class="pill-group pill-wrap" data-field="play_type">
@@ -288,24 +357,26 @@
                     <button class="pill" data-val="PAT">PAT</button>
                   </div>
                 </div>
-              </div>
-
-              <!-- Direction -->
-              <div class="field-group">
-                <label class="field-label">Direction</label>
-                <div class="pill-group pill-group-3" data-field="direction">
-                  <button class="pill" data-val="Left">&#8592; Left</button>
-                  <button class="pill" data-val="Middle">&#8593; Middle</button>
-                  <button class="pill" data-val="Right">Right &#8594;</button>
+                <div class="field-group">
+                  <label class="field-label">Direction</label>
+                  <div class="pill-group pill-group-3" data-field="direction">
+                    <button class="pill" data-val="Left">&#8592; Left</button>
+                    <button class="pill" data-val="Middle">&#8593; Mid</button>
+                    <button class="pill" data-val="Right">Right &#8594;</button>
+                  </div>
                 </div>
               </div>
 
-              <!-- Formation -->
+              <!-- Formation (Playbook-First + Generic Fallback) -->
               <div class="field-group">
                 <div class="field-label-row">
-                  <label class="field-label" for="inpFormation">Formation</label>
+                  <label class="field-label" for="selFormation">
+                    Formation
+                    <span id="formationSourceBadge" class="src-badge src-generic">Generic</span>
+                  </label>
                   <input id="inpFormation" class="inline-mini-input" type="text" placeholder="Custom formation..." />
                 </div>
+                <select id="selFormation" class="tagger-select" aria-label="Formation"></select>
                 <div class="pill-group pill-wrap" data-field="formation">
                   <button class="pill" data-val="Shotgun">Shotgun</button>
                   <button class="pill" data-val="Under Center">Under Center</button>
@@ -317,6 +388,18 @@
                   <button class="pill" data-val="Goal Line">Goal Line</button>
                   <button class="pill" data-val="Special">Special</button>
                 </div>
+              </div>
+
+              <!-- Concept / Defensive Front (Playbook-First + Generic Fallback) -->
+              <div class="field-group">
+                <div class="field-label-row">
+                  <label class="field-label" for="selConcept">
+                    Concept / Front
+                    <span id="conceptSourceBadge" class="src-badge src-generic hidden">Generic</span>
+                  </label>
+                  <input id="inpConcept" class="inline-mini-input" type="text" placeholder="Custom concept/front..." />
+                </div>
+                <select id="selConcept" class="tagger-select" aria-label="Concept or defensive front"></select>
               </div>
 
               <!-- Result -->
@@ -381,20 +464,38 @@
     <section id="viewStats" class="view" aria-label="Coaching Stats and Tendencies">
       <div class="stats-toolbar">
         <div class="stats-filters">
+          <div class="pill-group" id="statsScopeFilter">
+            <button class="pill active" data-scope="game">Single Game</button>
+            <button class="pill" data-scope="season">All Season</button>
+            <button class="pill" data-scope="opponent">By Opponent</button>
+          </div>
+          <select id="selStatsOpponent" class="mini-select hidden" aria-label="Filter opponent"></select>
+          <span id="statsScopeBadge" class="muted mono"></span>
+        </div>
+        <div class="stats-exports">
+          <button id="btnExportPlaysCsv" class="btn btn-secondary btn-sm">Plays CSV</button>
+          <button id="btnExportPlaysJson" class="btn btn-secondary btn-sm">Plays JSON</button>
+          <button id="btnExportStatsCsv" class="btn btn-primary btn-sm">Summary CSV</button>
+        </div>
+      </div>
+
+      <div class="stats-toolbar stats-subtoolbar">
+        <div class="stats-filters">
           <div class="pill-group" id="statsPhaseFilter">
             <button class="pill active" data-phase="All">All Phases</button>
             <button class="pill" data-phase="Offense">Offense</button>
             <button class="pill" data-phase="Defense">Defense</button>
             <button class="pill" data-phase="Special Teams">Special Teams</button>
           </div>
+          <div class="pill-group" id="statsFormSourceFilter" title="Filter by Playbook vs Generic formations">
+            <button class="pill active" data-fsrc="All">All Formations</button>
+            <button class="pill" data-fsrc="playbook">Playbook</button>
+            <button class="pill" data-fsrc="generic">Generic</button>
+          </div>
           <label class="switch-label">
             <input type="checkbox" id="chkConfirmedOnly" />
             <span>Confirmed plays only</span>
           </label>
-        </div>
-        <div class="stats-exports">
-          <button id="btnExportPlaysCsv" class="btn btn-secondary btn-sm">Export Play Sheet CSV</button>
-          <button id="btnExportStatsCsv" class="btn btn-primary btn-sm">Export Summary Stats CSV</button>
         </div>
       </div>
 
@@ -440,6 +541,16 @@
         <div class="card chart-card">
           <div class="card-header">
             <div>
+              <h2>Field Zone Tendencies</h2>
+              <span class="muted">Run / Pass split, avg yards &amp; success rate by field zone</span>
+            </div>
+          </div>
+          <div id="chartFieldZones" class="chart-body"></div>
+        </div>
+
+        <div class="card chart-card">
+          <div class="card-header">
+            <div>
               <h2>Explosive Plays, Turnovers &amp; Penalties</h2>
               <span class="muted">Explosive = Run &#8805;10 yds or Pass &#8805;15 yds</span>
             </div>
@@ -453,10 +564,21 @@
         <div class="card-header">
           <div>
             <h2>Formation Frequency &amp; Success Rate</h2>
-            <span class="muted">Success: 1st &#8805;40% dist · 2nd &#8805;60% · 3rd/4th &#8805;100% or TD</span>
+            <span class="muted">Success: 1st &#8805;40% dist · 2nd &#8805;60% · 3rd/4th &#8805;100% or TD · Badged Playbook vs Generic</span>
           </div>
         </div>
         <div id="formationTableWrap" class="table-wrap"></div>
+      </div>
+
+      <!-- Concept / Defensive Front Breakdown -->
+      <div class="card section-card">
+        <div class="card-header">
+          <div>
+            <h2>Concepts &amp; Defensive Fronts</h2>
+            <span class="muted">Playbook concepts &amp; fronts matched vs generic terms</span>
+          </div>
+        </div>
+        <div id="conceptTableWrap" class="table-wrap"></div>
       </div>
 
       <!-- Per-Player Summary Table -->
@@ -580,17 +702,35 @@
           <div class="card-header">
             <div>
               <h2>Gemini AI Pre-Tagging &amp; Storage</h2>
-              <span class="muted">720p @ 5fps (~900kbps) 15-min proxy segments &middot; auto-deleted after tagging</span>
+              <span class="muted">720p @ 5fps (~900kbps) 5-min proxy segments &middot; auto-deleted after tagging</span>
             </div>
           </div>
 
           <div id="geminiStatusBox" class="info-box"></div>
 
+          <!-- Pre-Flight Check Before Gemini Analysis -->
+          <div id="preflightBox" class="preflight-box">
+            <div class="preflight-head">
+              <strong>Pre-Flight Check (Active Game)</strong>
+              <span id="preflightBadge" class="status-pill status-manual">Checking...</span>
+            </div>
+            <div id="preflightSummary" class="preflight-summary"></div>
+            <div class="preflight-edit-row">
+              <select id="selGameHomeAway" class="mini-select" aria-label="Home or Away">
+                <option value="Home">Home</option>
+                <option value="Away">Away</option>
+              </select>
+              <input id="inpGameOppJersey" class="mini-text-input" type="text" placeholder="Opponent jersey colour (e.g. White / Black)" />
+              <button type="button" id="btnSaveGamePreflight" class="btn btn-secondary btn-xs">Save Game Info</button>
+            </div>
+            <div id="preflightWarnings" class="preflight-warnings hidden"></div>
+          </div>
+
           <div class="action-row wrap-row">
             <select id="selProxySegDuration" class="game-select" style="max-width:210px" aria-label="Proxy segment length" title="Shorter segments (7-10 min) keep JSON compact on high-tempo games; cached segments are reused on retry">
-              <option value="900">15-min segments (default)</option>
-              <option value="600">10-min segments (dense)</option>
-              <option value="420">7-min segments (high-tempo)</option>
+              <option value="300">5-min segments (default)</option>
+              <option value="600">10-min segments</option>
+              <option value="900">15-min segments</option>
             </select>
             <button id="btnRunGemini" class="btn btn-primary">Analyze Active Game with Gemini</button>
           </div>
@@ -598,8 +738,14 @@
 
           <hr class="divider" />
 
-          <h3 class="subheading">Disk Space &amp; Raw Full-Game MP4 Cleanup</h3>
+          <h3 class="subheading">Disk Space, Backup &amp; Export</h3>
           <div id="storageStatsBox" class="storage-box"></div>
+
+          <div class="action-row wrap-row" style="margin-top:8px">
+            <button id="btnBackupDb" class="btn btn-secondary btn-sm">Download DB Backup (.db)</button>
+            <button id="btnImportExportCsv" class="btn btn-ghost btn-sm">Export Plays CSV</button>
+            <button id="btnImportExportJson" class="btn btn-ghost btn-sm">Export Plays JSON</button>
+          </div>
 
           <label class="switch-label storage-toggle">
             <input type="checkbox" id="chkAutoDeleteRaw" />
@@ -834,6 +980,49 @@
           <pre id="geminiPromptPreview" class="prompt-preview mono"></pre>
         </div>
 
+        <!-- Extracted Playbook Library (Formations, Concepts & Defensive Fronts) -->
+        <div class="card panel-card full-span">
+          <div class="card-header">
+            <div>
+              <h2>Playbook Formations, Concepts &amp; Fronts</h2>
+              <span class="muted">Extracted from your playbook — shown first in Review dropdowns &amp; injected into Gemini Stage 2 prompts (generic fallback if unfamiliar/opponent)</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span id="pbItemsCountBadge" class="status-pill status-manual">0 Items</span>
+              <button type="button" id="btnReextractPlaybook" class="btn btn-secondary btn-xs">Re-extract from Playbook</button>
+            </div>
+          </div>
+
+          <div class="pb-lib-toolbar">
+            <div class="pill-group" id="pbLibCatFilter">
+              <button type="button" class="pill active" data-pb-cat="all">All</button>
+              <button type="button" class="pill" data-pb-cat="formation">Formations</button>
+              <button type="button" class="pill" data-pb-cat="concept">Concepts</button>
+              <button type="button" class="pill" data-pb-cat="front">Def Fronts</button>
+            </div>
+            <span class="muted">Rename, merge duplicates, edit alignment cues, or add missing items</span>
+          </div>
+
+          <form id="formAddPlaybookItem" class="pb-add-grid">
+            <select id="pbItemCat" class="mini-select" aria-label="Category">
+              <option value="formation">Formation</option>
+              <option value="concept">Run/Pass Concept</option>
+              <option value="front">Defensive Front</option>
+            </select>
+            <input id="pbItemName" type="text" required placeholder="Exact name (e.g. Trips Right, Inside Zone, 4-2-5)" />
+            <select id="pbItemPhase" class="mini-select" aria-label="Phase">
+              <option value="Offense">Offense</option>
+              <option value="Defense">Defense</option>
+              <option value="Special Teams">Special Teams</option>
+            </select>
+            <input id="pbItemAliases" type="text" placeholder="Shorthand/aliases (e.g. TR, IZ)" />
+            <input id="pbItemDesc" type="text" placeholder="Visual alignment cue (e.g. 3 WR right, RB offset left)" />
+            <button type="submit" id="btnAddPlaybookItem" class="btn btn-primary btn-sm">Add</button>
+          </form>
+
+          <div id="playbookItemsList" class="pb-items-list"></div>
+        </div>
+
         <!-- Team Roster -->
         <div class="card panel-card full-span">
           <div class="card-header">
@@ -920,7 +1109,7 @@
     </div>
   </div>
 
-  <script src="/static/charts.js?v=20261227d"></script>
-  <script src="/static/app.js?v=20261227d"></script>
+  <script src="/static/charts.js?v=20261227f"></script>
+  <script src="/static/app.js?v=20261227f"></script>
 </body>
 </html>

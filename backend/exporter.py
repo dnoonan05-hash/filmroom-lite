@@ -32,8 +32,12 @@ def export_plays_csv(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
             "Down",
             "Distance",
             "Hash",
+            "Field Zone",
             "Play Type",
             "Formation",
+            "Formation Source",
+            "Concept / Front",
+            "Concept Source",
             "Direction",
             "Result",
             "Yards Gained",
@@ -59,8 +63,12 @@ def export_plays_csv(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
                 p.get("down") if p.get("down") is not None else "",
                 p.get("distance") if p.get("distance") is not None else "",
                 p.get("hash", ""),
+                p.get("field_zone", ""),
                 p.get("play_type", ""),
                 p.get("formation", ""),
+                p.get("formation_source", "generic"),
+                p.get("concept", ""),
+                p.get("concept_source", "generic"),
                 p.get("direction", ""),
                 p.get("result", ""),
                 p.get("yards_gained", 0),
@@ -74,6 +82,28 @@ def export_plays_csv(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
             ]
         )
     return buf.getvalue()
+
+
+def export_plays_json(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
+    """Export active game metadata and all tagged plays as formatted JSON."""
+    import json
+    from datetime import datetime, timezone
+
+    payload = {
+        "exported_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "game": {
+            "id": game.get("id"),
+            "title": game.get("title", ""),
+            "opponent": game.get("opponent", ""),
+            "game_date": game.get("game_date", ""),
+            "home_away": game.get("home_away", "Home"),
+            "opponent_jersey_color": game.get("opponent_jersey_color", ""),
+            "duration_sec": game.get("duration_sec", 0.0),
+        },
+        "play_count": len(plays),
+        "plays": plays,
+    }
+    return json.dumps(payload, indent=2)
 
 
 def export_stats_csv(

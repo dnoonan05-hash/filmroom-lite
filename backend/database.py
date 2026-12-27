@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS games (
     width INTEGER DEFAULT 0,
     height INTEGER DEFAULT 0,
     raw_video_deleted INTEGER NOT NULL DEFAULT 0,
+    home_away TEXT NOT NULL DEFAULT 'Home',
+    opponent_jersey_color TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -48,8 +50,12 @@ CREATE TABLE IF NOT EXISTS plays (
     two_pt_result TEXT NOT NULL DEFAULT '',
     score_flag TEXT NOT NULL DEFAULT '',
     hash TEXT DEFAULT 'M',
+    field_zone TEXT NOT NULL DEFAULT '',
     play_type TEXT DEFAULT 'Run',
     formation TEXT DEFAULT 'Shotgun',
+    formation_source TEXT NOT NULL DEFAULT 'generic',
+    concept TEXT NOT NULL DEFAULT '',
+    concept_source TEXT NOT NULL DEFAULT 'generic',
     direction TEXT DEFAULT 'Middle',
     result TEXT DEFAULT 'Gain',
     yards_gained INTEGER DEFAULT 0,
@@ -114,7 +120,35 @@ CREATE TABLE IF NOT EXISTS playbook_files (
     label TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS playbook_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL DEFAULT 'formation',
+    name TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'Offense',
+    aliases TEXT NOT NULL DEFAULT '',
+    alignment_description TEXT NOT NULL DEFAULT '',
+    source_file_id INTEGER REFERENCES playbook_files(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_playbook_items_cat ON playbook_items(category, phase, name);
+
+CREATE TABLE IF NOT EXISTS cutup_playlists (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    game_id INTEGER REFERENCES games(id) ON DELETE CASCADE,
+    filters_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
+
+GAME_MIGRATION_COLUMNS: list[tuple[str, str]] = [
+    ("home_away", "TEXT NOT NULL DEFAULT 'Home'"),
+    ("opponent_jersey_color", "TEXT NOT NULL DEFAULT ''"),
+]
 
 PLAY_MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("calculated_down", "INTEGER"),
@@ -127,6 +161,10 @@ PLAY_MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("is_two_pt", "INTEGER NOT NULL DEFAULT 0"),
     ("two_pt_result", "TEXT NOT NULL DEFAULT ''"),
     ("score_flag", "TEXT NOT NULL DEFAULT ''"),
+    ("field_zone", "TEXT NOT NULL DEFAULT ''"),
+    ("formation_source", "TEXT NOT NULL DEFAULT 'generic'"),
+    ("concept", "TEXT NOT NULL DEFAULT ''"),
+    ("concept_source", "TEXT NOT NULL DEFAULT 'generic'"),
 ]
 
 PLAY_EDITABLE_FIELDS = {
@@ -148,8 +186,12 @@ PLAY_EDITABLE_FIELDS = {
     "two_pt_result",
     "score_flag",
     "hash",
+    "field_zone",
     "play_type",
     "formation",
+    "formation_source",
+    "concept",
+    "concept_source",
     "direction",
     "result",
     "yards_gained",
@@ -188,11 +230,17 @@ class Database:
     def init_schema(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
-            existing_cols = {
+            game_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(games)").fetchall()
+            }
+            for col_name, col_def in GAME_MIGRATION_COLUMNS:
+                if col_name not in game_cols:
+                    conn.execute(f"ALTER TABLE games ADD COLUMN {col_name} {col_def}")
+            play_cols = {
                 r["name"] for r in conn.execute("PRAGMA table_info(plays)").fetchall()
             }
             for col_name, col_def in PLAY_MIGRATION_COLUMNS:
-                if col_name not in existing_cols:
+                if col_name not in play_cols:
                     conn.execute(f"ALTER TABLE plays ADD COLUMN {col_name} {col_def}")
 
     # ---------- App Settings ----------
@@ -277,15 +325,19 @@ class Database:
         duration_sec: float = 0.0,
         width: int = 0,
         height: int = 0,
+        home_away: str = "Home",
+        opponent_jersey_color: str = "",
     ) -> dict[str, Any]:
         now = utc_now_iso()
+        ha = "Away" if str(home_away or "").strip().lower() == "away" else "Home"
         with self.connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO games (
                     title, opponent, game_date, video_path, video_source,
-                    external_id, duration_sec, width, height, raw_video_deleted, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    external_id, duration_sec, width, height, raw_video_deleted,
+                    home_away, opponent_jersey_color, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                 """,
                 (
                     title,
@@ -297,6 +349,8 @@ class Database:
                     duration_sec,
                     width,
                     height,
+                    ha,
+                    str(opponent_jersey_color or "").strip(),
                     now,
                 ),
             )
@@ -314,8 +368,14 @@ class Database:
             "width",
             "height",
             "raw_video_deleted",
+            "home_away",
+            "opponent_jersey_color",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
+        if "home_away" in updates:
+            updates["home_away"] = "Away" if str(updates["home_away"] or "").strip().lower() == "away" else "Home"
+        if "opponent_jersey_color" in updates:
+            updates["opponent_jersey_color"] = str(updates["opponent_jersey_color"] or "").strip()
         if not updates:
             return self.get_game(game_id)
         clause = ", ".join(f"{k} = ?" for k in updates)
@@ -343,6 +403,37 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def list_all_plays(
+        self,
+        *,
+        game_id: int | None = None,
+        opponent: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List plays across one game, one opponent, or the full season with parent game metadata."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if game_id is not None:
+            clauses.append("p.game_id = ?")
+            params.append(int(game_id))
+        if opponent is not None and opponent.strip():
+            clauses.append("LOWER(TRIM(g.opponent)) = LOWER(TRIM(?))")
+            params.append(opponent.strip())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT p.*, g.title AS game_title, g.opponent AS game_opponent,
+                       g.game_date AS game_date, g.video_path AS game_video_path,
+                       g.raw_video_deleted AS game_raw_video_deleted
+                FROM plays p
+                JOIN games g ON g.id = p.game_id
+                {where_sql}
+                ORDER BY g.game_date DESC, g.id DESC, p.play_number ASC, p.start_sec ASC, p.id ASC
+                """,
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def get_play(self, play_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM plays WHERE id = ?", (play_id,)).fetchone()
@@ -366,6 +457,9 @@ class Database:
         if end_sec <= start_sec:
             end_sec = start_sec + 2.0
 
+        form_src = "playbook" if str(data.get("formation_source") or "").strip().lower() == "playbook" else "generic"
+        conc_src = "playbook" if str(data.get("concept_source") or "").strip().lower() == "playbook" else "generic"
+
         with self.connect() as conn:
             cur = conn.execute(
                 """
@@ -374,10 +468,11 @@ class Database:
                     down, distance, calculated_down, calculated_distance,
                     ai_down, ai_distance, ai_dd_confidence, dd_locked, penalty_effect,
                     is_two_pt, two_pt_result, score_flag,
-                    hash, play_type, formation, direction,
+                    hash, field_zone, play_type, formation, formation_source,
+                    concept, concept_source, direction,
                     result, yards_gained, jersey_number, notes, status,
                     ai_confidence, clip_path, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     game_id,
@@ -399,8 +494,12 @@ class Database:
                     str(data.get("two_pt_result") or "").strip(),
                     str(data.get("score_flag") or "").strip().lower(),
                     str(data.get("hash") or "M"),
+                    str(data.get("field_zone") or "").strip(),
                     str(data.get("play_type") or "Run"),
                     str(data.get("formation") or "Shotgun"),
+                    form_src,
+                    str(data.get("concept") or "").strip(),
+                    conc_src,
                     str(data.get("direction") or "Middle"),
                     str(data.get("result") or "Gain"),
                     int(data.get("yards_gained") or 0),
@@ -433,7 +532,9 @@ class Database:
                 updates[k] = 1 if v else 0
             elif k in ("ai_dd_confidence", "penalty_effect", "score_flag"):
                 updates[k] = str(v or "").strip().lower()
-            elif k == "two_pt_result":
+            elif k in ("formation_source", "concept_source"):
+                updates[k] = "playbook" if str(v or "").strip().lower() == "playbook" else "generic"
+            elif k in ("two_pt_result", "field_zone", "concept"):
                 updates[k] = str(v or "").strip()
             elif k in ("play_number", "yards_gained") and v is not None:
                 updates[k] = int(v)
@@ -682,4 +783,278 @@ class Database:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM playbook_files WHERE id = ?", (file_id,))
             return cur.rowcount > 0
+
+    # ---------- Playbook Items (Formations, Concepts & Defensive Fronts) ----------
+
+    def list_playbook_items(self, category: str | None = None) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if category:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM playbook_items
+                    WHERE category = ?
+                    ORDER BY phase ASC, LOWER(name) ASC, id ASC
+                    """,
+                    (category.strip().lower(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM playbook_items
+                    ORDER BY
+                        CASE category WHEN 'formation' THEN 0 WHEN 'concept' THEN 1 ELSE 2 END,
+                        phase ASC, LOWER(name) ASC, id ASC
+                    """
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_playbook_item(self, item_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM playbook_items WHERE id = ?", (item_id,)).fetchone()
+            return dict(row) if row else None
+
+    def upsert_playbook_item(
+        self,
+        *,
+        name: str,
+        category: str = "formation",
+        phase: str = "Offense",
+        aliases: str = "",
+        alignment_description: str = "",
+        source_file_id: int | None = None,
+    ) -> dict[str, Any]:
+        clean_name = str(name or "").strip()[:60]
+        if not clean_name:
+            raise ValueError("Playbook item name is required.")
+        cat = str(category or "formation").strip().lower()
+        if cat not in ("formation", "concept", "front"):
+            cat = "formation"
+        ph_raw = str(phase or "Offense").strip().lower()
+        if ph_raw.startswith("def"):
+            clean_phase = "Defense"
+        elif ph_raw.startswith("spec") or ph_raw == "st":
+            clean_phase = "Special Teams"
+        else:
+            clean_phase = "Offense"
+
+        clean_aliases = ", ".join(
+            dict.fromkeys(a.strip() for a in str(aliases or "").replace(";", ",").split(",") if a.strip())
+        )[:200]
+        clean_desc = str(alignment_description or "").strip()[:300]
+        now = utc_now_iso()
+
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM playbook_items WHERE category = ? AND LOWER(name) = LOWER(?)",
+                (cat, clean_name),
+            ).fetchone()
+            if existing:
+                old = dict(existing)
+                merged_aliases = ", ".join(
+                    dict.fromkeys(
+                        a.strip()
+                        for a in (old.get("aliases", "") + "," + clean_aliases).split(",")
+                        if a.strip() and a.strip().lower() != clean_name.lower()
+                    )
+                )[:200]
+                merged_desc = clean_desc or old.get("alignment_description", "")
+                conn.execute(
+                    """
+                    UPDATE playbook_items
+                    SET name = ?, phase = ?, aliases = ?, alignment_description = ?,
+                        source_file_id = COALESCE(?, source_file_id), updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (clean_name, clean_phase, merged_aliases, merged_desc, source_file_id, now, old["id"]),
+                )
+                item_id = int(old["id"])
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO playbook_items (
+                        category, name, phase, aliases, alignment_description,
+                        source_file_id, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (cat, clean_name, clean_phase, clean_aliases, clean_desc, source_file_id, now, now),
+                )
+                item_id = int(cur.lastrowid)
+        return self.get_playbook_item(item_id)  # type: ignore[return-value]
+
+    def update_playbook_item(self, item_id: int, data: dict[str, Any]) -> dict[str, Any] | None:
+        existing = self.get_playbook_item(item_id)
+        if not existing:
+            return None
+        updates: dict[str, Any] = {}
+        if "name" in data and str(data["name"] or "").strip():
+            updates["name"] = str(data["name"]).strip()[:60]
+        if "category" in data:
+            cat = str(data["category"] or "").strip().lower()
+            if cat in ("formation", "concept", "front"):
+                updates["category"] = cat
+        if "phase" in data:
+            ph_raw = str(data["phase"] or "").strip().lower()
+            if ph_raw.startswith("def"):
+                updates["phase"] = "Defense"
+            elif ph_raw.startswith("spec") or ph_raw == "st":
+                updates["phase"] = "Special Teams"
+            else:
+                updates["phase"] = "Offense"
+        if "aliases" in data:
+            updates["aliases"] = ", ".join(
+                dict.fromkeys(a.strip() for a in str(data["aliases"] or "").replace(";", ",").split(",") if a.strip())
+            )[:200]
+        if "alignment_description" in data:
+            updates["alignment_description"] = str(data["alignment_description"] or "").strip()[:300]
+
+        if not updates:
+            return existing
+        updates["updated_at"] = utc_now_iso()
+        old_name = existing["name"]
+        new_name = updates.get("name", old_name)
+        cat = updates.get("category", existing["category"])
+
+        clause = ", ".join(f"{k} = ?" for k in updates)
+        with self.connect() as conn:
+            conn.execute(f"UPDATE playbook_items SET {clause} WHERE id = ?", list(updates.values()) + [item_id])
+            # Propagate rename to already-tagged plays cleanly
+            if new_name != old_name:
+                if cat == "formation":
+                    conn.execute(
+                        "UPDATE plays SET formation = ?, formation_source = 'playbook' WHERE LOWER(formation) = LOWER(?)",
+                        (new_name, old_name),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE plays SET concept = ?, concept_source = 'playbook' WHERE LOWER(concept) = LOWER(?)",
+                        (new_name, old_name),
+                    )
+        return self.get_playbook_item(item_id)
+
+    def delete_playbook_item(self, item_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM playbook_items WHERE id = ?", (item_id,))
+            return cur.rowcount > 0
+
+    def merge_playbook_items(self, source_id: int, target_id: int) -> dict[str, Any]:
+        """Merge source playbook item into target, combining aliases/cues and rewriting matching plays."""
+        if source_id == target_id:
+            raise ValueError("Cannot merge an item into itself.")
+        src = self.get_playbook_item(source_id)
+        tgt = self.get_playbook_item(target_id)
+        if not src or not tgt:
+            raise ValueError("Source or target playbook item not found.")
+
+        src_names = [src["name"]] + [a.strip() for a in (src.get("aliases") or "").split(",") if a.strip()]
+        tgt_aliases = [a.strip() for a in (tgt.get("aliases") or "").split(",") if a.strip()]
+        combined_aliases = ", ".join(
+            dict.fromkeys(
+                a for a in (tgt_aliases + src_names) if a and a.lower() != tgt["name"].lower()
+            )
+        )[:200]
+        combined_desc = tgt.get("alignment_description") or ""
+        src_desc = src.get("alignment_description") or ""
+        if src_desc and src_desc.lower() not in combined_desc.lower():
+            combined_desc = f"{combined_desc}; {src_desc}".strip("; ")[:300]
+
+        now = utc_now_iso()
+        plays_updated = 0
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE playbook_items
+                SET aliases = ?, alignment_description = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (combined_aliases, combined_desc, now, target_id),
+            )
+            for alias_name in src_names:
+                if tgt["category"] == "formation":
+                    cur = conn.execute(
+                        "UPDATE plays SET formation = ?, formation_source = 'playbook' WHERE LOWER(formation) = LOWER(?)",
+                        (tgt["name"], alias_name),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE plays SET concept = ?, concept_source = 'playbook' WHERE LOWER(concept) = LOWER(?)",
+                        (tgt["name"], alias_name),
+                    )
+                plays_updated += max(0, cur.rowcount)
+            conn.execute("DELETE FROM playbook_items WHERE id = ?", (source_id,))
+        return {
+            "target": self.get_playbook_item(target_id),
+            "plays_updated": plays_updated,
+        }
+
+    # ---------- Cut-Up Playlists ----------
+
+    def list_playlists(self, game_id: int | None = None) -> list[dict[str, Any]]:
+        import json
+
+        with self.connect() as conn:
+            if game_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM cutup_playlists
+                    WHERE game_id IS NULL OR game_id = ?
+                    ORDER BY id DESC
+                    """,
+                    (int(game_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM cutup_playlists ORDER BY id DESC").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["filters"] = json.loads(d.get("filters_json") or "{}")
+            except Exception:
+                d["filters"] = {}
+            out.append(d)
+        return out
+
+    def get_playlist(self, playlist_id: int) -> dict[str, Any] | None:
+        import json
+
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM cutup_playlists WHERE id = ?", (playlist_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["filters"] = json.loads(d.get("filters_json") or "{}")
+        except Exception:
+            d["filters"] = {}
+        return d
+
+    def create_playlist(
+        self,
+        *,
+        name: str,
+        game_id: int | None = None,
+        filters: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        import json
+
+        clean_name = str(name or "").strip()[:80]
+        if not clean_name:
+            raise ValueError("Playlist name is required.")
+        now = utc_now_iso()
+        f_json = json.dumps(filters or {})
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO cutup_playlists (name, game_id, filters_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (clean_name, int(game_id) if game_id is not None else None, f_json, now, now),
+            )
+            pid = int(cur.lastrowid)
+        return self.get_playlist(pid)  # type: ignore[return-value]
+
+    def delete_playlist(self, playlist_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM cutup_playlists WHERE id = ?", (playlist_id,))
+            return cur.rowcount > 0
+
 

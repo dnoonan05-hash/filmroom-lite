@@ -14,8 +14,24 @@
     autoAdvance: false,
     playbackRate: 1.0,
     playingIndividualClip: false,
+    needsReviewOnly: false,
+    queueFilters: {
+      down: "",
+      play_type: "",
+      field_zone: "",
+      min_yards: "",
+    },
+    playlists: [],
+    activePlaylist: null,
+    pbCatFilter: "all",
+    editingPbItemId: null,
+    mergingPbItemId: null,
+    preflight: null,
     statsFilters: {
+      scope: "game",
+      opponent: "",
       phase: "All",
+      formationSource: "All",
       confirmedOnly: false,
       confirmedPlayersOnly: true,
       jersey: "",
@@ -74,14 +90,29 @@
     return `${m}m ${rem}s`;
   }
 
-  function showToast(msg, isError = false) {
+  function showToast(msg, isError = false, undoOpts = null) {
     const el = $("toast");
-    el.textContent = msg;
+    el.innerHTML = "";
+    const span = document.createElement("span");
+    span.textContent = msg;
+    el.appendChild(span);
+    if (undoOpts && typeof undoOpts.onUndo === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toast-undo-btn";
+      btn.textContent = undoOpts.label || "Undo";
+      btn.addEventListener("click", async () => {
+        clearTimeout(el._t);
+        el.className = "toast";
+        await undoOpts.onUndo();
+      });
+      el.appendChild(btn);
+    }
     el.className = `toast show${isError ? " error" : ""}`;
     clearTimeout(el._t);
     el._t = setTimeout(() => {
       el.className = "toast";
-    }, 3200);
+    }, undoOpts ? 7000 : 3200);
   }
 
   let _confirmResolver = null;
@@ -122,12 +153,29 @@
     return res.text();
   }
 
+  function getVisiblePlays() {
+    if (state.activePlaylist) {
+      return state.activePlaylist.plays || [];
+    }
+    const qf = state.queueFilters;
+    return state.plays.filter((p) => {
+      if (state.needsReviewOnly && !p.needs_review) return false;
+      if (qf.down && String(p.down ?? "") !== String(qf.down)) return false;
+      if (qf.play_type && p.play_type !== qf.play_type) return false;
+      if (qf.field_zone && String(p.field_zone || "").toLowerCase() !== qf.field_zone.toLowerCase()) return false;
+      if (qf.min_yards !== "" && Number(p.yards_gained || 0) < Number(qf.min_yards)) return false;
+      return true;
+    });
+  }
+
   function getSelectedPlay() {
-    return state.plays.find((p) => p.id === state.selectedPlayId) || null;
+    const pool = state.activePlaylist ? state.activePlaylist.plays || [] : state.plays;
+    return pool.find((p) => p.id === state.selectedPlayId) || null;
   }
 
   function getSelectedPlayIndex() {
-    return state.plays.findIndex((p) => p.id === state.selectedPlayId);
+    const list = getVisiblePlays();
+    return list.findIndex((p) => p.id === state.selectedPlayId);
   }
 
   // ==================== NAVIGATION ====================
@@ -148,6 +196,7 @@
       loadStats();
     } else if (viewName === "import") {
       loadHealthAndAutomation();
+      loadPreflight();
       loadCachedVeoRecordings();
       pollPipelineStatusOnce();
       pollAnalysisJobOnce();
@@ -163,11 +212,69 @@
     renderAutomationPanel();
   }
 
+  async function loadPreflight() {
+    if (!state.activeGameId) {
+      state.preflight = null;
+      renderPreflight();
+      return;
+    }
+    try {
+      state.preflight = await api(`/api/games/${state.activeGameId}/preflight`);
+    } catch (_) {
+      state.preflight = null;
+    }
+    renderPreflight();
+  }
+
+  function renderPreflight() {
+    const box = $("preflightBox");
+    if (!box) return;
+    const pf = state.preflight;
+    if (!pf) {
+      box.className = "preflight-box";
+      $("preflightBadge").textContent = "No Game";
+      $("preflightBadge").className = "status-pill status-manual";
+      $("preflightSummary").innerHTML = `<span class="muted">Select or import a game to check analysis readiness.</span>`;
+      $("preflightWarnings").classList.add("hidden");
+      return;
+    }
+    const ready = Boolean(pf.ready);
+    box.className = `preflight-box ${ready ? "pf-ready" : "pf-warn"}`;
+    const badge = $("preflightBadge");
+    badge.textContent = ready ? "Ready" : `${pf.warnings.length} Check${pf.warnings.length === 1 ? "" : "s"}`;
+    badge.className = `status-pill ${ready ? "status-confirmed" : "status-ai"}`;
+
+    const pbTxt = pf.playbook_loaded
+      ? `${pf.playbook_formations_count} form · ${pf.playbook_concepts_count} conc · ${pf.playbook_fronts_count} front${pf.playbook_files_count ? ` (${pf.playbook_files_count} file)` : ""}`
+      : `<span style="color:var(--amber)">Not loaded</span>`;
+    $("preflightSummary").innerHTML = `
+      <div class="preflight-kv"><span class="muted">Our Jersey (${escapeHtml(pf.home_away)}):</span> <strong>${pf.our_jersey_color ? escapeHtml(pf.our_jersey_color) : `<span style="color:var(--amber)">Blank</span>`}</strong></div>
+      <div class="preflight-kv"><span class="muted">Opponent Jersey:</span> <strong>${pf.opponent_jersey_color ? escapeHtml(pf.opponent_jersey_color) : `<span style="color:var(--amber)">Blank</span>`}</strong></div>
+      <div class="preflight-kv"><span class="muted">Home / Away:</span> <strong>${escapeHtml(pf.home_away)}</strong></div>
+      <div class="preflight-kv"><span class="muted">Playbook Loaded:</span> <strong>${pbTxt}</strong></div>
+    `;
+
+    const haSel = $("selGameHomeAway");
+    const oppInp = $("inpGameOppJersey");
+    if (haSel && !haSel.matches(":focus")) haSel.value = pf.home_away || "Home";
+    if (oppInp && !oppInp.matches(":focus")) oppInp.value = pf.opponent_jersey_color || "";
+
+    const warnBox = $("preflightWarnings");
+    if (pf.warnings && pf.warnings.length) {
+      warnBox.classList.remove("hidden");
+      warnBox.innerHTML = `<ul>${pf.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul>`;
+    } else {
+      warnBox.classList.add("hidden");
+      warnBox.innerHTML = "";
+    }
+  }
+
   async function loadTeamProfile() {
     state.teamBundle = await api("/api/team-profile");
     renderTeamProfile();
     syncCustomFormationPills();
     renderTagger();
+    if (state.activeGameId) loadPreflight();
   }
 
   const BASE_FORMATIONS = [
@@ -182,23 +289,182 @@
     "Special",
   ];
 
-  function syncCustomFormationPills() {
-    const grp = document.querySelector('.tagger-body .pill-group[data-field="formation"]');
-    if (!grp) return;
+  function getPlaybookFormations() {
+    const items = (state.teamBundle?.playbook_items || []).filter((i) => i.category === "formation");
+    const names = items.map((i) => i.name);
     const raw = state.teamBundle?.profile?.custom_formations || "";
     const customs = raw
       .replace(/\n/g, ",")
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const all = [...BASE_FORMATIONS];
     for (const c of customs) {
-      if (!all.some((x) => x.toLowerCase() === c.toLowerCase())) {
-        all.push(c);
-      }
+      if (!names.some((n) => n.toLowerCase() === c.toLowerCase())) names.push(c);
     }
-    grp.innerHTML = all
-      .map((f) => `<button class="pill" data-val="${escapeHtml(f)}">${escapeHtml(f)}</button>`)
+    return names;
+  }
+
+  function syncCustomFormationPills() {
+    const pbForms = getPlaybookFormations();
+    const genericForms = state.teamBundle?.generic_formations || BASE_FORMATIONS;
+
+    // 1. Grouped Formation dropdown (Team Playbook first, Generic / Standard below)
+    const selF = $("selFormation");
+    if (selF) {
+      const parts = [];
+      if (pbForms.length) {
+        parts.push(
+          `<optgroup label="Team Playbook Formations">${pbForms
+            .map((f) => `<option value="${escapeHtml(f)}" data-src="playbook">${escapeHtml(f)}</option>`)
+            .join("")}</optgroup>`
+        );
+      }
+      const genFiltered = genericForms.filter((g) => !pbForms.some((p) => p.toLowerCase() === g.toLowerCase()));
+      parts.push(
+        `<optgroup label="Generic / Standard Formations">${genFiltered
+          .map((f) => `<option value="${escapeHtml(f)}" data-src="generic">${escapeHtml(f)}</option>`)
+          .join("")}</optgroup>`
+      );
+      selF.innerHTML = parts.join("");
+    }
+
+    // 2. Quick Formation one-tap pills (Playbook items first, then core generics)
+    const grp = document.querySelector('.tagger-body .pill-group[data-field="formation"]');
+    if (grp) {
+      const all = [];
+      for (const f of pbForms) {
+        all.push({ name: f, src: "playbook" });
+      }
+      for (const g of BASE_FORMATIONS) {
+        if (!all.some((x) => x.name.toLowerCase() === g.toLowerCase())) {
+          all.push({ name: g, src: "generic" });
+        }
+      }
+      grp.innerHTML = all
+        .map(
+          (item) =>
+            `<button class="pill" data-val="${escapeHtml(item.name)}" data-src="${item.src}">${escapeHtml(item.name)}</button>`
+        )
+        .join("");
+    }
+
+    // 3. Grouped Concept / Defensive Front dropdown
+    const selC = $("selConcept");
+    if (selC) {
+      const pbCF = (state.teamBundle?.playbook_items || []).filter(
+        (i) => i.category === "concept" || i.category === "front"
+      );
+      const genC = state.teamBundle?.generic_concepts || [];
+      const genF = state.teamBundle?.generic_fronts || [];
+      const parts = [`<option value="">— None —</option>`];
+      if (pbCF.length) {
+        parts.push(
+          `<optgroup label="Team Playbook Concepts &amp; Fronts">${pbCF
+            .map(
+              (it) =>
+                `<option value="${escapeHtml(it.name)}" data-src="playbook">${escapeHtml(it.name)} (${it.category === "front" ? "Front" : "Concept"})</option>`
+            )
+            .join("")}</optgroup>`
+        );
+      }
+      const pbNames = new Set(pbCF.map((i) => i.name.toLowerCase()));
+      const genCFiltered = genC.filter((c) => !pbNames.has(c.toLowerCase()));
+      if (genCFiltered.length) {
+        parts.push(
+          `<optgroup label="Generic / Standard Concepts">${genCFiltered
+            .map((c) => `<option value="${escapeHtml(c)}" data-src="generic">${escapeHtml(c)}</option>`)
+            .join("")}</optgroup>`
+        );
+      }
+      const genFFiltered = genF.filter((f) => !pbNames.has(f.toLowerCase()));
+      if (genFFiltered.length) {
+        parts.push(
+          `<optgroup label="Generic / Standard Defensive Fronts">${genFFiltered
+            .map((f) => `<option value="${escapeHtml(f)}" data-src="generic">${escapeHtml(f)}</option>`)
+            .join("")}</optgroup>`
+        );
+      }
+      selC.innerHTML = parts.join("");
+    }
+  }
+
+  function renderPlaybookItemsLibrary() {
+    const listEl = $("playbookItemsList");
+    const badgeEl = $("pbItemsCountBadge");
+    if (!listEl) return;
+    const allItems = state.teamBundle?.playbook_items || [];
+    if (badgeEl) {
+      badgeEl.textContent = `${allItems.length} ${allItems.length === 1 ? "Item" : "Items"}`;
+      badgeEl.className = `status-pill ${allItems.length ? "status-confirmed" : "status-manual"}`;
+    }
+    const filtered =
+      state.pbCatFilter === "all" ? allItems : allItems.filter((it) => it.category === state.pbCatFilter);
+
+    if (!filtered.length) {
+      listEl.innerHTML = `<p class="muted" style="margin:4px 0">No playbook items in this category yet. Upload a playbook PDF/image, paste text, click <strong>Re-extract from Playbook</strong>, or add one above.</p>`;
+      return;
+    }
+
+    const catLabel = { formation: "Formation", concept: "Concept", front: "Def Front" };
+    listEl.innerHTML = filtered
+      .map((it) => {
+        if (state.editingPbItemId === it.id) {
+          return `
+            <div class="pb-item-row" data-pb-item-id="${it.id}">
+              <div class="pb-item-edit-row">
+                <select class="mini-select" data-edit-cat>
+                  <option value="formation" ${it.category === "formation" ? "selected" : ""}>Formation</option>
+                  <option value="concept" ${it.category === "concept" ? "selected" : ""}>Concept</option>
+                  <option value="front" ${it.category === "front" ? "selected" : ""}>Def Front</option>
+                </select>
+                <input type="text" data-edit-name value="${escapeHtml(it.name)}" placeholder="Name" />
+                <select class="mini-select" data-edit-phase>
+                  <option value="Offense" ${it.phase === "Offense" ? "selected" : ""}>Offense</option>
+                  <option value="Defense" ${it.phase === "Defense" ? "selected" : ""}>Defense</option>
+                  <option value="Special Teams" ${it.phase === "Special Teams" ? "selected" : ""}>Special Teams</option>
+                </select>
+                <input type="text" data-edit-aliases value="${escapeHtml(it.aliases || "")}" placeholder="Aliases" />
+                <input type="text" data-edit-desc value="${escapeHtml(it.alignment_description || "")}" placeholder="Alignment cue" />
+                <div class="pb-edit-btns" style="display:flex;gap:5px">
+                  <button type="button" class="btn btn-primary btn-xs" data-pb-save="${it.id}">Save</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-pb-cancel="1">Cancel</button>
+                </div>
+              </div>
+            </div>`;
+        }
+
+        const mergeTargets = allItems.filter((other) => other.id !== it.id && other.category === it.category);
+        const mergeUi =
+          state.mergingPbItemId === it.id && mergeTargets.length
+            ? `<div class="pb-item-actions" style="width:100%;margin-top:6px;padding-top:6px;border-top:1px solid var(--border)">
+                <span class="muted">Merge into:</span>
+                <select class="mini-select" data-merge-target="${it.id}">
+                  ${mergeTargets.map((t) => `<option value="${t.id}">${escapeHtml(t.name)}</option>`).join("")}
+                </select>
+                <button type="button" class="btn btn-amber btn-xs" data-pb-merge-confirm="${it.id}">Confirm Merge</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-pb-merge-cancel="1">Cancel</button>
+              </div>`
+            : "";
+
+        return `
+          <div class="pb-item-row" data-pb-item-id="${it.id}">
+            <div class="pb-item-main">
+              <div class="pb-item-title">
+                <strong>${escapeHtml(it.name)}</strong>
+                <span class="src-badge src-playbook">${escapeHtml(catLabel[it.category] || it.category)}</span>
+                <span class="muted">${escapeHtml(it.phase || "Offense")}</span>
+                ${it.aliases ? `<span class="muted mono">(${escapeHtml(it.aliases)})</span>` : ""}
+              </div>
+              ${it.alignment_description ? `<div class="pb-item-desc">${escapeHtml(it.alignment_description)}</div>` : ""}
+            </div>
+            <div class="pb-item-actions">
+              <button type="button" class="btn btn-ghost btn-xs" data-pb-edit="${it.id}">Edit</button>
+              ${mergeTargets.length ? `<button type="button" class="btn btn-ghost btn-xs" data-pb-merge="${it.id}">Merge</button>` : ""}
+              <button type="button" class="btn btn-danger-ghost btn-xs" data-pb-delete="${it.id}">Delete</button>
+            </div>
+            ${mergeUi}
+          </div>`;
+      })
       .join("");
   }
 
@@ -248,6 +514,8 @@
         )
         .join("");
     }
+
+    renderPlaybookItemsLibrary();
 
     // Roster table
     $("rosterCountBadge").textContent = `${roster.length} ${roster.length === 1 ? "Player" : "Players"}`;
@@ -351,20 +619,27 @@
   async function selectGame(gameId) {
     clearInterval(state.jobPollTimer);
     state.jobPollTimer = null;
+    state.activePlaylist = null;
     state.activeGameId = Number(gameId);
     state.activeGame = state.games.find((g) => g.id === state.activeGameId) || (await api(`/api/games/${gameId}`));
     state.plays = await api(`/api/games/${gameId}/plays`);
 
     configureVideoForGame(state.activeGame);
 
-    if (state.plays.length) {
-      const keepExisting = state.plays.some((p) => p.id === state.selectedPlayId);
-      selectPlay(keepExisting ? state.selectedPlayId : state.plays[0].id, false);
+    const vis = getVisiblePlays();
+    if (vis.length) {
+      const keepExisting = vis.some((p) => p.id === state.selectedPlayId);
+      selectPlay(keepExisting ? state.selectedPlayId : vis[0].id, false);
+    } else if (state.plays.length) {
+      selectPlay(state.plays[0].id, false);
     } else {
       state.selectedPlayId = null;
       renderPlayQueue();
       renderTagger();
     }
+
+    loadPreflight();
+    loadPlaylists();
 
     if (state.activeView === "stats") {
       await loadStats();
@@ -410,7 +685,8 @@
   // ==================== VIDEO PLAYBACK & CLIP CONTROL ====================
 
   function selectPlay(playId, autoPlay = true) {
-    const play = state.plays.find((p) => p.id === playId);
+    const pool = state.activePlaylist ? state.activePlaylist.plays || [] : state.plays;
+    const play = pool.find((p) => p.id === playId) || state.plays.find((p) => p.id === playId);
     if (!play) return;
     state.selectedPlayId = play.id;
 
@@ -418,11 +694,17 @@
     renderTagger();
     updateHud();
 
-    // If raw game video was deleted, try playing individual sliced clip
-    if (state.activeGame && (!state.activeGame.raw_video_exists || state.activeGame.raw_video_deleted)) {
+    // Support cross-game Cut-Up Playlist playback
+    const targetGame =
+      state.games.find((g) => g.id === play.game_id) ||
+      (play.game_id === state.activeGameId ? state.activeGame : null);
+
+    if (targetGame && (!targetGame.raw_video_exists || targetGame.raw_video_deleted)) {
+      state.playingIndividualClip = true;
       if (play.has_clip) {
         $("videoEmptyOverlay").classList.add("hidden");
         const clipUrl = `/api/plays/${play.id}/clip`;
+        video.setAttribute("data-src", clipUrl);
         video.src = clipUrl;
         video.load();
         video.playbackRate = state.playbackRate;
@@ -431,6 +713,18 @@
         $("videoEmptyOverlay").classList.remove("hidden");
       }
       return;
+    }
+
+    if (targetGame && targetGame.raw_video_exists && !targetGame.raw_video_deleted) {
+      state.playingIndividualClip = false;
+      $("videoEmptyOverlay").classList.add("hidden");
+      const targetSrc = `/api/games/${targetGame.id}/video`;
+      if (!video.getAttribute("data-src") || video.getAttribute("data-src") !== targetSrc) {
+        video.setAttribute("data-src", targetSrc);
+        video.src = targetSrc;
+        video.load();
+        scrubber.max = String(Math.max(1, targetGame.duration_sec || 60));
+      }
     }
 
     jumpToTime(play.start_sec, autoPlay);
@@ -479,11 +773,13 @@
   }
 
   function goRelativePlay(delta) {
-    if (!state.plays.length) return;
+    const list = getVisiblePlays();
+    if (!list.length) return;
     const idx = getSelectedPlayIndex();
-    const nextIdx = Math.max(0, Math.min(state.plays.length - 1, idx + delta));
+    const base = idx < 0 ? 0 : idx;
+    const nextIdx = Math.max(0, Math.min(list.length - 1, base + delta));
     if (nextIdx !== idx) {
-      selectPlay(state.plays[nextIdx].id, true);
+      selectPlay(list[nextIdx].id, true);
     }
   }
 
@@ -500,9 +796,10 @@
         video.currentTime = play.start_sec;
         if (!video.paused) video.play().catch(() => {});
       } else if (state.autoAdvance) {
+        const list = getVisiblePlays();
         const idx = getSelectedPlayIndex();
-        if (idx < state.plays.length - 1) {
-          selectPlay(state.plays[idx + 1].id, true);
+        if (idx >= 0 && idx < list.length - 1) {
+          selectPlay(list[idx + 1].id, true);
         } else {
           video.pause();
         }
@@ -562,8 +859,9 @@
     if (play.is_two_pt || play.score_flag === "likely_2pt") {
       dd = play.two_pt_result ? `2-Pt (${play.two_pt_result})` : "2-Pt Try";
     }
+    const zoneTxt = play.field_zone ? ` · ${play.field_zone}` : "";
     $("hudPlayBadge").textContent = `Play #${play.play_number}`;
-    $("hudSituation").textContent = `Q${play.quarter} · ${dd} · Hash ${play.hash} · ${play.formation}`;
+    $("hudSituation").textContent = `Q${play.quarter} · ${dd} · Hash ${play.hash}${zoneTxt} · ${play.formation}`;
     const sm = statusMeta(play.status);
     const badge = $("hudStatusBadge");
     badge.textContent = sm.label;
@@ -576,16 +874,50 @@
   function renderPlayQueue() {
     const confirmedCount = state.plays.filter((p) => p.status === "confirmed").length;
     const conflictCount = state.plays.filter((p) => p.dd_status === "conflict").length;
+    const needsReviewCount = state.plays.filter((p) => p.needs_review).length;
+    const visiblePlays = getVisiblePlays();
+
+    // Update Needs Review filter buttons (desktop + mobile)
+    const nrLabel = `Needs Review (${needsReviewCount})`;
+    [$("btnNeedsReviewFilter"), $("btnNeedsReviewFilterMobile")].forEach((btn) => {
+      if (!btn) return;
+      btn.textContent = nrLabel;
+      btn.classList.toggle("needs-review-active", state.needsReviewOnly);
+    });
+
+    // Update active Cut-Up Playlist banner
+    const plBanner = $("playlistActiveBanner");
+    if (plBanner) {
+      if (state.activePlaylist) {
+        plBanner.classList.remove("hidden");
+        const curIdx = getSelectedPlayIndex();
+        $("playlistActiveTitle").textContent = `Cut-Up: ${state.activePlaylist.playlist.name}`;
+        $("playlistActiveMeta").textContent = ` (${curIdx >= 0 ? curIdx + 1 : 0} / ${visiblePlays.length} clips · Auto-Next)`;
+      } else {
+        plBanner.classList.add("hidden");
+      }
+    }
+
+    const filterNote =
+      !state.activePlaylist && visiblePlays.length !== state.plays.length
+        ? ` · showing ${visiblePlays.length}`
+        : "";
     $("queueProgressText").textContent =
       `${confirmedCount} / ${state.plays.length} confirmed` +
-      (conflictCount ? ` · ${conflictCount} D&D check` : "");
+      (conflictCount ? ` · ${conflictCount} D&D check` : "") +
+      filterNote;
 
     // Desktop table
     const tbody = $("playQueueBody");
-    if (!state.plays.length) {
-      tbody.innerHTML = `<tr><td colspan="13" class="muted" style="text-align:center;padding:18px">No plays tagged yet. Click "+ Add Play" or run Gemini AI Pre-Tag.</td></tr>`;
+    if (!visiblePlays.length) {
+      const emptyMsg = state.activePlaylist
+        ? "No clips match this Cut-Up Playlist."
+        : state.plays.length
+        ? "No plays match the current queue filters. Clear filters or toggle Needs Review off."
+        : 'No plays tagged yet. Click "+ Add Play" or run Gemini AI Pre-Tag.';
+      tbody.innerHTML = `<tr><td colspan="13" class="muted" style="text-align:center;padding:18px">${emptyMsg}</td></tr>`;
     } else {
-      tbody.innerHTML = state.plays
+      tbody.innerHTML = visiblePlays
         .map((p) => {
           const active = p.id === state.selectedPlayId ? "active-row" : "";
           let ddHtml = p.down ? `${p.down}&amp;${p.distance ?? "?"}` : "—";
@@ -607,6 +939,14 @@
             resultHtml += `<span class="dd-mini-flag dd-mini-td" title="Possible Score (TD / FG / Safety)">Score?</span>`;
           }
 
+          const formHtml =
+            escapeHtml(p.formation) +
+            (p.formation_source === "playbook" ? `<span class="src-badge src-playbook" title="Team Playbook">PB</span>` : "");
+
+          const reviewDot = p.needs_review
+            ? `<span class="dd-mini-flag dd-mini-conflict" title="${escapeHtml((p.needs_review_reasons || []).join(" · "))}">Rev</span>`
+            : "";
+
           const ydsCls = p.yards_gained > 0 ? "yds-pos" : p.yards_gained < 0 ? "yds-neg" : "";
           const sm = statusMeta(p.status);
           return `
@@ -614,16 +954,16 @@
               <td class="mono"><strong>${p.play_number}</strong></td>
               <td class="mono">${fmtTime(p.start_sec)}</td>
               <td>Q${escapeHtml(p.quarter)}</td>
-              <td>${escapeHtml(p.phase === "Special Teams" ? "ST" : p.phase.slice(0, 3))}</td>
+              <td>${escapeHtml(p.phase === "Special Teams" ? "ST" : (p.phase || "—").slice(0, 3))}</td>
               <td class="mono">${ddHtml}</td>
               <td class="mono">${escapeHtml(p.hash)}</td>
               <td>${escapeHtml(p.play_type)}</td>
-              <td>${escapeHtml(p.formation)}</td>
+              <td>${formHtml}</td>
               <td>${escapeHtml(p.direction)}</td>
               <td>${resultHtml}</td>
               <td class="mono ${ydsCls}">${p.yards_gained > 0 ? "+" : ""}${p.yards_gained}</td>
               <td class="mono">${p.jersey_number ? `#${escapeHtml(p.jersey_number)}` : "—"}</td>
-              <td><span class="status-pill ${sm.cls}">${sm.label}</span></td>
+              <td><span class="status-pill ${sm.cls}">${sm.label}</span>${reviewDot}</td>
             </tr>`;
         })
         .join("");
@@ -631,13 +971,13 @@
 
     // Mobile quick switcher strip
     const strip = $("mobilePlayStrip");
-    strip.innerHTML = state.plays
+    strip.innerHTML = visiblePlays
       .map((p) => {
         const sm = statusMeta(p.status);
         const flagBadge =
           p.is_two_pt || p.score_flag === "likely_2pt"
             ? `<span class="dd-mini-flag dd-mini-2pt">2PT</span>`
-            : p.dd_status === "conflict"
+            : p.dd_status === "conflict" || p.needs_review
             ? `<span class="dd-mini-flag dd-mini-conflict">!</span>`
             : "";
         return `
@@ -662,7 +1002,7 @@
     const hasAi = play.ai_down != null && play.ai_distance != null && (play.ai_dd_confidence || "none") !== "none";
     const isPenalty = play.result === "Penalty";
     const isScrimmage = ["Run", "Pass"].includes(play.play_type) && play.phase !== "Special Teams" && !isTwoPt;
-    const idx = getSelectedPlayIndex();
+    const idx = state.plays.findIndex((p) => p.id === play.id);
     const hasFollowing = idx >= 0 && idx < state.plays.length - 1;
 
     // 1. Redundant Down & Distance Box
@@ -670,7 +1010,6 @@
       ddBox.className = `dd-redundancy-box${status === "verified" ? " dd-verified" : status === "conflict" ? " dd-conflict" : ""}`;
       const rows = [];
 
-      // Header row with badge & lock indicator
       let badgeHtml = "";
       let metaHtml = "";
       if (status === "verified") {
@@ -694,7 +1033,6 @@
         rows.push(`<div class="dd-top-row"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${badgeHtml}${lockPill}</div>${metaHtml}</div>`);
       }
 
-      // Conflict one-tap choice buttons: Use Film vs Use Calc
       if (status === "conflict" && hasAi && hasCalc) {
         const filmLbl = fmtDD(play.ai_down, play.ai_distance);
         const calcLbl = fmtDD(play.calculated_down, play.calculated_distance);
@@ -718,7 +1056,6 @@
           </div>`);
       }
 
-      // One-tap Penalty Effect buttons when Result === Penalty
       if (isPenalty) {
         const curEff = play.penalty_effect || "repeat_down";
         rows.push(`
@@ -730,7 +1067,6 @@
           </div>`);
       }
 
-      // One-tap Recalculate following drive plays button (shown when locked or after D&D/penalty edits)
       if ((play.dd_locked || isPenalty || isScrimmage) && hasFollowing) {
         rows.push(`
           <div class="dd-actions-row">
@@ -798,6 +1134,7 @@
       $("taggerConfidence").textContent = "";
       if ($("ddRedundancyBox")) $("ddRedundancyBox").classList.add("hidden");
       if ($("scoreSequenceBox")) $("scoreSequenceBox").classList.add("hidden");
+      if ($("btnMergeNextPlay")) $("btnMergeNextPlay").disabled = true;
       return;
     }
 
@@ -807,8 +1144,18 @@
     pill.textContent = sm.label;
     pill.className = `status-pill ${sm.cls}`;
 
+    const revText = play.needs_review && play.needs_review_reasons?.length
+      ? ` · Review: ${play.needs_review_reasons.join(", ")}`
+      : "";
     $("taggerConfidence").textContent =
-      play.ai_confidence != null ? `AI confidence: ${Math.round(play.ai_confidence * 100)}%` : "Manual entry";
+      (play.ai_confidence != null ? `AI confidence: ${Math.round(play.ai_confidence * 100)}%` : "Manual entry") + revText;
+
+    // Enable Merge Next only when another chronological play follows in the same game
+    const mergeBtn = $("btnMergeNextPlay");
+    if (mergeBtn) {
+      const idxInGame = state.plays.findIndex((p) => p.id === play.id);
+      mergeBtn.disabled = state.activePlaylist !== null || idxInGame < 0 || idxInGame >= state.plays.length - 1;
+    }
 
     // Sync pill groups
     document.querySelectorAll(".tagger-body .pill-group[data-field]").forEach((grp) => {
@@ -824,6 +1171,51 @@
     $("inpJersey").value = play.jersey_number || "";
     $("inpFormation").value = play.formation || "";
     $("inpNotes").value = play.notes || "";
+
+    // Sync grouped Formation selector & source badge
+    const selF = $("selFormation");
+    if (selF) {
+      const fVal = play.formation || "";
+      const hasOpt = Array.from(selF.options).some((o) => o.value === fVal);
+      if (fVal && !hasOpt) {
+        const extra = document.createElement("option");
+        extra.value = fVal;
+        extra.textContent = fVal;
+        selF.appendChild(extra);
+      }
+      selF.value = fVal;
+    }
+    const fBadge = $("formationSourceBadge");
+    if (fBadge) {
+      const isPb = play.formation_source === "playbook";
+      fBadge.textContent = isPb ? "Playbook" : "Generic";
+      fBadge.className = `src-badge ${isPb ? "src-playbook" : "src-generic"}`;
+    }
+
+    // Sync grouped Concept / Front selector, custom input & source badge
+    const cVal = play.concept || "";
+    if ($("inpConcept")) $("inpConcept").value = cVal;
+    const selC = $("selConcept");
+    if (selC) {
+      const hasOpt = Array.from(selC.options).some((o) => o.value === cVal);
+      if (cVal && !hasOpt) {
+        const extra = document.createElement("option");
+        extra.value = cVal;
+        extra.textContent = cVal;
+        selC.appendChild(extra);
+      }
+      selC.value = cVal;
+    }
+    const cBadge = $("conceptSourceBadge");
+    if (cBadge) {
+      if (cVal) {
+        const isPb = play.concept_source === "playbook";
+        cBadge.textContent = isPb ? "Playbook" : "Generic";
+        cBadge.className = `src-badge ${isPb ? "src-playbook" : "src-generic"}`;
+      } else {
+        cBadge.className = "src-badge src-generic hidden";
+      }
+    }
 
     renderDDRedundancyAndScoreBoxes(play);
 
@@ -861,6 +1253,7 @@
     "result",
     "play_type",
     "formation",
+    "concept",
     "penalty_effect",
     "dd_locked",
     "is_two_pt",
@@ -877,7 +1270,13 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-      if (Object.keys(patch).some((k) => DD_RELOAD_KEYS.has(k))) {
+      if (state.activePlaylist) {
+        const pIdx = (state.activePlaylist.plays || []).findIndex((p) => p.id === updated.id);
+        if (pIdx >= 0) {
+          state.activePlaylist.plays[pIdx] = { ...state.activePlaylist.plays[pIdx], ...updated };
+        }
+      }
+      if (play.game_id === state.activeGameId && Object.keys(patch).some((k) => DD_RELOAD_KEYS.has(k))) {
         state.plays = await api(`/api/games/${state.activeGameId}/plays`);
       } else {
         const idx = state.plays.findIndex((p) => p.id === updated.id);
@@ -950,11 +1349,17 @@
   async function confirmAndNext() {
     const play = getSelectedPlay();
     if (!play) return;
+    const listBefore = getVisiblePlays();
+    const idxBefore = listBefore.findIndex((p) => p.id === play.id);
     await patchActivePlay({ status: "confirmed" }, true);
     showToast(`Play #${play.play_number} confirmed`);
-    const idx = getSelectedPlayIndex();
-    if (idx < state.plays.length - 1) {
-      selectPlay(state.plays[idx + 1].id, true);
+    const listAfter = getVisiblePlays();
+    if (!listAfter.length) return;
+    const nextIdx = listAfter.some((p) => p.id === play.id)
+      ? Math.min(listAfter.length - 1, listAfter.findIndex((p) => p.id === play.id) + 1)
+      : Math.min(listAfter.length - 1, Math.max(0, idxBefore));
+    if (listAfter[nextIdx] && listAfter[nextIdx].id !== play.id) {
+      selectPlay(listAfter[nextIdx].id, true);
     }
   }
 
@@ -977,6 +1382,7 @@
           down: 1,
           distance: 10,
           hash: current?.hash || "M",
+          field_zone: current?.field_zone || "",
           play_type: "Run",
           formation: current?.formation || "Shotgun",
           direction: "Middle",
@@ -999,26 +1405,219 @@
   async function deleteCurrentPlay() {
     const play = getSelectedPlay();
     if (!play) return;
-    const ok = await confirmDialog({
-      title: `Delete Play #${play.play_number}?`,
-      message: "This removes the play tag and its cached sliced clip.",
-      confirmLabel: "Delete Play",
-    });
-    if (!ok) return;
-    const idx = getSelectedPlayIndex();
+    const visBefore = getVisiblePlays();
+    const idx = visBefore.findIndex((p) => p.id === play.id);
+    const targetGameId = play.game_id || state.activeGameId;
     try {
-      await api(`/api/plays/${play.id}`, { method: "DELETE" });
+      const res = await api(`/api/plays/${play.id}`, { method: "DELETE" });
+      if (state.activePlaylist) {
+        state.activePlaylist.plays = (state.activePlaylist.plays || []).filter((p) => p.id !== play.id);
+      }
       state.plays = await api(`/api/games/${state.activeGameId}/plays`);
       updateGameDropdownCounts();
-      if (state.plays.length) {
-        const nextIdx = Math.min(idx, state.plays.length - 1);
-        selectPlay(state.plays[nextIdx].id, false);
+      const visAfter = getVisiblePlays();
+      if (visAfter.length) {
+        const nextIdx = Math.min(Math.max(0, idx), visAfter.length - 1);
+        selectPlay(visAfter[nextIdx].id, false);
       } else {
         state.selectedPlayId = null;
         renderPlayQueue();
         renderTagger();
       }
-      showToast("Play deleted");
+      const deletedSnapshot = res.deleted_play;
+      showToast(`Removed Play #${play.play_number} (false clip)`, false, {
+        label: "Undo",
+        onUndo: async () => {
+          if (!deletedSnapshot) return;
+          try {
+            const restored = await api(`/api/games/${targetGameId}/plays/restore`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ restore_play: deletedSnapshot }),
+            });
+            state.plays = restored.plays || (await api(`/api/games/${state.activeGameId}/plays`));
+            updateGameDropdownCounts();
+            if (restored.restored_play) selectPlay(restored.restored_play.id, false);
+            else {
+              renderPlayQueue();
+              renderTagger();
+            }
+            showToast(`Restored Play #${restored.restored_play?.play_number || play.play_number}`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        },
+      });
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function mergeCurrentPlayWithNext() {
+    const play = getSelectedPlay();
+    if (!play || state.activePlaylist) return;
+    const targetGameId = play.game_id || state.activeGameId;
+    try {
+      const res = await api(`/api/plays/${play.id}/merge-next`, { method: "POST" });
+      state.plays = res.plays || (await api(`/api/games/${state.activeGameId}/plays`));
+      updateGameDropdownCounts();
+      selectPlay(res.merged_play.id, false);
+      const undoPayload = res.undo;
+      showToast(`Merged Play #${res.merged_play.play_number} with next clip`, false, {
+        label: "Undo",
+        onUndo: async () => {
+          if (!undoPayload) return;
+          try {
+            const restored = await api(`/api/games/${targetGameId}/plays/restore`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(undoPayload),
+            });
+            state.plays = restored.plays || (await api(`/api/games/${state.activeGameId}/plays`));
+            updateGameDropdownCounts();
+            selectPlay(play.id, false);
+            showToast("Undid clip merge");
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        },
+      });
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  // ==================== CUT-UP PLAYLISTS ====================
+
+  async function loadPlaylists() {
+    try {
+      state.playlists = await api("/api/playlists");
+    } catch (_) {
+      state.playlists = [];
+    }
+    renderPlaylistsDropdown();
+  }
+
+  function renderPlaylistsDropdown() {
+    const sel = $("selPlaylist");
+    const delBtn = $("btnDeletePlaylist");
+    if (!sel) return;
+    const prevVal = sel.value;
+    const opts = [`<option value="">Saved Cut-Up Playlists (${state.playlists.length})...</option>`];
+    for (const pl of state.playlists) {
+      const scopeTag = pl.game_id ? "Game" : "Season";
+      opts.push(`<option value="${pl.id}">${escapeHtml(pl.name)} [${scopeTag}]</option>`);
+    }
+    sel.innerHTML = opts.join("");
+    if (prevVal && state.playlists.some((p) => String(p.id) === prevVal)) {
+      sel.value = prevVal;
+    }
+    if (delBtn) delBtn.classList.toggle("hidden", !sel.value);
+  }
+
+  function buildActiveQueueFilterObj() {
+    const qf = state.queueFilters;
+    const out = {};
+    if (qf.down) out.down = Number(qf.down);
+    if (qf.play_type) out.play_type = qf.play_type;
+    if (qf.field_zone) out.field_zone = qf.field_zone;
+    if (qf.min_yards !== "") out.min_yards = Number(qf.min_yards);
+    if (state.needsReviewOnly) out.needs_review = true;
+    return out;
+  }
+
+  async function saveCurrentPlaylist() {
+    const filters = buildActiveQueueFilterObj();
+    const inp = $("inpPlaylistName");
+    let name = inp ? inp.value.trim() : "";
+    if (!name) {
+      const parts = [];
+      if (filters.down) parts.push(`${fmtOrdinal(filters.down)} Down`);
+      if (filters.field_zone) parts.push(filters.field_zone);
+      if (filters.play_type) parts.push(filters.play_type);
+      if (filters.min_yards != null) parts.push(`${filters.min_yards}+ yds`);
+      if (filters.needs_review) parts.push("Needs Review");
+      name = parts.length ? parts.join(" ") : "All Game Plays";
+    }
+    try {
+      const created = await api("/api/playlists", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name,
+          game_id: state.activeGameId || null,
+          filters,
+        }),
+      });
+      if (inp) inp.value = "";
+      await loadPlaylists();
+      if ($("selPlaylist")) {
+        $("selPlaylist").value = String(created.id);
+        if ($("btnDeletePlaylist")) $("btnDeletePlaylist").classList.remove("hidden");
+      }
+      showToast(`Saved Cut-Up Playlist "${created.name}"`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function playSelectedPlaylist() {
+    const sel = $("selPlaylist");
+    const plId = sel ? Number(sel.value) : 0;
+    if (!plId) {
+      showToast("Choose a saved Cut-Up Playlist first", true);
+      return;
+    }
+    try {
+      const res = await api(`/api/playlists/${plId}/plays`);
+      if (!res.plays || !res.plays.length) {
+        showToast(`No plays matched "${res.playlist?.name || "playlist"}"`, true);
+        return;
+      }
+      state.activePlaylist = res;
+      state.autoAdvance = true;
+      state.loopClip = false;
+      $("btnToggleAutoAdvance").classList.add("active");
+      $("btnToggleLoop").classList.remove("active");
+      selectPlay(res.plays[0].id, true);
+      showToast(`Playing Cut-Up "${res.playlist.name}" (${res.play_count} clips)`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  function exitActivePlaylist() {
+    state.activePlaylist = null;
+    if (state.activeGame) configureVideoForGame(state.activeGame);
+    const vis = getVisiblePlays();
+    if (vis.length) {
+      selectPlay(vis[0].id, false);
+    } else {
+      renderPlayQueue();
+      renderTagger();
+    }
+    showToast("Exited Cut-Up Playlist");
+  }
+
+  async function deleteSelectedPlaylist() {
+    const sel = $("selPlaylist");
+    const plId = sel ? Number(sel.value) : 0;
+    if (!plId) return;
+    const pl = state.playlists.find((p) => p.id === plId);
+    const ok = await confirmDialog({
+      title: `Delete Cut-Up "${pl?.name || "Playlist"}"?`,
+      message: "This deletes the saved filter playlist (plays themselves are not deleted).",
+      confirmLabel: "Delete Playlist",
+    });
+    if (!ok) return;
+    try {
+      await api(`/api/playlists/${plId}`, { method: "DELETE" });
+      if (state.activePlaylist?.playlist?.id === plId) {
+        state.activePlaylist = null;
+      }
+      await loadPlaylists();
+      renderPlayQueue();
+      showToast("Cut-Up Playlist deleted");
     } catch (err) {
       showToast(err.message, true);
     }
@@ -1044,32 +1643,70 @@
   // ==================== STATS VIEW ====================
 
   async function loadStats() {
-    if (!state.activeGameId) {
+    const f = state.statsFilters;
+    if (f.scope === "game" && !state.activeGameId) {
       $("kpiGrid").innerHTML = `<div class="kpi-card" style="grid-column:1/-1"><div class="kpi-label">No Game Loaded</div><div class="kpi-sub">Import an MP4 or select a Veo recording in Import &amp; Sync to view coaching stats.</div></div>`;
       $("chartRunPassDown").innerHTML = `<p class="muted">No active game.</p>`;
       $("chartRunPassDistance").innerHTML = `<p class="muted">No active game.</p>`;
       $("chartHashDirection").innerHTML = `<p class="muted">No active game.</p>`;
+      if ($("chartFieldZones")) $("chartFieldZones").innerHTML = `<p class="muted">No active game.</p>`;
       $("chartDiscipline").innerHTML = `<p class="muted">No active game.</p>`;
       $("formationTableWrap").innerHTML = `<p class="muted" style="padding:14px">No active game.</p>`;
+      if ($("conceptTableWrap")) $("conceptTableWrap").innerHTML = `<p class="muted" style="padding:14px">No active game.</p>`;
       $("playerTableWrap").innerHTML = `<p class="muted" style="padding:14px">No active game.</p>`;
       $("jerseyFilterChips").innerHTML = "";
+      if ($("statsScopeBadge")) $("statsScopeBadge").textContent = "";
       return;
     }
-    const f = state.statsFilters;
+
     const qs = new URLSearchParams({
+      scope: f.scope || "game",
       phase: f.phase,
+      formation_source: f.formationSource || "All",
       confirmed_only: String(f.confirmedOnly),
       confirmed_players_only: String(f.confirmedPlayersOnly),
       jersey: f.jersey,
     });
-    const stats = await api(`/api/games/${state.activeGameId}/stats?${qs}`);
+    if (state.activeGameId) qs.set("game_id", String(state.activeGameId));
+    if (f.scope === "opponent" && f.opponent) qs.set("opponent", f.opponent);
+
+    const stats = await api(`/api/stats?${qs}`);
+
+    // Populate opponent dropdown & scope badge
+    const oppSel = $("selStatsOpponent");
+    const opps = stats.available_opponents || [];
+    if (oppSel) {
+      oppSel.classList.toggle("hidden", f.scope !== "opponent");
+      if (f.scope === "opponent") {
+        oppSel.innerHTML = opps.length
+          ? opps.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join("")
+          : `<option value="">No opponents found</option>`;
+        if (stats.opponent) {
+          f.opponent = stats.opponent;
+          oppSel.value = stats.opponent;
+        }
+      }
+    }
+    const badge = $("statsScopeBadge");
+    if (badge) {
+      const gCnt = stats.games_included || 0;
+      if (stats.scope === "season") {
+        badge.textContent = `All Season · ${gCnt} ${gCnt === 1 ? "game" : "games"}`;
+      } else if (stats.scope === "opponent") {
+        badge.textContent = stats.opponent ? `vs ${stats.opponent} · ${gCnt} ${gCnt === 1 ? "game" : "games"}` : "No opponent games";
+      } else {
+        badge.textContent = state.activeGame ? state.activeGame.title : "Single Game";
+      }
+    }
 
     FilmRoomCharts.renderKpis($("kpiGrid"), stats);
     FilmRoomCharts.renderRunPassByDown($("chartRunPassDown"), stats);
     FilmRoomCharts.renderRunPassByDistance($("chartRunPassDistance"), stats);
     FilmRoomCharts.renderHashDirection($("chartHashDirection"), stats);
+    if ($("chartFieldZones")) FilmRoomCharts.renderFieldZones($("chartFieldZones"), stats);
     FilmRoomCharts.renderDiscipline($("chartDiscipline"), stats);
     FilmRoomCharts.renderFormations($("formationTableWrap"), stats);
+    if ($("conceptTableWrap")) FilmRoomCharts.renderConcepts($("conceptTableWrap"), stats);
     FilmRoomCharts.renderPlayers($("playerTableWrap"), stats);
 
     // Render confirmed jersey quick filter chips
@@ -1247,7 +1884,7 @@
     idle: "Idle",
     downloading: "Downloading",
     importing: "Importing / Probing",
-    proxying: "Building 15-min Proxies",
+    proxying: "Building 5-min Proxies",
     uploading: "Uploading to Gemini",
     analyzing: "Analysing with Gemini",
     slicing: "Slicing Clips",
@@ -1694,6 +2331,19 @@
   async function startGeminiAnalysis() {
     if (!state.activeGameId) return;
     try {
+      const pf = await api(`/api/games/${state.activeGameId}/preflight`).catch(() => state.preflight);
+      if (pf) {
+        state.preflight = pf;
+        renderPreflight();
+      }
+      if (pf && pf.warnings && pf.warnings.length) {
+        const ok = await confirmDialog({
+          title: "Pre-Flight Check Warnings",
+          message: `${pf.warnings.join(" • ")} — Start Gemini analysis anyway?`,
+          confirmLabel: "Run Analysis Anyway",
+        });
+        if (!ok) return;
+      }
       const segSel = $("selProxySegDuration");
       const segVal = segSel && segSel.value ? Number(segSel.value) : null;
       const segQs = segVal ? `?segment_seconds=${encodeURIComponent(segVal)}` : "";
@@ -1859,7 +2509,51 @@
     $("btnAddPlay").addEventListener("click", addNewPlayAtCurrentTime);
     $("btnAddPlayQueue").addEventListener("click", addNewPlayAtCurrentTime);
     $("btnDeletePlay").addEventListener("click", deleteCurrentPlay);
+    if ($("btnMergeNextPlay")) $("btnMergeNextPlay").addEventListener("click", mergeCurrentPlayWithNext);
     $("btnAnalyzeFromQueue").addEventListener("click", startGeminiAnalysis);
+
+    // Needs Review filter toggle (desktop + mobile)
+    const toggleNeedsReview = () => {
+      state.needsReviewOnly = !state.needsReviewOnly;
+      state.activePlaylist = null;
+      const vis = getVisiblePlays();
+      if (vis.length && !vis.some((p) => p.id === state.selectedPlayId)) {
+        selectPlay(vis[0].id, false);
+      } else {
+        renderPlayQueue();
+        renderTagger();
+      }
+    };
+    if ($("btnNeedsReviewFilter")) $("btnNeedsReviewFilter").addEventListener("click", toggleNeedsReview);
+    if ($("btnNeedsReviewFilterMobile")) $("btnNeedsReviewFilterMobile").addEventListener("click", toggleNeedsReview);
+
+    // Queue filters & Cut-Up Playlists
+    const onQueueFilterChange = () => {
+      state.activePlaylist = null;
+      state.queueFilters.down = $("qfDown") ? $("qfDown").value : "";
+      state.queueFilters.play_type = $("qfType") ? $("qfType").value : "";
+      state.queueFilters.field_zone = $("qfZone") ? $("qfZone").value : "";
+      state.queueFilters.min_yards = $("qfMinYards") ? $("qfMinYards").value.trim() : "";
+      const vis = getVisiblePlays();
+      if (vis.length && !vis.some((p) => p.id === state.selectedPlayId)) {
+        selectPlay(vis[0].id, false);
+      } else {
+        renderPlayQueue();
+      }
+    };
+    ["qfDown", "qfType", "qfZone"].forEach((id) => {
+      if ($(id)) $(id).addEventListener("change", onQueueFilterChange);
+    });
+    if ($("qfMinYards")) $("qfMinYards").addEventListener("input", onQueueFilterChange);
+    if ($("btnSavePlaylist")) $("btnSavePlaylist").addEventListener("click", saveCurrentPlaylist);
+    if ($("btnPlayPlaylist")) $("btnPlayPlaylist").addEventListener("click", playSelectedPlaylist);
+    if ($("btnExitPlaylist")) $("btnExitPlaylist").addEventListener("click", exitActivePlaylist);
+    if ($("btnDeletePlaylist")) $("btnDeletePlaylist").addEventListener("click", deleteSelectedPlaylist);
+    if ($("selPlaylist")) {
+      $("selPlaylist").addEventListener("change", (e) => {
+        if ($("btnDeletePlaylist")) $("btnDeletePlaylist").classList.toggle("hidden", !e.target.value);
+      });
+    }
 
     $("btnDownloadClip").addEventListener("click", () => {
       const play = getSelectedPlay();
@@ -1886,6 +2580,11 @@
         const field = grp.dataset.field;
         let val = btn.dataset.val;
         if (field === "down") val = val === "" ? null : Number(val);
+        // Allow toggling Field Zone pill off when tapped again
+        if (field === "field_zone") {
+          const play = getSelectedPlay();
+          if (play && String(play.field_zone || "") === val) val = "";
+        }
         patchActivePlay({ [field]: val });
       });
     });
@@ -1920,10 +2619,29 @@
       patchActivePlay({ jersey_number: e.target.value.replace("#", "").trim() });
     });
 
+    if ($("selFormation")) {
+      $("selFormation").addEventListener("change", (e) => {
+        const v = e.target.value.trim();
+        if (v) patchActivePlay({ formation: v });
+      });
+    }
+
     $("inpFormation").addEventListener("change", (e) => {
       const v = e.target.value.trim();
       if (v) patchActivePlay({ formation: v });
     });
+
+    if ($("selConcept")) {
+      $("selConcept").addEventListener("change", (e) => {
+        patchActivePlay({ concept: e.target.value.trim() });
+      });
+    }
+
+    if ($("inpConcept")) {
+      $("inpConcept").addEventListener("change", (e) => {
+        patchActivePlay({ concept: e.target.value.trim() });
+      });
+    }
 
     $("inpNotes").addEventListener("input", (e) => {
       clearTimeout(state.noteSaveTimer);
@@ -1936,7 +2654,26 @@
       if (btn) patchActivePlay({ jersey_number: btn.dataset.quickJersey });
     });
 
-    // Stats filters & exports
+    // Stats scope, filters & exports
+    if ($("statsScopeFilter")) {
+      $("statsScopeFilter").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-scope]");
+        if (!btn) return;
+        state.statsFilters.scope = btn.dataset.scope;
+        $("statsScopeFilter")
+          .querySelectorAll(".pill")
+          .forEach((p) => p.classList.toggle("active", p === btn));
+        loadStats();
+      });
+    }
+
+    if ($("selStatsOpponent")) {
+      $("selStatsOpponent").addEventListener("change", (e) => {
+        state.statsFilters.opponent = e.target.value;
+        loadStats();
+      });
+    }
+
     $("statsPhaseFilter").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-phase]");
       if (!btn) return;
@@ -1946,6 +2683,18 @@
         .forEach((p) => p.classList.toggle("active", p === btn));
       loadStats();
     });
+
+    if ($("statsFormSourceFilter")) {
+      $("statsFormSourceFilter").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-fsrc]");
+        if (!btn) return;
+        state.statsFilters.formationSource = btn.dataset.fsrc;
+        $("statsFormSourceFilter")
+          .querySelectorAll(".pill")
+          .forEach((p) => p.classList.toggle("active", p === btn));
+        loadStats();
+      });
+    }
 
     $("chkConfirmedOnly").addEventListener("change", (e) => {
       state.statsFilters.confirmedOnly = e.target.checked;
@@ -1973,6 +2722,12 @@
     $("btnExportPlaysCsv").addEventListener("click", () => {
       if (state.activeGameId) window.location.href = `/api/games/${state.activeGameId}/export/plays.csv`;
     });
+
+    if ($("btnExportPlaysJson")) {
+      $("btnExportPlaysJson").addEventListener("click", () => {
+        if (state.activeGameId) window.location.href = `/api/games/${state.activeGameId}/export/plays.json`;
+      });
+    }
 
     $("btnExportStatsCsv").addEventListener("click", () => {
       if (!state.activeGameId) return;
@@ -2047,6 +2802,48 @@
     if ($("selProxySegDuration")) {
       $("selProxySegDuration").addEventListener("change", (e) => {
         e.target.dataset.userEdited = "1";
+      });
+    }
+
+    if ($("btnSaveGamePreflight")) {
+      $("btnSaveGamePreflight").addEventListener("click", async () => {
+        if (!state.activeGameId) return;
+        try {
+          const updated = await api(`/api/games/${state.activeGameId}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              home_away: $("selGameHomeAway") ? $("selGameHomeAway").value : "Home",
+              opponent_jersey_color: $("inpGameOppJersey") ? $("inpGameOppJersey").value.trim() : "",
+            }),
+          });
+          state.activeGame = updated;
+          const idx = state.games.findIndex((g) => g.id === updated.id);
+          if (idx >= 0) state.games[idx] = updated;
+          await loadPreflight();
+          showToast("Saved game Home/Away & opponent jersey colour");
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    if ($("btnBackupDb")) {
+      $("btnBackupDb").addEventListener("click", () => {
+        window.location.href = "/api/backup/db";
+        showToast("Downloading timestamped SQLite backup (filmroom.db)...");
+      });
+    }
+
+    if ($("btnImportExportCsv")) {
+      $("btnImportExportCsv").addEventListener("click", () => {
+        if (state.activeGameId) window.location.href = `/api/games/${state.activeGameId}/export/plays.csv`;
+      });
+    }
+
+    if ($("btnImportExportJson")) {
+      $("btnImportExportJson").addEventListener("click", () => {
+        if (state.activeGameId) window.location.href = `/api/games/${state.activeGameId}/export/plays.json`;
       });
     }
 
@@ -2348,6 +3145,7 @@
         renderTeamProfile();
         syncCustomFormationPills();
         renderTagger();
+        loadPreflight();
         showToast("Team profile & playbook saved (auto-used by Gemini)");
       } catch (err) {
         showToast(err.message, true);
@@ -2366,10 +3164,19 @@
       fd.append("label", $("pbFileLabel").value.trim());
       $("btnUploadPlaybookFile").disabled = true;
       try {
-        state.teamBundle = await api("/api/team-profile/playbook-files", { method: "POST", body: fd });
+        const res = await api("/api/team-profile/playbook-files", { method: "POST", body: fd });
+        state.teamBundle = res;
         e.target.reset();
         renderTeamProfile();
-        showToast("Uploaded playbook file for Gemini context");
+        syncCustomFormationPills();
+        renderTagger();
+        loadPreflight();
+        const extCnt = res.extracted_count || 0;
+        showToast(
+          extCnt > 0
+            ? `Uploaded playbook file & extracted ${extCnt} formation/concept/front item(s)`
+            : "Uploaded playbook file for Gemini context"
+        );
       } catch (err) {
         showToast(err.message, true);
       } finally {
@@ -2391,11 +3198,186 @@
           method: "DELETE",
         });
         renderTeamProfile();
+        loadPreflight();
         showToast("Playbook file removed");
       } catch (err) {
         showToast(err.message, true);
       }
     });
+
+    // Playbook Library (Formations, Concepts & Defensive Fronts)
+    if ($("pbLibCatFilter")) {
+      $("pbLibCatFilter").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-pb-cat]");
+        if (!btn) return;
+        state.pbCatFilter = btn.dataset.pbCat;
+        $("pbLibCatFilter")
+          .querySelectorAll(".pill")
+          .forEach((p) => p.classList.toggle("active", p === btn));
+        renderPlaybookItemsLibrary();
+      });
+    }
+
+    if ($("formAddPlaybookItem")) {
+      $("formAddPlaybookItem").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const name = $("pbItemName").value.trim();
+        if (!name) return;
+        try {
+          state.teamBundle = await api("/api/team-profile/playbook-items", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              category: $("pbItemCat").value,
+              name,
+              phase: $("pbItemPhase").value,
+              aliases: $("pbItemAliases").value.trim(),
+              alignment_description: $("pbItemDesc").value.trim(),
+            }),
+          });
+          $("pbItemName").value = "";
+          $("pbItemAliases").value = "";
+          $("pbItemDesc").value = "";
+          renderTeamProfile();
+          syncCustomFormationPills();
+          renderTagger();
+          loadPreflight();
+          showToast(`Added "${name}" to Team Playbook`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    if ($("btnReextractPlaybook")) {
+      $("btnReextractPlaybook").addEventListener("click", async () => {
+        const btn = $("btnReextractPlaybook");
+        btn.disabled = true;
+        btn.textContent = "Extracting...";
+        try {
+          const res = await api("/api/team-profile/playbook-items/extract", { method: "POST" });
+          state.teamBundle = res;
+          renderTeamProfile();
+          syncCustomFormationPills();
+          renderTagger();
+          loadPreflight();
+          showToast(`Extracted ${res.extracted_count || 0} item(s) from playbook (${res.extraction_method || "text"})`);
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Re-extract from Playbook";
+        }
+      });
+    }
+
+    if ($("playbookItemsList")) {
+      $("playbookItemsList").addEventListener("click", async (e) => {
+        const editBtn = e.target.closest("[data-pb-edit]");
+        if (editBtn) {
+          state.editingPbItemId = Number(editBtn.dataset.pbEdit);
+          state.mergingPbItemId = null;
+          renderPlaybookItemsLibrary();
+          return;
+        }
+        if (e.target.closest("[data-pb-cancel]")) {
+          state.editingPbItemId = null;
+          renderPlaybookItemsLibrary();
+          return;
+        }
+        const saveBtn = e.target.closest("[data-pb-save]");
+        if (saveBtn) {
+          const id = Number(saveBtn.dataset.pbSave);
+          const row = saveBtn.closest(".pb-item-row");
+          const payload = {
+            category: row.querySelector("[data-edit-cat]").value,
+            name: row.querySelector("[data-edit-name]").value.trim(),
+            phase: row.querySelector("[data-edit-phase]").value,
+            aliases: row.querySelector("[data-edit-aliases]").value.trim(),
+            alignment_description: row.querySelector("[data-edit-desc]").value.trim(),
+          };
+          if (!payload.name) {
+            showToast("Name cannot be blank", true);
+            return;
+          }
+          try {
+            state.teamBundle = await api(`/api/team-profile/playbook-items/${id}`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+            state.editingPbItemId = null;
+            renderTeamProfile();
+            syncCustomFormationPills();
+            if (state.activeGameId) {
+              state.plays = await api(`/api/games/${state.activeGameId}/plays`);
+              renderPlayQueue();
+              renderTagger();
+            }
+            showToast(`Updated "${payload.name}"`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+          return;
+        }
+        const mergeBtn = e.target.closest("[data-pb-merge]");
+        if (mergeBtn) {
+          const id = Number(mergeBtn.dataset.pbMerge);
+          state.mergingPbItemId = state.mergingPbItemId === id ? null : id;
+          state.editingPbItemId = null;
+          renderPlaybookItemsLibrary();
+          return;
+        }
+        if (e.target.closest("[data-pb-merge-cancel]")) {
+          state.mergingPbItemId = null;
+          renderPlaybookItemsLibrary();
+          return;
+        }
+        const mergeConfirm = e.target.closest("[data-pb-merge-confirm]");
+        if (mergeConfirm) {
+          const sourceId = Number(mergeConfirm.dataset.pbMergeConfirm);
+          const row = mergeConfirm.closest(".pb-item-row");
+          const sel = row.querySelector(`[data-merge-target="${sourceId}"]`);
+          const targetId = sel ? Number(sel.value) : 0;
+          if (!targetId) return;
+          try {
+            const res = await api("/api/team-profile/playbook-items/merge", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ source_id: sourceId, target_id: targetId }),
+            });
+            state.teamBundle = res;
+            state.mergingPbItemId = null;
+            renderTeamProfile();
+            syncCustomFormationPills();
+            if (state.activeGameId) {
+              state.plays = await api(`/api/games/${state.activeGameId}/plays`);
+              renderPlayQueue();
+              renderTagger();
+            }
+            loadPreflight();
+            showToast(`Merged into "${res.target?.name || "target"}" (${res.rewritten_plays || 0} plays updated)`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+          return;
+        }
+        const delBtn = e.target.closest("[data-pb-delete]");
+        if (delBtn) {
+          const id = Number(delBtn.dataset.pbDelete);
+          try {
+            state.teamBundle = await api(`/api/team-profile/playbook-items/${id}`, { method: "DELETE" });
+            renderTeamProfile();
+            syncCustomFormationPills();
+            renderTagger();
+            loadPreflight();
+            showToast("Playbook item deleted");
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        }
+      });
+    }
 
     // Confirmation modal bindings
     $("btnConfirmOk").addEventListener("click", () => resolveConfirmModal(true));

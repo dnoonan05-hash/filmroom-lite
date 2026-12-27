@@ -179,6 +179,11 @@ window.FilmRoomCharts = (function () {
       </div>`;
   }
 
+  function sourceBadgeHtml(src) {
+    const isPb = String(src || "").toLowerCase() === "playbook";
+    return `<span class="src-badge ${isPb ? "src-playbook" : "src-generic"}">${isPb ? "Playbook" : "Generic"}</span>`;
+  }
+
   function renderFormations(container, stats) {
     const rows = stats.formations || [];
     if (!rows.length) {
@@ -202,7 +207,7 @@ window.FilmRoomCharts = (function () {
             .map(
               (f) => `
               <tr>
-                <td><strong>${esc(f.formation)}</strong></td>
+                <td><strong>${esc(f.formation)}</strong> ${sourceBadgeHtml(f.formation_source)}</td>
                 <td class="mono">${f.count}</td>
                 <td>
                   <span class="inline-bar-track"><span class="inline-bar-fill" style="width:${f.frequency_pct}%"></span></span>
@@ -216,6 +221,71 @@ window.FilmRoomCharts = (function () {
             .join("")}
         </tbody>
       </table>`;
+  }
+
+  function renderConcepts(container, stats) {
+    const rows = stats.concepts || [];
+    if (!rows.length) {
+      container.innerHTML = `<p class="muted" style="padding:14px">No playbook concepts or defensive fronts tagged in this filter yet.</p>`;
+      return;
+    }
+    container.innerHTML = `
+      <table class="play-table">
+        <thead>
+          <tr>
+            <th>Concept / Front</th>
+            <th>Plays</th>
+            <th>Usage %</th>
+            <th>Run / Pass</th>
+            <th>Avg Yds</th>
+            <th>Success Rate</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows
+            .map(
+              (c) => `
+              <tr>
+                <td><strong>${esc(c.concept)}</strong> ${sourceBadgeHtml(c.concept_source)}</td>
+                <td class="mono">${c.count}</td>
+                <td>
+                  <span class="inline-bar-track"><span class="inline-bar-fill" style="width:${c.frequency_pct}%"></span></span>
+                  <span class="mono">${c.frequency_pct}%</span>
+                </td>
+                <td class="mono">${c.run_pct}% R / ${c.pass_pct}% P</td>
+                <td class="mono ${c.avg_yards >= 4 ? "yds-pos" : c.avg_yards < 0 ? "yds-neg" : ""}">${c.avg_yards > 0 ? "+" : ""}${c.avg_yards}</td>
+                <td class="mono"><strong>${c.success_rate}%</strong> <span class="muted">(${c.success_count}/${c.count})</span></td>
+              </tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>`;
+  }
+
+  function renderFieldZones(container, stats) {
+    const rows = (stats.field_zones || []).filter((z) => z.total > 0);
+    if (!rows.length) {
+      container.innerHTML = `<p class="muted">No plays tagged with Field Zone yet. Tap Backed Up / Own Half / Midfield / Red Zone / Goal Line in Review Film.</p>`;
+      return;
+    }
+    container.innerHTML = `<div class="bar-list">${rows
+      .map((z) => {
+        const runW = z.scrimmage_total ? z.run_pct : 0;
+        const passW = z.scrimmage_total ? z.pass_pct : 0;
+        const tdTxt = z.tds > 0 ? ` · ${z.tds} TD` : "";
+        return `
+          <div class="bar-item">
+            <div class="bar-item-top">
+              <strong>${esc(z.zone)}</strong>
+              <span class="muted mono">${z.total} plays · ${z.avg_yards > 0 ? "+" : ""}${z.avg_yards} yds · ${z.success_rate}% SR${tdTxt}</span>
+            </div>
+            <div class="stacked-bar">
+              ${runW > 0 ? `<div class="seg-run" style="width:${runW}%">${runW >= 16 ? `${z.run_pct}%` : ""}</div>` : ""}
+              ${passW > 0 ? `<div class="seg-pass" style="width:${passW}%">${passW >= 16 ? `${z.pass_pct}%` : ""}</div>` : ""}
+            </div>
+          </div>`;
+      })
+      .join("")}</div>`;
   }
 
   function renderPlayers(container, stats) {
@@ -267,8 +337,10 @@ window.FilmRoomCharts = (function () {
     renderRunPassByDown,
     renderRunPassByDistance,
     renderHashDirection,
+    renderFieldZones,
     renderDiscipline,
     renderFormations,
+    renderConcepts,
     renderPlayers,
   };
 })();

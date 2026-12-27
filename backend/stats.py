@@ -70,6 +70,8 @@ def compute_coaching_stats(
     confirmed_players_only: bool = True,
     jersey_filter: str = "",
     roster_map: dict[str, dict[str, Any]] | None = None,
+    formation_source: str = "All",
+    field_zone: str = "All",
 ) -> dict[str, Any]:
     """Compute coaching stats, tendencies, and per-player summary from saved plays."""
     r_map = roster_map or {}
@@ -78,6 +80,18 @@ def compute_coaching_stats(
         filtered = [p for p in filtered if p.get("phase") == phase]
     if confirmed_only:
         filtered = [p for p in filtered if p.get("status") == "confirmed"]
+    fsrc_clean = str(formation_source or "All").strip().lower()
+    if fsrc_clean in ("playbook", "generic"):
+        filtered = [
+            p for p in filtered
+            if (str(p.get("formation_source") or "generic").strip().lower() == fsrc_clean)
+        ]
+    fz_clean = str(field_zone or "All").strip()
+    if fz_clean and fz_clean != "All":
+        filtered = [
+            p for p in filtered
+            if str(p.get("field_zone") or "").strip().lower() == fz_clean.lower()
+        ]
 
     # Keep 2-point conversion tries separate from regular drive stats
     two_pt_plays = [p for p in filtered if p.get("is_two_pt") or p.get("score_flag") == "likely_2pt"]
@@ -178,9 +192,14 @@ def compute_coaching_stats(
         p_cnt = sum(1 for p in f_scrim if p.get("play_type") == "Pass")
         succ = sum(1 for p in items if is_successful_play(p))
         yds = sum(int(p.get("yards_gained") or 0) for p in items)
+        pb_cnt = sum(1 for p in items if str(p.get("formation_source") or "generic").lower() == "playbook")
+        gen_cnt = len(items) - pb_cnt
         formations.append(
             {
                 "formation": form,
+                "formation_source": "playbook" if pb_cnt > 0 else "generic",
+                "playbook_count": pb_cnt,
+                "generic_count": gen_cnt,
                 "count": len(items),
                 "frequency_pct": pct(len(items), total_plays),
                 "run_count": r_cnt,
@@ -190,6 +209,63 @@ def compute_coaching_stats(
                 "success_count": succ,
                 "success_rate": pct(succ, len(items)),
                 "avg_yards": round(yds / len(items), 1) if items else 0.0,
+            }
+        )
+
+    # Concept / Front Frequency & Success Rate
+    concept_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for p in regular_plays:
+        c_name = str(p.get("concept") or "").strip()
+        if c_name:
+            concept_groups[c_name].append(p)
+
+    concepts: list[dict[str, Any]] = []
+    for cname, items in sorted(concept_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        c_scrim = [p for p in items if p.get("play_type") in ("Run", "Pass")]
+        r_cnt = sum(1 for p in c_scrim if p.get("play_type") == "Run")
+        p_cnt = sum(1 for p in c_scrim if p.get("play_type") == "Pass")
+        succ = sum(1 for p in items if is_successful_play(p))
+        yds = sum(int(p.get("yards_gained") or 0) for p in items)
+        pb_cnt = sum(1 for p in items if str(p.get("concept_source") or "generic").lower() == "playbook")
+        concepts.append(
+            {
+                "concept": cname,
+                "concept_source": "playbook" if pb_cnt > 0 else "generic",
+                "count": len(items),
+                "frequency_pct": pct(len(items), total_plays),
+                "run_count": r_cnt,
+                "pass_count": p_cnt,
+                "run_pct": pct(r_cnt, len(c_scrim)),
+                "pass_pct": pct(p_cnt, len(c_scrim)),
+                "success_count": succ,
+                "success_rate": pct(succ, len(items)),
+                "avg_yards": round(yds / len(items), 1) if items else 0.0,
+            }
+        )
+
+    # Field Zone Tendencies
+    zone_order = ["Backed Up", "Own Half", "Midfield", "Red Zone", "Goal Line"]
+    field_zones: list[dict[str, Any]] = []
+    for z_label in zone_order:
+        z_items = [p for p in regular_plays if str(p.get("field_zone") or "").strip().lower() == z_label.lower()]
+        z_scrim = [p for p in z_items if p.get("play_type") in ("Run", "Pass")]
+        r_cnt = sum(1 for p in z_scrim if p.get("play_type") == "Run")
+        p_cnt = sum(1 for p in z_scrim if p.get("play_type") == "Pass")
+        succ = sum(1 for p in z_scrim if is_successful_play(p))
+        yds = sum(int(p.get("yards_gained") or 0) for p in z_scrim)
+        z_tds = sum(1 for p in z_items if p.get("result") == "TD")
+        field_zones.append(
+            {
+                "zone": z_label,
+                "total": len(z_items),
+                "scrimmage_total": len(z_scrim),
+                "run_count": r_cnt,
+                "pass_count": p_cnt,
+                "run_pct": pct(r_cnt, len(z_scrim)),
+                "pass_pct": pct(p_cnt, len(z_scrim)),
+                "avg_yards": round(yds / len(z_scrim), 1) if z_scrim else 0.0,
+                "success_rate": pct(succ, len(z_scrim)),
+                "tds": z_tds,
             }
         )
 
@@ -301,6 +377,8 @@ def compute_coaching_stats(
             "confirmed_only": confirmed_only,
             "confirmed_players_only": confirmed_players_only,
             "jersey": jersey_clean,
+            "formation_source": fsrc_clean if fsrc_clean in ("playbook", "generic") else "All",
+            "field_zone": fz_clean or "All",
         },
         "summary": {
             "total_plays": total_plays,
@@ -316,6 +394,8 @@ def compute_coaching_stats(
         "run_pass_by_distance": by_distance,
         "run_direction_by_hash": run_direction_by_hash,
         "formations": formations,
+        "concepts": concepts,
+        "field_zones": field_zones,
         "explosive": explosive_stats,
         "discipline": discipline,
         "two_point_conversions": two_point_conversions,

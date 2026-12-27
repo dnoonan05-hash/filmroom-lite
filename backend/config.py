@@ -12,7 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
 DEFAULT_GEMINI_SEGMENTATION_MODEL = "models/gemini-3.5-flash-lite"
-DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL = "minimal"
+DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL = "low"
 DEFAULT_GEMINI_ANALYSIS_MODEL = "models/gemini-3.8-flash"
 DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL = "medium"
 DEFAULT_GEMINI_ANALYSIS_RPM_DELAY_SEC = 13.0
@@ -175,8 +175,8 @@ def get_settings() -> Settings:
         gemini_analysis_thinking_level=ana_thinking,
         gemini_analysis_rpm_delay_sec=rpm_delay,
         stage2_batch_size=batch_size,
-        proxy_segment_seconds=int(os.getenv("PROXY_SEGMENT_SECONDS", "900")),
-        proxy_overlap_seconds=int(os.getenv("PROXY_OVERLAP_SECONDS", "15")),
+        proxy_segment_seconds=int(os.getenv("PROXY_SEGMENT_SECONDS", "300")),
+        proxy_overlap_seconds=int(os.getenv("PROXY_OVERLAP_SECONDS", "20")),
         proxy_height=int(os.getenv("PROXY_HEIGHT", "720")),
         proxy_fps=int(os.getenv("PROXY_FPS", "5")),
         proxy_video_bitrate=os.getenv("PROXY_VIDEO_BITRATE", "900k").strip() or "900k",

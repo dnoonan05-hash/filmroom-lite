@@ -1,8 +1,9 @@
-"""Gemini Video API play detection & pre-tagging via 15-min 720p/5fps resumable proxy uploads."""
+"""Gemini Video API play detection & pre-tagging via 5-min 720p/5fps resumable proxy uploads."""
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from pathlib import Path
@@ -31,6 +32,11 @@ from backend.video import (
     slice_play_clip,
 )
 
+logger = logging.getLogger(__name__)
+
+PLAY_PAD_BEFORE_SEC = 3.5
+PLAY_PAD_AFTER_SEC = 2.5
+MIN_PLAYS_PER_ACTIVE_SEGMENT = 3
 GEMINI_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
 GEMINI_FILES_BASE = "https://generativelanguage.googleapis.com/v1beta"
 UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB resumable upload chunks
@@ -77,8 +83,12 @@ class SingleClipPlaySchema(BaseModel):
     down: Optional[int] = None
     distance: Optional[int] = None
     hash: str
+    field_zone: str = ""
     play_type: str
     formation: str
+    formation_source: str = "generic"  # "playbook" | "generic"
+    concept: str = ""
+    concept_source: str = "generic"  # "playbook" | "generic"
     direction: str
     result: str
     yards_gained: int
@@ -109,14 +119,25 @@ COMPACT_JSON_OUTPUT_RULES = (
     "NO indentation, and NO markdown fences. Keep every `notes` string ultra-short (max 10 words, plain text, no quotes or newlines)."
 )
 
+PLAYBOOK_FIRST_RULES = (
+    "PLAYBOOK-FIRST + GENERIC FALLBACK RULES: "
+    "When tagging our team's snaps, match the EXACT playbook formation name (and playbook concept or defensive front) "
+    "from the Team Playbook section whenever the pre-snap alignment fits, and set formation_source='playbook' (and concept_source='playbook'). "
+    "If the alignment does not match any listed playbook item — or whenever tagging the opponent's alignment — "
+    "fall back to a standard generic football term (e.g. Shotgun, Under Center, Pistol, Empty, I-Form, Trips, Bunch, Goal Line, Special; "
+    "concepts like Inside Zone, Power, Mesh, 4-3 Over, Cover 3) and set formation_source='generic' / concept_source='generic'."
+)
+
 PLAY_SEGMENTATION_PROMPT = f"""
 You are an American football film segmentation assistant processing a raw Veo sideline/endzone game video segment.
 Your ONLY task in Stage 1 is to detect EVERY live snap-to-whistle football play (including kickoffs, PAT extra-point kicks, and 2-point conversion tries) and return accurate clip timestamps RELATIVE TO THE START OF THIS VIDEO SEGMENT (in seconds).
 
-Skip all dead time between plays (huddles, timeouts, halftime, warmups).
+Capture EVERY live snap: offensive and defensive plays, penalties/flags, kickoffs, punts, PAT kicks, and 2-point tries.
+An active 5-minute segment typically contains roughly 6-15 snaps — do not skim, and do not merge back-to-back plays into one.
+Skip pre-game warmups, halftime, timeouts, huddles, and other dead time between plays.
 For each live play, return:
-- start_sec: float (about 1.0s before the snap or kickoff approach so coaches see alignment and motion)
-- end_sec: float (about 1.0s after the whistle / tackle / ball dead)
+- start_sec: float (the moment of the snap / kickoff approach; Python adds lead-in padding afterwards)
+- end_sec: float (the whistle / tackle / ball dead; Python adds trailing padding afterwards)
 - confidence: float between 0.0 and 1.0
 
 {COMPACT_JSON_OUTPUT_RULES}
@@ -136,8 +157,12 @@ Watch the play clip carefully and return detailed coaching tags in compact JSON:
 - down: same as ai_down (nullable integer 1-4)
 - distance: same as ai_distance (nullable integer)
 - hash: "L" (left hash), "M" (middle), or "R" (right hash)
+- field_zone: "Backed Up", "Own Half", "Midfield", "Red Zone", "Goal Line", or "" if yard line unclear
 - play_type: "Run", "Pass", "Kick", "Punt", "Kickoff", or "PAT" (use "Kickoff" for kickoffs and "PAT" for extra-point kicks)
-- formation: e.g. "Shotgun", "Under Center", "Pistol", "Empty", "I-Form", "Trips", "Bunch", "Goal Line", "Special"
+- formation: exact playbook formation name if matched on our team's snap, else standard generic formation ("Shotgun", "Under Center", "Pistol", "Empty", "I-Form", "Trips", "Bunch", "Goal Line", "Special")
+- formation_source: "playbook" if formation matched our Team Playbook list, else "generic"
+- concept: exact playbook run/pass concept or defensive front if matched, else generic concept/front ("" if unclear)
+- concept_source: "playbook" if concept/front matched our Team Playbook list, else "generic"
 - direction: "Left", "Middle", or "Right"
 - result: one of "Gain", "Loss", "Complete", "Incomplete", "TD", "Sack", "INT", "Fumble", "Penalty"
 - yards_gained: signed integer estimate of yards gained/lost
@@ -147,9 +172,10 @@ Watch the play clip carefully and return detailed coaching tags in compact JSON:
 
 IMPORTANT ON DOWN & DISTANCE: Always check the sideline down box, chain crew, scoreboard, and referee arm/down signals in the clip. If those cues are obscured, out of frame, or unreadable, DO NOT GUESS — set ai_down: null, ai_distance: null, ai_dd_confidence: "none".
 
+{PLAYBOOK_FIRST_RULES}
 {COMPACT_JSON_OUTPUT_RULES}
 Return ONLY compact JSON matching:
-{{"play":{{"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","play_type":"Run","formation":"Shotgun","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"Inside zone bounce right","confidence":0.91}}}}
+{{"play":{{"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","field_zone":"Own Half","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"Inside Zone","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"Inside zone bounce right","confidence":0.91}}}}
 """.strip()
 
 PLAY_EXTRACTION_PROMPT = f"""
@@ -167,8 +193,12 @@ For each play, return accurate timestamps RELATIVE TO THE START OF THIS VIDEO SE
 - down: same as ai_down (nullable integer 1-4)
 - distance: same as ai_distance (nullable integer)
 - hash: "L" (left hash), "M" (middle), or "R" (right hash)
+- field_zone: "Backed Up", "Own Half", "Midfield", "Red Zone", "Goal Line", or "" if unclear
 - play_type: "Run", "Pass", "Kick", "Punt", "Kickoff", or "PAT" (use "Kickoff" for kickoffs and "PAT" for extra-point kicks)
-- formation: e.g. "Shotgun", "Under Center", "Pistol", "Empty", "I-Form", "Trips", "Bunch", "Goal Line", "Special"
+- formation: exact playbook formation name if matched on our team's snap, else standard generic formation ("Shotgun", "Under Center", "Pistol", "Empty", "I-Form", "Trips", "Bunch", "Goal Line", "Special")
+- formation_source: "playbook" if matched our Team Playbook, else "generic"
+- concept: exact playbook run/pass concept or defensive front if matched, else generic concept/front ("" if unclear)
+- concept_source: "playbook" if matched our Team Playbook, else "generic"
 - direction: "Left", "Middle", or "Right"
 - result: one of "Gain", "Loss", "Complete", "Incomplete", "TD", "Sack", "INT", "Fumble", "Penalty"
 - yards_gained: signed integer estimate of yards gained/lost
@@ -178,9 +208,10 @@ For each play, return accurate timestamps RELATIVE TO THE START OF THIS VIDEO SE
 
 IMPORTANT ON DOWN & DISTANCE: Always check the sideline down box, chain crew, scoreboard, and referee arm/down signals in every clip. If those cues are obscured, out of frame, or unreadable, DO NOT GUESS — set ai_down: null, ai_distance: null, ai_dd_confidence: "none".
 
+{PLAYBOOK_FIRST_RULES}
 {COMPACT_JSON_OUTPUT_RULES}
 Return ONLY compact JSON matching:
-{{"plays":[{{"start_sec":12.5,"end_sec":18.2,"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","play_type":"Run","formation":"Shotgun","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"Inside zone bounce right","confidence":0.88}}]}}
+{{"plays":[{{"start_sec":12.5,"end_sec":18.2,"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","field_zone":"Own Half","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"Inside Zone","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"Inside zone bounce right","confidence":0.88}}]}}
 If no football plays occur in this segment (e.g. halftime or warmups), return {{"plays":[]}}.
 """.strip()
 
@@ -216,8 +247,14 @@ def _parse_optional_distance(val: Any) -> int | None:
         return None
 
 
-def normalize_play_record(raw: dict[str, Any], offset_sec: float = 0.0) -> dict[str, Any] | None:
-    """Normalize a single AI-detected play dict and shift timestamps by segment offset."""
+def normalize_play_record(
+    raw: dict[str, Any],
+    offset_sec: float = 0.0,
+    playbook_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Normalize a single AI-detected play dict, resolving Playbook-First formation/concept matches."""
+    from backend.playbook_extractor import normalize_field_zone, resolve_playbook_match
+
     try:
         start = float(raw.get("start_sec", 0.0)) + offset_sec
         end = float(raw.get("end_sec", start + 5.0)) + offset_sec
@@ -254,6 +291,25 @@ def normalize_play_record(raw: dict[str, Any], offset_sec: float = 0.0) -> dict[
     except (TypeError, ValueError):
         conf = 0.75
 
+    raw_formation = str(raw.get("formation") or "Shotgun").strip()[:60] or "Shotgun"
+    raw_concept = str(raw.get("concept") or "").strip()[:60]
+    if playbook_items is not None:
+        formation, formation_source = resolve_playbook_match(
+            raw_formation, "formation", playbook_items, default_value="Shotgun"
+        )
+        concept, concept_source = resolve_playbook_match(
+            raw_concept, "concept", playbook_items, default_value=""
+        )
+    else:
+        formation = raw_formation
+        formation_source = (
+            "playbook" if str(raw.get("formation_source") or "").strip().lower() == "playbook" else "generic"
+        )
+        concept = raw_concept
+        concept_source = (
+            "playbook" if str(raw.get("concept_source") or "").strip().lower() == "playbook" else "generic"
+        )
+
     return {
         "start_sec": round(start, 2),
         "end_sec": round(end, 2),
@@ -265,8 +321,12 @@ def normalize_play_record(raw: dict[str, Any], offset_sec: float = 0.0) -> dict[
         "ai_distance": ai_distance,
         "ai_dd_confidence": ai_dd_confidence,
         "hash": _pick_valid(raw.get("hash"), VALID_HASHES, "M"),
+        "field_zone": normalize_field_zone(raw.get("field_zone")),
         "play_type": _pick_valid(raw.get("play_type"), VALID_PLAY_TYPES, "Run"),
-        "formation": str(raw.get("formation") or "Shotgun").strip()[:40] or "Shotgun",
+        "formation": formation,
+        "formation_source": formation_source,
+        "concept": concept,
+        "concept_source": concept_source,
         "direction": _pick_valid(raw.get("direction"), VALID_DIRECTIONS, "Middle"),
         "result": _pick_valid(raw.get("result"), VALID_RESULTS, "Gain"),
         "yards_gained": yards,
@@ -387,7 +447,11 @@ def _salvage_complete_json_objects_from_array(text: str) -> list[dict[str, Any]]
     return salvaged
 
 
-def parse_gemini_plays_json(text: str, offset_sec: float = 0.0) -> list[dict[str, Any]]:
+def parse_gemini_plays_json(
+    text: str,
+    offset_sec: float = 0.0,
+    playbook_items: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Parse Gemini JSON text defensively, salvaging complete play objects from truncated arrays."""
     cleaned = strip_markdown_fences(text)
     if not cleaned:
@@ -416,14 +480,14 @@ def parse_gemini_plays_json(text: str, offset_sec: float = 0.0) -> list[dict[str
     results: list[dict[str, Any]] = []
     for item in raw_plays or []:
         if isinstance(item, dict):
-            norm = normalize_play_record(item, offset_sec=offset_sec)
+            norm = normalize_play_record(item, offset_sec=offset_sec, playbook_items=playbook_items)
             if norm:
                 results.append(norm)
     return results
 
 
 def deduplicate_plays(plays: list[dict[str, Any]], tolerance_sec: float = 3.5) -> list[dict[str, Any]]:
-    """Deduplicate plays captured twice across 15-minute segment overlap windows."""
+    """Deduplicate plays captured twice across 5-minute segment overlap windows."""
     if not plays:
         return []
     ordered = sorted(plays, key=lambda p: (p["start_sec"], -(p.get("ai_confidence") or 0.0)))
@@ -436,6 +500,40 @@ def deduplicate_plays(plays: list[dict[str, Any]], tolerance_sec: float = 3.5) -
             continue
         deduped.append(play)
     return deduped
+
+
+def pad_play_window(
+    plays: list[dict[str, Any]],
+    duration_sec: float | None = None,
+    pad_before: float = PLAY_PAD_BEFORE_SEC,
+    pad_after: float = PLAY_PAD_AFTER_SEC,
+) -> list[dict[str, Any]]:
+    """Pad each play: start = max(0, start - 3.5), end = end + 2.5.
+
+    Clamped to video duration; a play's end never runs past the next play's original snap
+    and its start never reaches back into the previous play's padded end.
+    Returns new dicts sorted by start_sec.
+    """
+    ordered = sorted((dict(p) for p in plays), key=lambda p: p["start_sec"])
+    out: list[dict[str, Any]] = []
+    prev_end = 0.0
+    for i, p in enumerate(ordered):
+        orig_start = float(p["start_sec"])
+        orig_end = float(p["end_sec"])
+        start = min(max(0.0, orig_start - pad_before, prev_end), orig_start)
+        end = orig_end + pad_after
+        if i + 1 < len(ordered):
+            next_snap = float(ordered[i + 1]["start_sec"])
+            if next_snap > orig_end:
+                end = min(end, next_snap)
+        if duration_sec is not None and duration_sec > 0:
+            end = min(end, float(duration_sec))
+        end = max(end, min(orig_end, float(duration_sec))) if duration_sec else max(end, orig_end)
+        p["start_sec"] = round(start, 2)
+        p["end_sec"] = round(end, 2)
+        prev_end = p["end_sec"]
+        out.append(p)
+    return out
 
 
 def resumable_upload_to_gemini_files(
@@ -579,11 +677,15 @@ def build_team_playbook_context(
     team_profile: dict[str, Any] | None = None,
     roster: list[dict[str, Any]] | None = None,
     playbook_files: list[dict[str, Any]] | None = None,
+    playbook_items: list[dict[str, Any]] | None = None,
+    game_context: dict[str, Any] | None = None,
 ) -> str:
-    """Build structured Team Profile, Roster & Playbook instructions for Gemini."""
+    """Build structured Team Profile, Roster & Playbook-First instructions for Gemini."""
     profile = team_profile or {}
     roster_list = roster or []
     files_list = playbook_files or []
+    items_list = playbook_items or []
+    g_ctx = game_context or {}
 
     sections: list[str] = []
 
@@ -591,18 +693,64 @@ def build_team_playbook_context(
     home_col = str(profile.get("home_jersey_color") or "").strip()
     away_col = str(profile.get("away_jersey_color") or "").strip()
     helmet_notes = str(profile.get("helmet_pants_notes") or "").strip()
+    game_ha = str(g_ctx.get("home_away") or "").strip()
+    opp_col = str(g_ctx.get("opponent_jersey_color") or "").strip()
+    opp_name = str(g_ctx.get("opponent") or "").strip()
 
-    if any((team_name, home_col, away_col, helmet_notes)):
+    if any((team_name, home_col, away_col, helmet_notes, game_ha, opp_col)):
         lines = ["TEAM IDENTITY & UNIFORM COLORS (use these to identify our Offense vs Defense):"]
         if team_name:
             lines.append(f"- Team Name: {team_name}")
+        if game_ha:
+            active_col = away_col if game_ha.lower() == "away" else home_col
+            lines.append(f"- Active Game Role: {game_ha}" + (f" (Our jerseys today: {active_col})" if active_col else ""))
         if home_col:
             lines.append(f"- Home Uniform: {home_col}")
         if away_col:
             lines.append(f"- Away Uniform: {away_col}")
+        if opp_col or opp_name:
+            lines.append(f"- Opponent: {opp_name or 'Opponent'}" + (f" — Opponent Jerseys: {opp_col}" if opp_col else ""))
         if helmet_notes:
             lines.append(f"- Helmet / Pants Cues: {helmet_notes}")
         sections.append("\n".join(lines))
+
+    # Structured Playbook-First Formations, Concepts, and Defensive Fronts (with alignment cues)
+    def _fmt_playbook_item(it: dict[str, Any]) -> str:
+        nm = str(it.get("name") or "").strip()
+        ph = str(it.get("phase") or "Offense").strip()
+        als = str(it.get("aliases") or "").strip()
+        desc = str(it.get("alignment_description") or "").strip()
+        line = f"- {nm} [{ph}]"
+        if als:
+            line += f" (aliases: {als})"
+        if desc:
+            line += f" — {desc}"
+        return line
+
+    pb_formations = [it for it in items_list if str(it.get("category") or "formation").lower() == "formation"]
+    pb_concepts = [it for it in items_list if str(it.get("category") or "").lower() == "concept"]
+    pb_fronts = [it for it in items_list if str(it.get("category") or "").lower() == "front"]
+
+    if pb_formations:
+        f_lines = [
+            "TEAM PLAYBOOK FORMATIONS (Playbook-First: match these EXACT names and set formation_source='playbook' when our team's pre-snap alignment fits; otherwise fall back to generic formation names and set formation_source='generic'):"
+        ]
+        f_lines.extend(_fmt_playbook_item(it) for it in pb_formations[:80])
+        sections.append("\n".join(f_lines))
+
+    if pb_concepts:
+        c_lines = [
+            "TEAM PLAYBOOK RUN / PASS CONCEPTS (match EXACT concept name and set concept_source='playbook' when our snap matches; otherwise fall back to generic concept terms with concept_source='generic'):"
+        ]
+        c_lines.extend(_fmt_playbook_item(it) for it in pb_concepts[:80])
+        sections.append("\n".join(c_lines))
+
+    if pb_fronts:
+        d_lines = [
+            "TEAM DEFENSIVE FRONTS / COVERAGES (match EXACT front/coverage name in 'concept' with concept_source='playbook' on our defensive snaps; else fall back to generic defensive terms with concept_source='generic'):"
+        ]
+        d_lines.extend(_fmt_playbook_item(it) for it in pb_fronts[:60])
+        sections.append("\n".join(d_lines))
 
     custom_formations_raw = str(profile.get("custom_formations") or "").strip()
     if custom_formations_raw:
@@ -660,9 +808,11 @@ def build_play_extraction_prompt(
     team_profile: dict[str, Any] | None = None,
     roster: list[dict[str, Any]] | None = None,
     playbook_files: list[dict[str, Any]] | None = None,
+    playbook_items: list[dict[str, Any]] | None = None,
+    game_context: dict[str, Any] | None = None,
 ) -> str:
     """Return full Gemini play extraction prompt including any configured team/playbook context."""
-    ctx = build_team_playbook_context(team_profile, roster, playbook_files)
+    ctx = build_team_playbook_context(team_profile, roster, playbook_files, playbook_items, game_context)
     return PLAY_EXTRACTION_PROMPT + ctx
 
 
@@ -772,7 +922,7 @@ def analyze_segment_with_gemini(
     on_retry: Callable[[int, int, float, Exception], None] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
-    """Upload one 15-min proxy segment via resumable API, attach playbook PDFs/images, extract plays, and delete remote files."""
+    """Upload one 5-min proxy segment via resumable API, attach playbook PDFs/images, extract plays, and delete remote files."""
     active_prompt = prompt or PLAY_EXTRACTION_PROMPT
     uploaded = call_with_rate_limit_backoff(
         lambda: uploader(
@@ -858,9 +1008,11 @@ def build_clip_analysis_prompt(
     team_profile: dict[str, Any] | None = None,
     roster: list[dict[str, Any]] | None = None,
     playbook_files: list[dict[str, Any]] | None = None,
+    playbook_items: list[dict[str, Any]] | None = None,
+    game_context: dict[str, Any] | None = None,
 ) -> str:
     """Return Stage 2 single-clip Gemini analysis prompt including team/playbook context."""
-    ctx = build_team_playbook_context(team_profile, roster, playbook_files)
+    ctx = build_team_playbook_context(team_profile, roster, playbook_files, playbook_items, game_context)
     return CLIP_ANALYSIS_PROMPT + ctx
 
 
@@ -1083,6 +1235,8 @@ def build_batch_clip_analysis_prompt(
     team_profile: dict[str, Any] | None = None,
     roster: list[dict[str, Any]] | None = None,
     playbook_files: list[dict[str, Any]] | None = None,
+    playbook_items: list[dict[str, Any]] | None = None,
+    game_context: dict[str, Any] | None = None,
 ) -> str:
     """Build Stage 2 batched mini-reel prompt listing each play_id and exact reel timestamp window."""
     windows_lines = [
@@ -1106,8 +1260,12 @@ For EVERY play listed above (expected play_id list: {expected_ids}), watch its e
 - down: same as ai_down (nullable integer 1-4)
 - distance: same as ai_distance (nullable integer)
 - hash: "L" (left hash), "M" (middle), or "R" (right hash)
+- field_zone: "Backed Up", "Own Half", "Midfield", "Red Zone", "Goal Line", or "" if yard line unclear
 - play_type: "Run", "Pass", "Kick", "Punt", "Kickoff", or "PAT" (use "Kickoff" for kickoffs and "PAT" for extra-point kicks)
-- formation: e.g. "Shotgun", "Under Center", "Pistol", "Empty", "I-Form", "Trips", "Bunch", "Goal Line", "Special"
+- formation: exact playbook formation name if matched on our team's snap, else standard generic formation ("Shotgun", "Under Center", "Pistol", "Empty", "I-Form", "Trips", "Bunch", "Goal Line", "Special")
+- formation_source: "playbook" if formation matched our Team Playbook list, else "generic"
+- concept: exact playbook run/pass concept or defensive front if matched, else generic concept/front ("" if unclear)
+- concept_source: "playbook" if concept/front matched our Team Playbook list, else "generic"
 - direction: "Left", "Middle", or "Right"
 - result: one of "Gain", "Loss", "Complete", "Incomplete", "TD", "Sack", "INT", "Fumble", "Penalty"
 - yards_gained: signed integer estimate of yards gained/lost
@@ -1117,17 +1275,19 @@ For EVERY play listed above (expected play_id list: {expected_ids}), watch its e
 
 IMPORTANT ON DOWN & DISTANCE: Always check the sideline down box, chain crew, scoreboard, and referee arm/down signals in every clip. If obscured or unreadable, DO NOT GUESS — set ai_down: null, ai_distance: null, ai_dd_confidence: "none".
 
+{PLAYBOOK_FIRST_RULES}
 {COMPACT_JSON_OUTPUT_RULES}
 Return ONLY a compact JSON array with EXACTLY {len(batch_manifest)} objects — one object per play_id in {expected_ids}:
-[{{"play_id":{expected_ids[0]},"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","play_type":"Run","formation":"Shotgun","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"Inside zone bounce right","confidence":0.91}}]
+[{{"play_id":{expected_ids[0]},"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","field_zone":"Own Half","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"Inside Zone","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"Inside zone bounce right","confidence":0.91}}]
 """.strip()
-    ctx = build_team_playbook_context(team_profile, roster, playbook_files)
+    ctx = build_team_playbook_context(team_profile, roster, playbook_files, playbook_items, game_context)
     return base_prompt + ctx
 
 
 def parse_batch_clip_analysis_json(
     raw_text: str,
     batch_plays_by_id: dict[int, dict[str, Any]],
+    playbook_items: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[int, dict[str, Any]], list[int]]:
     """Parse Stage 2 strict JSON array mapped by play_id defensively and return (mapped_by_id, missing_play_ids)."""
     text = strip_markdown_fences(raw_text)
@@ -1176,7 +1336,7 @@ def parse_batch_clip_analysis_json(
         candidate = dict(item)
         candidate["start_sec"] = orig["start_sec"]
         candidate["end_sec"] = orig["end_sec"]
-        norm = normalize_play_record(candidate, offset_sec=0.0)
+        norm = normalize_play_record(candidate, offset_sec=0.0, playbook_items=playbook_items)
         if norm is not None:
             norm["play_id"] = pid
             mapped[pid] = norm
@@ -1194,6 +1354,8 @@ def analyze_clip_batch_with_gemini(
     team_profile: dict[str, Any] | None = None,
     roster: list[dict[str, Any]] | None = None,
     playbook_files: list[dict[str, Any]] | None = None,
+    playbook_items: list[dict[str, Any]] | None = None,
+    game_context: dict[str, Any] | None = None,
     thinking_level: str = DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL,
     uploader: Callable[..., dict[str, Any]] = resumable_upload_to_gemini_files,
     waiter: Callable[..., dict[str, Any]] = wait_for_gemini_file_active,
@@ -1214,7 +1376,9 @@ def analyze_clip_batch_with_gemini(
         [(int(play["id"]), clip_path) for play, clip_path in batch_entries],
         reel_path,
     )
-    batch_prompt = build_batch_clip_analysis_prompt(manifest, team_profile, roster, playbook_files)
+    batch_prompt = build_batch_clip_analysis_prompt(
+        manifest, team_profile, roster, playbook_files, playbook_items, game_context
+    )
 
     uploaded_remotes: list[str] = []
     try:
@@ -1301,7 +1465,7 @@ def analyze_clip_batch_with_gemini(
             )
             raw_text = response.text or "[]"
 
-        return parse_batch_clip_analysis_json(raw_text, batch_plays_by_id)
+        return parse_batch_clip_analysis_json(raw_text, batch_plays_by_id, playbook_items=playbook_items)
     finally:
         # Always clean up the temporary batch mini-reel and any remote Files API uploads
         reel_path.unlink(missing_ok=True)
@@ -1467,14 +1631,20 @@ def run_gemini_analysis_job(
     active_stage2_clip_fn = clip_analyzer or analyze_clip_with_gemini
     active_stage2_batch_fn = batch_analyzer or analyze_clip_batch_with_gemini
 
-    # Automatically load Team Profile, Roster & Playbook files for prompt & multimodal context
+    # Automatically load Team Profile, Roster, structured Playbook Items & Playbook files for prompt & multimodal context
     team_profile = db.get_team_profile()
     roster = db.list_roster()
+    playbook_items = db.list_playbook_items()
     playbook_files = [
         pf for pf in db.list_playbook_files() if pf.get("stored_path") and Path(pf["stored_path"]).is_file()
     ]
-    stage2_prompt = build_clip_analysis_prompt(team_profile, roster, playbook_files)
-    legacy_prompt = build_play_extraction_prompt(team_profile, roster, playbook_files)
+    game_context = {
+        "home_away": game.get("home_away") or "Home",
+        "opponent_jersey_color": game.get("opponent_jersey_color") or "",
+        "opponent": game.get("opponent") or "",
+    }
+    stage2_prompt = build_clip_analysis_prompt(team_profile, roster, playbook_files, playbook_items, game_context)
+    legacy_prompt = build_play_extraction_prompt(team_profile, roster, playbook_files, playbook_items, game_context)
 
     s1_params = inspect.signature(active_stage1_fn).parameters
     s1_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in s1_params.values())
@@ -1653,6 +1823,15 @@ def run_gemini_analysis_job(
                         )
                     sleep_fn(wait_s)
 
+            seg_len = float(getattr(seg, "end_offset_sec", 0) - getattr(seg, "start_offset_sec", 0))
+            logger.info("Stage 1 segment %d/%d: %d plays detected", idx, len(segments), len(seg_plays))
+            if use_two_stage and seg_len >= 240 and len(seg_plays) < MIN_PLAYS_PER_ACTIVE_SEGMENT:
+                logger.warning(
+                    "Stage 1 segment %d/%d returned only %d plays (< %d) for a %.0fs segment; "
+                    "may be dead time or Gemini skimmed.",
+                    idx, len(segments), len(seg_plays), MIN_PLAYS_PER_ACTIVE_SEGMENT, seg_len,
+                )
+
             # Checkpoint this segment's plays into SQLite immediately (deduplicating overlap windows)
             for play in sorted(seg_plays, key=lambda p: (p["start_sec"], -(p.get("ai_confidence") or 0.0))):
                 overlap_match = next(
@@ -1698,6 +1877,15 @@ def run_gemini_analysis_job(
         if use_two_stage and target_plays:
             total_clips = len(target_plays)
             sliced_entries: list[tuple[dict[str, Any], Path]] = []
+
+            # Pad every play window (-3.5s / +2.5s, clamped, no overlap) before ffmpeg slicing
+            video_duration = max((float(sg.end_offset_sec) for sg in segments), default=0.0) or None
+            padded_by_id = {pp["id"]: pp for pp in pad_play_window(target_plays, video_duration)}
+            for tp in target_plays:
+                pp = padded_by_id.get(tp["id"])
+                if pp and (pp["start_sec"] != tp["start_sec"] or pp["end_sec"] != tp["end_sec"]):
+                    db.update_play(tp["id"], {"start_sec": pp["start_sec"], "end_sec": pp["end_sec"]})
+                    tp["start_sec"], tp["end_sec"] = pp["start_sec"], pp["end_sec"]
 
             # Stage 1c: Slice individual play clips via ffmpeg (skipping dead time between plays)
             for c_idx, play in enumerate(target_plays, start=1):
@@ -1843,6 +2031,13 @@ def run_gemini_analysis_job(
                                 tracker.update(stage="analyzing", clips=(clips_done, total_clips), message=retry_msg)
 
                         last_call_mono = time.monotonic()
+                        b_params = inspect.signature(active_stage2_batch_fn).parameters
+                        b_has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in b_params.values())
+                        extra_b: dict[str, Any] = {}
+                        if "playbook_items" in b_params or b_has_kw:
+                            extra_b["playbook_items"] = playbook_items
+                        if "game_context" in b_params or b_has_kw:
+                            extra_b["game_context"] = game_context
                         return active_stage2_batch_fn(
                             entries_to_run,
                             api_key=settings.gemini_api_key,
@@ -1855,6 +2050,7 @@ def run_gemini_analysis_job(
                             thinking_level=ana_thinking,
                             on_retry=_on_s2_batch_429,
                             sleep_fn=sleep_fn,
+                            **extra_b,
                         )
 
                     accumulated: dict[int, dict[str, Any]] = {}

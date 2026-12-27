@@ -23,13 +23,21 @@ from backend.down_distance import (
     recalculate_drive_from_play,
     recompute_all_calculated_dd,
 )
-from backend.exporter import export_plays_csv, export_stats_csv
+from backend.exporter import export_plays_csv, export_plays_json, export_stats_csv
 from backend.gemini_analyzer import (
     build_team_playbook_context,
     resolve_active_gemini_config,
     run_gemini_analysis_job,
 )
 from backend.pipeline_status import PipelineTracker
+from backend.playbook_extractor import (
+    GENERIC_CONCEPTS,
+    GENERIC_FORMATIONS,
+    GENERIC_FRONTS,
+    VALID_FIELD_ZONES,
+    extract_and_persist_playbook_items,
+    resolve_playbook_match,
+)
 from backend.seed import ensure_demo_seed
 from backend.stats import compute_coaching_stats
 from backend.video import (
@@ -46,6 +54,7 @@ ALLOWED_PLAYBOOK_MIME: dict[str, str] = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".txt": "text/plain",
 }
 
 
@@ -54,6 +63,16 @@ class LocalGameImport(BaseModel):
     opponent: str = Field(default="", max_length=120)
     game_date: str = Field(default="", max_length=40)
     video_path: str = Field(..., min_length=1)
+    home_away: str = Field(default="Home", max_length=10)
+    opponent_jersey_color: str = Field(default="", max_length=120)
+
+
+class GameUpdatePayload(BaseModel):
+    title: str | None = None
+    opponent: str | None = None
+    game_date: str | None = None
+    home_away: str | None = None
+    opponent_jersey_color: str | None = None
 
 
 class PlayCreate(BaseModel):
@@ -65,8 +84,12 @@ class PlayCreate(BaseModel):
     down: int | None = 1
     distance: int | None = 10
     hash: str = "M"
+    field_zone: str = ""
     play_type: str = "Run"
     formation: str = "Shotgun"
+    formation_source: str | None = None
+    concept: str = ""
+    concept_source: str | None = None
     direction: str = "Middle"
     result: str = "Gain"
     yards_gained: int = 0
@@ -81,6 +104,7 @@ class PlayCreate(BaseModel):
     is_two_pt: int = 0
     two_pt_result: str = ""
     score_flag: str = ""
+    ai_confidence: float | None = None
 
 
 class PlayUpdate(BaseModel):
@@ -92,8 +116,12 @@ class PlayUpdate(BaseModel):
     down: int | None = None
     distance: int | None = None
     hash: str | None = None
+    field_zone: str | None = None
     play_type: str | None = None
     formation: str | None = None
+    formation_source: str | None = None
+    concept: str | None = None
+    concept_source: str | None = None
     direction: str | None = None
     result: str | None = None
     yards_gained: int | None = None
@@ -108,6 +136,32 @@ class PlayUpdate(BaseModel):
     is_two_pt: int | None = None
     two_pt_result: str | None = None
     score_flag: str | None = None
+    ai_confidence: float | None = None
+
+
+class PlayRestorePayload(BaseModel):
+    restore_play: dict[str, Any]
+    revert_play_id: int | None = None
+    revert_fields: dict[str, Any] | None = None
+
+
+class PlaybookItemPayload(BaseModel):
+    category: str = Field(default="formation", max_length=20)
+    name: str = Field(..., min_length=1, max_length=60)
+    phase: str = Field(default="Offense", max_length=20)
+    aliases: str = Field(default="", max_length=200)
+    alignment_description: str = Field(default="", max_length=300)
+
+
+class PlaybookItemMergePayload(BaseModel):
+    source_id: int
+    target_id: int
+
+
+class PlaylistCreatePayload(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    game_id: int | None = None
+    filters: dict[str, Any] = Field(default_factory=dict)
 
 
 class CookiesPastePayload(BaseModel):
@@ -349,12 +403,107 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             raise HTTPException(status_code=404, detail="Game not found")
         return enrich_game(game)
 
+    @app.patch("/api/games/{game_id}")
+    def patch_game(game_id: int, payload: GameUpdatePayload) -> dict[str, Any]:
+        if not db.get_game(game_id):
+            raise HTTPException(status_code=404, detail="Game not found")
+        updated = db.update_game(game_id, **payload.model_dump(exclude_unset=True))
+        return enrich_game(updated)  # type: ignore[arg-type]
+
+    @app.get("/api/games/{game_id}/preflight")
+    def get_game_preflight(game_id: int) -> dict[str, Any]:
+        """Pre-flight check summary before running Gemini analysis."""
+        game = db.get_game(game_id)
+        if not game:
+            raise HTTPException(status_code=404, detail="Game not found")
+        profile = db.get_team_profile()
+        items = db.list_playbook_items()
+        files = [f for f in db.list_playbook_files() if f.get("stored_path") and Path(f["stored_path"]).is_file()]
+
+        home_away = "Away" if str(game.get("home_away") or "Home").strip().lower() == "away" else "Home"
+        our_color = (
+            str(profile.get("away_jersey_color") or "").strip()
+            if home_away == "Away"
+            else str(profile.get("home_jersey_color") or "").strip()
+        )
+        opp_color = str(game.get("opponent_jersey_color") or "").strip()
+
+        f_cnt = sum(1 for it in items if it.get("category") == "formation")
+        c_cnt = sum(1 for it in items if it.get("category") == "concept")
+        d_cnt = sum(1 for it in items if it.get("category") == "front")
+        custom_cnt = len(
+            [x.strip() for x in str(profile.get("custom_formations") or "").replace("\n", ",").split(",") if x.strip()]
+        )
+        total_formations = max(f_cnt, custom_cnt)
+        has_playbook_text = bool(str(profile.get("playbook_text") or "").strip())
+
+        warnings: list[str] = []
+        if not our_color:
+            warnings.append(f"Our {home_away} jersey colour is blank (set it in Team & Playbook so Gemini distinguishes Offense vs Defense).")
+        if not opp_color:
+            warnings.append("Opponent jersey colour is blank (fill it in below for cleaner Offense/Defense splits).")
+        if total_formations == 0 and c_cnt == 0 and d_cnt == 0 and not files and not has_playbook_text:
+            warnings.append("No playbook formations/concepts loaded yet (Gemini will fall back to generic football terms).")
+
+        return {
+            "game_id": game_id,
+            "game_title": game.get("title", ""),
+            "opponent": game.get("opponent", ""),
+            "home_away": home_away,
+            "our_jersey_color": our_color,
+            "opponent_jersey_color": opp_color,
+            "playbook_formations_count": f_cnt,
+            "playbook_concepts_count": c_cnt,
+            "playbook_fronts_count": d_cnt,
+            "playbook_files_count": len(files),
+            "playbook_loaded": bool(f_cnt or c_cnt or d_cnt or files or has_playbook_text),
+            "warnings": warnings,
+            "ready": len(warnings) == 0,
+        }
+
+    @app.get("/api/backup/db")
+    def download_sqlite_backup() -> Response:
+        """Create a safe online SQLite snapshot of filmroom.db and stream it as a timestamped download."""
+        import sqlite3
+        import tempfile
+        from datetime import datetime, timezone
+
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        filename = f"filmroom_backup_{ts}.db"
+        tmp_fd, tmp_path_str = tempfile.mkstemp(prefix="filmroom_backup_", suffix=".db")
+        tmp_path = Path(tmp_path_str)
+        try:
+            import os
+
+            os.close(tmp_fd)
+            src_conn = sqlite3.connect(str(cfg.db_path), timeout=30.0)
+            dst_conn = sqlite3.connect(str(tmp_path))
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
+            raw_bytes = tmp_path.read_bytes()
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        return Response(
+            content=raw_bytes,
+            media_type="application/x-sqlite3",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
     @app.post("/api/games/upload")
     async def upload_game(
         file: UploadFile = File(...),
         title: str = Form(...),
         opponent: str = Form(""),
         game_date: str = Form(""),
+        home_away: str = Form("Home"),
+        opponent_jersey_color: str = Form(""),
     ) -> dict[str, Any]:
         orig_name = file.filename or "game.mp4"
         ext = Path(orig_name).suffix.lower() or ".mp4"
@@ -388,6 +537,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             duration_sec=meta.duration_sec,
             width=meta.width,
             height=meta.height,
+            home_away=home_away,
+            opponent_jersey_color=opponent_jersey_color,
         )
         return enrich_game(game)
 
@@ -410,6 +561,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             duration_sec=meta.duration_sec,
             width=meta.width,
             height=meta.height,
+            home_away=payload.home_away,
+            opponent_jersey_color=payload.opponent_jersey_color,
         )
         return enrich_game(game)
 
@@ -609,6 +762,27 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
 
     # ---------- Plays ----------
 
+    def _compute_needs_review(play: dict[str, Any]) -> tuple[bool, list[str]]:
+        reasons: list[str] = []
+        conf = play.get("ai_confidence")
+        if play.get("status") != "confirmed" and conf is not None and float(conf) < 0.7:
+            reasons.append(f"Low AI confidence ({int(round(float(conf) * 100))}%)")
+        if play.get("dd_status") == "conflict":
+            reasons.append("D&D conflict (Film vs Calc)")
+        sf = str(play.get("score_flag") or "").strip().lower()
+        if sf in ("likely_td", "likely_2pt", "possible_score"):
+            labels = {
+                "likely_td": "Likely TD flag",
+                "likely_2pt": "Likely 2-Pt Try",
+                "possible_score": "Possible Score flag",
+            }
+            reasons.append(labels[sf])
+        if not str(play.get("phase") or "").strip():
+            reasons.append("Missing phase")
+        if "[Stage 2 AI incomplete" in str(play.get("notes") or ""):
+            reasons.append("Stage 2 AI incomplete")
+        return bool(reasons), reasons
+
     def _enrich_play_response(play: dict[str, Any]) -> dict[str, Any]:
         clip_file = (
             Path(play["clip_path"])
@@ -617,20 +791,42 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         )
         enriched = enrich_play_dd(play)
         enriched["has_clip"] = clip_file.is_file()
+        enriched.setdefault("formation_source", "generic")
+        enriched.setdefault("concept", "")
+        enriched.setdefault("concept_source", "generic")
+        enriched.setdefault("field_zone", "")
+        needs_rev, rev_reasons = _compute_needs_review(enriched)
+        enriched["needs_review"] = needs_rev
+        enriched["needs_review_reasons"] = rev_reasons
         return enriched
 
     @app.get("/api/games/{game_id}/plays")
-    def list_plays(game_id: int) -> list[dict[str, Any]]:
+    def list_plays(
+        game_id: int,
+        needs_review: bool = Query(default=False),
+    ) -> list[dict[str, Any]]:
         if not db.get_game(game_id):
             raise HTTPException(status_code=404, detail="Game not found")
-        plays = db.list_plays(game_id)
-        return [_enrich_play_response(p) for p in plays]
+        plays = [_enrich_play_response(p) for p in db.list_plays(game_id)]
+        if needs_review:
+            plays = [p for p in plays if p.get("needs_review")]
+        return plays
 
     @app.post("/api/games/{game_id}/plays")
     def create_play(game_id: int, payload: PlayCreate) -> dict[str, Any]:
         if not db.get_game(game_id):
             raise HTTPException(status_code=404, detail="Game not found")
-        created = db.create_play(game_id, payload.model_dump())
+        data = payload.model_dump()
+        pb_items = db.list_playbook_items()
+        if data.get("formation_source") is None:
+            canon_f, f_src = resolve_playbook_match(data.get("formation"), "formation", pb_items, default_value="Shotgun")
+            data["formation"] = canon_f
+            data["formation_source"] = f_src
+        if data.get("concept_source") is None:
+            canon_c, c_src = resolve_playbook_match(data.get("concept"), "concept", pb_items, default_value="")
+            data["concept"] = canon_c
+            data["concept_source"] = c_src
+        created = db.create_play(game_id, data)
         db.renumber_plays(game_id)
         recompute_all_calculated_dd(db, game_id, update_unlocked_active=False)
         return _enrich_play_response(db.get_play(created["id"]))  # type: ignore[arg-type]
@@ -646,6 +842,18 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             clip_path = cfg.clips_dir / f"game_{existing['game_id']}" / f"play_{play_id}.mp4"
             clip_path.unlink(missing_ok=True)
             data["clip_path"] = ""
+
+        # Auto-resolve formation_source / concept_source against Team Playbook when edited without explicit source
+        if ("formation" in data and "formation_source" not in data) or ("concept" in data and "concept_source" not in data):
+            pb_items = db.list_playbook_items()
+            if "formation" in data and "formation_source" not in data:
+                canon_f, f_src = resolve_playbook_match(data.get("formation"), "formation", pb_items, default_value="Shotgun")
+                data["formation"] = canon_f
+                data["formation_source"] = f_src
+            if "concept" in data and "concept_source" not in data:
+                canon_c, c_src = resolve_playbook_match(data.get("concept"), "concept", pb_items, default_value="")
+                data["concept"] = canon_c
+                data["concept_source"] = c_src
 
         # Manual D&D edits lock the play's D&D unless caller explicitly set dd_locked
         if ("down" in data or "distance" in data) and "dd_locked" not in data:
@@ -705,7 +913,74 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         clip_path.unlink(missing_ok=True)
         db.delete_play(play_id)
         recompute_all_calculated_dd(db, game_id, update_unlocked_active=False)
-        return {"deleted": True}
+        return {"deleted": True, "deleted_play": existing}
+
+    @app.post("/api/plays/{play_id}/merge-next")
+    def merge_play_with_next(play_id: int) -> dict[str, Any]:
+        """Merge a split play clip with the next chronological play in the same game, returning an Undo payload."""
+        existing = db.get_play(play_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Play not found")
+        game_id = existing["game_id"]
+        ordered = db.list_plays(game_id)
+        idx = next((i for i, p in enumerate(ordered) if p["id"] == play_id), -1)
+        if idx < 0 or idx >= len(ordered) - 1:
+            raise HTTPException(status_code=400, detail="No following play available to merge with.")
+
+        nxt = ordered[idx + 1]
+        prev_end = existing["end_sec"]
+        prev_notes = existing.get("notes") or ""
+        next_notes = (nxt.get("notes") or "").strip()
+        merged_notes = prev_notes.strip()
+        if next_notes and next_notes.lower() not in merged_notes.lower():
+            merged_notes = f"{merged_notes} | {next_notes}".strip(" |")
+
+        new_end = max(float(existing["end_sec"]), float(nxt["end_sec"]))
+        # Invalidate cached sliced clips for both plays
+        (cfg.clips_dir / f"game_{game_id}" / f"play_{play_id}.mp4").unlink(missing_ok=True)
+        (cfg.clips_dir / f"game_{game_id}" / f"play_{nxt['id']}.mp4").unlink(missing_ok=True)
+
+        db.update_play(play_id, {"end_sec": new_end, "notes": merged_notes, "clip_path": ""})
+        db.delete_play(nxt["id"])
+        db.renumber_plays(game_id)
+        recompute_all_calculated_dd(db, game_id, update_unlocked_active=False)
+
+        merged_play = _enrich_play_response(db.get_play(play_id))  # type: ignore[arg-type]
+        all_plays = [_enrich_play_response(p) for p in db.list_plays(game_id)]
+        return {
+            "merged_play": merged_play,
+            "removed_play_id": nxt["id"],
+            "undo": {
+                "restore_play": nxt,
+                "revert_play_id": play_id,
+                "revert_fields": {"end_sec": prev_end, "notes": prev_notes},
+            },
+            "plays": all_plays,
+        }
+
+    @app.post("/api/games/{game_id}/plays/restore")
+    def restore_play_route(game_id: int, payload: PlayRestorePayload) -> dict[str, Any]:
+        """Undo a Delete / Mark False Clip or Merge with Next Clip action cleanly."""
+        if not db.get_game(game_id):
+            raise HTTPException(status_code=404, detail="Game not found")
+        if payload.revert_play_id and payload.revert_fields:
+            if db.get_play(payload.revert_play_id):
+                revert_data = dict(payload.revert_fields)
+                revert_data["clip_path"] = ""
+                db.update_play(payload.revert_play_id, revert_data)
+
+        snap = dict(payload.restore_play or {})
+        snap.pop("id", None)
+        snap.pop("game_id", None)
+        snap.pop("created_at", None)
+        snap.pop("updated_at", None)
+        snap["clip_path"] = ""
+        restored = db.create_play(game_id, snap)
+        db.renumber_plays(game_id)
+        recompute_all_calculated_dd(db, game_id, update_unlocked_active=False)
+        all_plays = [_enrich_play_response(p) for p in db.list_plays(game_id)]
+        restored_enriched = next((p for p in all_plays if p["id"] == restored["id"]), _enrich_play_response(restored))
+        return {"restored_play": restored_enriched, "plays": all_plays}
 
     @app.post("/api/plays/{play_id}/recalculate-drive")
     def recalculate_drive_route(play_id: int) -> dict[str, Any]:
@@ -829,7 +1104,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         base = job or {"status": "idle", "progress_pct": 0, "message": "No AI analysis run yet.", "error": ""}
         return {**base, "pipeline": tracker.snapshot()}
 
-    # ---------- Stats & CSV Exports ----------
+    # ---------- Stats (Single Game / All Season / By Opponent) & Exports ----------
 
     @app.get("/api/games/{game_id}/stats")
     def get_game_stats(
@@ -838,6 +1113,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         confirmed_only: bool = Query(default=False),
         confirmed_players_only: bool = Query(default=True),
         jersey: str = Query(default=""),
+        formation_source: str = Query(default="All"),
+        field_zone: str = Query(default="All"),
     ) -> dict[str, Any]:
         if not db.get_game(game_id):
             raise HTTPException(status_code=404, detail="Game not found")
@@ -850,7 +1127,60 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             confirmed_players_only=confirmed_players_only,
             jersey_filter=jersey,
             roster_map=roster_map,
+            formation_source=formation_source,
+            field_zone=field_zone,
         )
+
+    @app.get("/api/stats")
+    def get_scoped_stats(
+        scope: str = Query(default="game"),
+        game_id: int | None = Query(default=None),
+        opponent: str = Query(default=""),
+        phase: str = Query(default="All"),
+        confirmed_only: bool = Query(default=False),
+        confirmed_players_only: bool = Query(default=True),
+        jersey: str = Query(default=""),
+        formation_source: str = Query(default="All"),
+        field_zone: str = Query(default="All"),
+    ) -> dict[str, Any]:
+        """Compute coaching tendencies for a single game, full season, or specific opponent."""
+        all_games = db.list_games()
+        available_opponents = sorted(
+            {str(g.get("opponent") or "").strip() for g in all_games if str(g.get("opponent") or "").strip()}
+        )
+        scope_clean = str(scope or "game").strip().lower()
+        if scope_clean == "season":
+            plays = db.list_all_plays()
+            games_included = len(all_games)
+        elif scope_clean == "opponent":
+            opp = opponent.strip() or (available_opponents[0] if available_opponents else "")
+            plays = db.list_all_plays(opponent=opp) if opp else []
+            games_included = sum(1 for g in all_games if str(g.get("opponent") or "").strip().lower() == opp.lower()) if opp else 0
+            opponent = opp
+        else:
+            scope_clean = "game"
+            if game_id is None and all_games:
+                game_id = int(all_games[0]["id"])
+            plays = db.list_plays(game_id) if game_id is not None else []
+            games_included = 1 if (game_id is not None and db.get_game(game_id)) else 0
+
+        roster_map = {r["jersey_number"]: r for r in db.list_roster()}
+        stats = compute_coaching_stats(
+            plays,
+            phase=phase,
+            confirmed_only=confirmed_only,
+            confirmed_players_only=confirmed_players_only,
+            jersey_filter=jersey,
+            roster_map=roster_map,
+            formation_source=formation_source,
+            field_zone=field_zone,
+        )
+        stats["scope"] = scope_clean
+        stats["game_id"] = game_id
+        stats["opponent"] = opponent
+        stats["games_included"] = games_included
+        stats["available_opponents"] = available_opponents
+        return stats
 
     @app.get("/api/games/{game_id}/export/plays.csv")
     def download_plays_csv(game_id: int) -> PlainTextResponse:
@@ -862,6 +1192,20 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         return PlainTextResponse(
             content=csv_text,
             media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get("/api/games/{game_id}/export/plays.json")
+    def download_plays_json(game_id: int) -> PlainTextResponse:
+        game = db.get_game(game_id)
+        if not game:
+            raise HTTPException(status_code=404, detail="Game not found")
+        plays = [_enrich_play_response(p) for p in db.list_plays(game_id)]
+        json_text = export_plays_json(game, plays)
+        filename = f"{_safe_slug(game['title'])}_plays.json"
+        return PlainTextResponse(
+            content=json_text,
+            media_type="application/json; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
@@ -888,6 +1232,94 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+
+    # ---------- Cut-Up Playlists ----------
+
+    def _matches_playlist_filters(play: dict[str, Any], flt: dict[str, Any]) -> bool:
+        if not flt:
+            return True
+        if flt.get("phase") and flt["phase"] != "All" and play.get("phase") != flt["phase"]:
+            return False
+        if flt.get("play_type") and flt["play_type"] != "All" and play.get("play_type") != flt["play_type"]:
+            return False
+        if flt.get("down") not in (None, "", "All"):
+            try:
+                if play.get("down") != int(flt["down"]):
+                    return False
+            except (TypeError, ValueError):
+                pass
+        if flt.get("field_zone") and flt["field_zone"] != "All":
+            if str(play.get("field_zone") or "").lower() != str(flt["field_zone"]).lower():
+                return False
+        if flt.get("formation") and flt["formation"] != "All":
+            if str(play.get("formation") or "").lower() != str(flt["formation"]).lower():
+                return False
+        if flt.get("formation_source") and flt["formation_source"] != "All":
+            if str(play.get("formation_source") or "generic").lower() != str(flt["formation_source"]).lower():
+                return False
+        if flt.get("concept") and flt["concept"] != "All":
+            if str(play.get("concept") or "").lower() != str(flt["concept"]).lower():
+                return False
+        if flt.get("result") and flt["result"] != "All":
+            if str(play.get("result") or "").lower() != str(flt["result"]).lower():
+                return False
+        if flt.get("min_yards") not in (None, ""):
+            try:
+                if int(play.get("yards_gained") or 0) < int(flt["min_yards"]):
+                    return False
+            except (TypeError, ValueError):
+                pass
+        if flt.get("jersey"):
+            j_want = str(flt["jersey"]).replace("#", "").strip().lower()
+            j_have = str(play.get("jersey_number") or "").replace("#", "").strip().lower()
+            if j_want and j_have != j_want:
+                return False
+        if flt.get("confirmed_only") and play.get("status") != "confirmed":
+            return False
+        if flt.get("needs_review") and not play.get("needs_review"):
+            return False
+        return True
+
+    @app.get("/api/playlists")
+    def list_playlists_route(game_id: int | None = Query(default=None)) -> list[dict[str, Any]]:
+        return db.list_playlists(game_id=game_id)
+
+    @app.post("/api/playlists")
+    def create_playlist_route(payload: PlaylistCreatePayload) -> dict[str, Any]:
+        try:
+            pl = db.create_playlist(
+                name=payload.name,
+                game_id=payload.game_id,
+                filters=payload.filters,
+            )
+            return pl
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/playlists/{playlist_id}")
+    def delete_playlist_route(playlist_id: int) -> dict[str, Any]:
+        if not db.delete_playlist(playlist_id):
+            raise HTTPException(status_code=404, detail="Playlist not found")
+        return {"deleted": True, "playlist_id": playlist_id}
+
+    @app.get("/api/playlists/{playlist_id}/plays")
+    def get_playlist_plays_route(playlist_id: int) -> dict[str, Any]:
+        pl = db.get_playlist(playlist_id)
+        if not pl:
+            raise HTTPException(status_code=404, detail="Playlist not found")
+        flt = pl.get("filters") or {}
+        raw_plays = db.list_all_plays(
+            game_id=pl.get("game_id"),
+            opponent=str(flt.get("opponent") or "").strip() or None,
+        )
+        matched: list[dict[str, Any]] = []
+        for p in raw_plays:
+            ep = _enrich_play_response(p)
+            if _matches_playlist_filters(ep, flt):
+                ep["video_url"] = f"/api/games/{ep['game_id']}/video"
+                ep["clip_url"] = f"/api/plays/{ep['id']}/clip"
+                matched.append(ep)
+        return {"playlist": pl, "play_count": len(matched), "plays": matched}
 
     # ---------- Veo Cookies & Headless Sync ----------
 
@@ -1313,6 +1745,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         profile = db.get_team_profile()
         roster = db.list_roster()
         raw_files = db.list_playbook_files()
+        playbook_items = db.list_playbook_items()
         files = []
         for f in raw_files:
             exists = bool(f.get("stored_path") and Path(f["stored_path"]).is_file())
@@ -1324,11 +1757,16 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                     "is_image": str(f.get("mime_type") or "").startswith("image/"),
                 }
             )
-        prompt_context = build_team_playbook_context(profile, roster, raw_files)
+        prompt_context = build_team_playbook_context(profile, roster, raw_files, playbook_items)
         return {
             "profile": profile,
             "roster": roster,
             "playbook_files": files,
+            "playbook_items": playbook_items,
+            "generic_formations": GENERIC_FORMATIONS,
+            "generic_concepts": GENERIC_CONCEPTS,
+            "generic_fronts": GENERIC_FRONTS,
+            "field_zones": VALID_FIELD_ZONES,
             "prompt_context_preview": prompt_context.strip(),
             "active_attachment_count": sum(1 for f in files if f["exists"]),
         }
@@ -1402,7 +1840,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         if not mime:
             raise HTTPException(
                 status_code=400,
-                detail="Unsupported playbook file type. Upload a PDF or diagram image (PNG, JPG, WebP).",
+                detail="Unsupported playbook file type. Upload a PDF, TXT, or diagram image (PNG, JPG, WebP).",
             )
         ts = int(time.time() * 1000)
         safe_stem = _safe_slug(Path(orig_name).stem)
@@ -1423,14 +1861,21 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             dest.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail="Uploaded playbook file is empty.")
 
-        db.create_playbook_file(
+        created_file = db.create_playbook_file(
             original_name=orig_name,
             stored_path=str(dest),
             mime_type=mime,
             size_bytes=total_bytes,
             label=label.strip() or Path(orig_name).stem,
         )
-        return build_team_bundle()
+        ext_res = extract_and_persist_playbook_items(
+            db, cfg, source_file_id=created_file["id"], use_gemini=bool(cfg.gemini_api_key)
+        )
+        return {
+            "extracted_count": ext_res["extracted_count"],
+            "extraction_method": ext_res["method"],
+            **build_team_bundle(),
+        }
 
     @app.get("/api/team-profile/playbook-files/{file_id}")
     def get_playbook_file_route(file_id: int) -> FileResponse:
@@ -1447,6 +1892,56 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         Path(pf["stored_path"]).unlink(missing_ok=True)
         db.delete_playbook_file(file_id)
         return build_team_bundle()
+
+    # ---------- Playbook Items (Formations, Concepts & Defensive Fronts) ----------
+
+    @app.get("/api/team-profile/playbook-items")
+    def list_playbook_items_route(category: str | None = Query(default=None)) -> list[dict[str, Any]]:
+        return db.list_playbook_items(category=category)
+
+    @app.post("/api/team-profile/playbook-items")
+    def create_playbook_item_route(payload: PlaybookItemPayload) -> dict[str, Any]:
+        try:
+            item = db.upsert_playbook_item(
+                name=payload.name,
+                category=payload.category,
+                phase=payload.phase,
+                aliases=payload.aliases,
+                alignment_description=payload.alignment_description,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"item": item, **build_team_bundle()}
+
+    @app.put("/api/team-profile/playbook-items/{item_id}")
+    def update_playbook_item_route(item_id: int, payload: PlaybookItemPayload) -> dict[str, Any]:
+        updated = db.update_playbook_item(item_id, payload.model_dump())
+        if not updated:
+            raise HTTPException(status_code=404, detail="Playbook item not found")
+        return {"item": updated, **build_team_bundle()}
+
+    @app.delete("/api/team-profile/playbook-items/{item_id}")
+    def delete_playbook_item_route(item_id: int) -> dict[str, Any]:
+        if not db.delete_playbook_item(item_id):
+            raise HTTPException(status_code=404, detail="Playbook item not found")
+        return build_team_bundle()
+
+    @app.post("/api/team-profile/playbook-items/merge")
+    def merge_playbook_items_route(payload: PlaybookItemMergePayload) -> dict[str, Any]:
+        try:
+            res = db.merge_playbook_items(payload.source_id, payload.target_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {**res, **build_team_bundle()}
+
+    @app.post("/api/team-profile/playbook-items/extract")
+    def extract_playbook_items_route(use_gemini: bool = Query(default=True)) -> dict[str, Any]:
+        res = extract_and_persist_playbook_items(db, cfg, use_gemini=use_gemini and bool(cfg.gemini_api_key))
+        return {
+            "extracted_count": res["extracted_count"],
+            "extraction_method": res["method"],
+            **build_team_bundle(),
+        }
 
     return app
 

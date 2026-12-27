@@ -156,7 +156,7 @@ def test_e2e_smoke_zero_console_errors_mobile_layout_and_live_pipeline(live_serv
 
             # 4. Live Pipeline UI progression across proxying -> uploading -> analyzing -> slicing -> failed
             sim_stages = [
-                ("proxying", "chunking", 7, "Building 15-min Proxies", True, "running", ""),
+                ("proxying", "chunking", 7, "Building 5-min Proxies", True, "running", ""),
                 ("uploading", "uploading", 22, "Uploading to Gemini", True, "running", ""),
                 ("analyzing", "analyzing", 54, "Analysing with Gemini", True, "running", ""),
                 ("slicing", "slicing", 80, "Slicing Clips", True, "running", ""),
