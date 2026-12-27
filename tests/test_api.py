@@ -1339,9 +1339,102 @@ def test_two_stage_batched_mini_reel_validation_retry_and_cleanup(tmp_path: Path
         assert all(p["clip_path"] and Path(p["clip_path"]).is_file() for p in ai_plays)
 
 
+def test_pipeline_cache_busting_headers_and_stage_transitions(tmp_path: Path, monkeypatch):
+    from dataclasses import replace
+    import re
+    import backend.main as main_mod
+    from backend.pipeline_status import PipelineTracker
 
+    settings = replace(make_test_settings(tmp_path), gemini_api_key="test-key")
+    app = create_app(settings=settings, seed_demo=True)
 
+    # Prevent real Gemini calls during POST /analyze background task
+    started_calls = []
 
+    def fake_bg_analysis(*args, **kwargs):
+        started_calls.append((args, kwargs))
 
+    monkeypatch.setattr(main_mod, "run_gemini_analysis_job", fake_bg_analysis)
 
+    with TestClient(app) as c:
+        # 1. Root index.html has no-cache/no-store headers and ?v= cache-busting static links
+        idx = c.get("/")
+        assert idx.status_code == 200
+        cc_root = idx.headers.get("cache-control", "").lower()
+        assert "no-cache" in cc_root and "no-store" in cc_root
+        assert re.search(r'/static/styles\.css\?v=[^"\']+', idx.text)
+        assert re.search(r'/static/charts\.js\?v=[^"\']+', idx.text)
+        assert re.search(r'/static/app\.js\?v=[^"\']+', idx.text)
 
+        game_id = c.get("/api/games").json()[0]["id"]
+
+        # 2. Live status endpoints disable browser/proxy caching
+        for url in (
+            "/api/pipeline/status",
+            f"/api/games/{game_id}/analysis-job",
+            "/api/veo/sync/status",
+        ):
+            r = c.get(url)
+            assert r.status_code == 200
+            assert "no-store" in r.headers.get("cache-control", "").lower()
+
+        # 3. POST /api/games/{id}/analyze returns active pipeline snapshot immediately
+        start_res = c.post(f"/api/games/{game_id}/analyze")
+        assert start_res.status_code == 200
+        body = start_res.json()
+        assert body["status"] == "queued"
+        assert "pipeline" in body
+        assert body["pipeline"]["active"] is True
+        assert body["pipeline"]["state"] == "running"
+        assert body["pipeline"]["stage"] == "proxying"
+        assert len(started_calls) == 1
+
+        # GET /api/games/{id}/analysis-job and /api/pipeline/status both surface active=True
+        job_body = c.get(f"/api/games/{game_id}/analysis-job").json()
+        assert job_body["pipeline"]["active"] is True
+        assert job_body["pipeline"]["state"] == "running"
+        pipe_body = c.get("/api/pipeline/status").json()
+        assert pipe_body["active"] is True
+        assert pipe_body["state"] == "running"
+
+    # 4. PipelineTracker smooth stage transitions: proxying -> uploading -> analyzing -> slicing -> cleanup -> completed
+    pt = PipelineTracker()
+    pt.start(
+        "gemini_analysis",
+        "Stage Transition Game",
+        game_id=1,
+        stage="proxying",
+        enabled_pills=["proxy_clip", "analyze", "cleanup"],
+    )
+    s1 = pt.snapshot()
+    assert s1["active"] is True and s1["stage"] == "proxying"
+    assert {st["id"]: st["status"] for st in s1["steps"]}["proxy_clip"] == "active"
+
+    pt.update(stage="uploading", progress_pct=20, segments=(2, 11))
+    s2 = pt.snapshot()
+    steps2 = {st["id"]: st["status"] for st in s2["steps"]}
+    assert s2["active"] is True and s2["stage"] == "uploading"
+    assert steps2["proxy_clip"] == "done"
+    assert steps2["analyze"] == "active"
+
+    pt.update(stage="analyzing", progress_pct=55, segments=(6, 11), plays_detected=18)
+    s3 = pt.snapshot()
+    steps3 = {st["id"]: st["status"] for st in s3["steps"]}
+    assert s3["active"] is True and s3["stage"] == "analyzing"
+    assert steps3["analyze"] == "active"
+    assert s3["plays_detected"] == 18
+
+    pt.update(stage="slicing", progress_pct=78, clips=(12, 18))
+    s4 = pt.snapshot()
+    assert s4["active"] is True and s4["stage"] == "slicing"
+    assert s4["clips"] == {"current": 12, "total": 18}
+
+    pt.update(stage="cleanup", progress_pct=96)
+    s5 = pt.snapshot()
+    steps5 = {st["id"]: st["status"] for st in s5["steps"]}
+    assert s5["active"] is True and s5["stage"] == "cleanup"
+    assert steps5["cleanup"] == "active"
+
+    pt.complete(message="All done", plays_detected=18)
+    s6 = pt.snapshot()
+    assert s6["active"] is False and s6["state"] == "completed" and s6["progress_pct"] == 100

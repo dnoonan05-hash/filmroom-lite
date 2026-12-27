@@ -274,7 +274,10 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         index_path = static_dir / "index.html"
         if not index_path.is_file():
             raise HTTPException(status_code=404, detail="Frontend static/index.html not found.")
-        return FileResponse(str(index_path))
+        return FileResponse(
+            str(index_path),
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -325,7 +328,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
     # ---------- Live Pipeline Status ----------
 
     @app.get("/api/pipeline/status")
-    def get_pipeline_status() -> dict[str, Any]:
+    def get_pipeline_status(response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
         return tracker.snapshot()
 
     @app.post("/api/pipeline/dismiss")
@@ -803,10 +807,11 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             tracker=tracker,
             manage_tracker_lifecycle=True,
         )
-        return job
+        return {**job, "pipeline": tracker.snapshot()}
 
     @app.get("/api/games/{game_id}/analysis-job")
-    def get_latest_job(game_id: int) -> dict[str, Any]:
+    def get_latest_job(game_id: int, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
         job = db.get_latest_analysis_job(game_id)
         base = job or {"status": "idle", "progress_pct": 0, "message": "No AI analysis run yet.", "error": ""}
         return {**base, "pipeline": tracker.snapshot()}
@@ -1168,7 +1173,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         }
 
     @app.get("/api/veo/sync/status")
-    def veo_sync_status() -> dict[str, Any]:
+    def veo_sync_status(response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
         return {
             **app.state.veo_sync_state,
             "cookies": get_cookies_status(cfg.veo_cookies_path),

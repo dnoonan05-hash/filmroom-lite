@@ -28,6 +28,9 @@
     veoSyncPollTimer: null,
     pipeline: null,
     pipelinePollTimer: null,
+    pipelineElapsedTimer: null,
+    pipelineAnchorElapsed: 0,
+    pipelineAnchorTime: 0,
     pipelineExpanded: false,
     wasPipelineActive: false,
   };
@@ -105,7 +108,7 @@
   }
 
   async function api(url, opts = {}) {
-    const res = await fetch(url, opts);
+    const res = await fetch(url, { cache: "no-store", ...opts });
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {
@@ -146,6 +149,8 @@
     } else if (viewName === "import") {
       loadHealthAndAutomation();
       loadCachedVeoRecordings();
+      pollPipelineStatusOnce();
+      pollAnalysisJobOnce();
     } else if (viewName === "playbook") {
       loadTeamProfile();
     }
@@ -1241,7 +1246,8 @@
     downloading: "Downloading",
     importing: "Importing / Probing",
     proxying: "Building 15-min Proxies",
-    analyzing: "Uploading & Analysing",
+    uploading: "Uploading to Gemini",
+    analyzing: "Analysing with Gemini",
     slicing: "Slicing Clips",
     cleanup: "Cleanup",
     completed: "Completed",
@@ -1273,21 +1279,112 @@
       .join("");
   }
 
+  function stopPipelineElapsedTicker() {
+    if (state.pipelineElapsedTimer) {
+      clearInterval(state.pipelineElapsedTimer);
+      state.pipelineElapsedTimer = null;
+    }
+  }
+
+  function refreshPipelineElapsedDom() {
+    const p = state.pipeline;
+    if (!p || !p.active) return;
+    const deltaSec = Math.max(0, (Date.now() - state.pipelineAnchorTime) / 1000);
+    const liveSec = state.pipelineAnchorElapsed + deltaSec;
+    const elapsedText = fmtElapsed(liveSec);
+    const stageText = PIPELINE_STAGE_LABELS[p.stage] || p.stage || "Running";
+    if ($("globalPipelineElapsed")) $("globalPipelineElapsed").textContent = elapsedText;
+    if ($("cardPipelineElapsed")) $("cardPipelineElapsed").textContent = elapsedText;
+    const cell = $("cardPipelineElapsedStageVal");
+    if (cell) cell.textContent = `${elapsedText} · ${stageText}`;
+  }
+
+  function startPipelineElapsedTicker() {
+    if (state.pipelineElapsedTimer) return;
+    state.pipelineElapsedTimer = setInterval(refreshPipelineElapsedDom, 1000);
+  }
+
+  function synthesizePipelineFromJob(job) {
+    if (!job) return null;
+    const rawPipe = job.pipeline;
+    if (rawPipe && (rawPipe.active || (rawPipe.state && rawPipe.state !== "idle"))) {
+      return rawPipe;
+    }
+    // Fallback if analysis_jobs row is active while in-memory pipeline snapshot is idle/absent
+    if (["queued", "chunking", "uploading", "analyzing", "slicing"].includes(job.status)) {
+      const stageMap = {
+        queued: "proxying",
+        chunking: "proxying",
+        uploading: "uploading",
+        analyzing: "analyzing",
+        slicing: "slicing",
+      };
+      const stage = stageMap[job.status] || "analyzing";
+      const segTotal = Number(job.total_segments) || 0;
+      const segCur = Math.min(segTotal, Math.max(Number(job.completed_segments) || 0, segTotal > 0 ? 1 : 0));
+      let elapsedSec = 0;
+      if (job.created_at) {
+        const ts = Date.parse(job.created_at);
+        if (!Number.isNaN(ts)) elapsedSec = Math.max(0, (Date.now() - ts) / 1000);
+      }
+      const proxyDone = ["uploading", "analyzing", "slicing"].includes(stage);
+      const steps = [
+        { id: "download", label: "Download", status: "skipped" },
+        { id: "proxy_clip", label: "Proxy / Clip", status: stage === "proxying" || stage === "slicing" ? "active" : proxyDone ? "done" : "pending" },
+        { id: "analyze", label: "AI Analyse", status: stage === "uploading" || stage === "analyzing" ? "active" : "pending" },
+        { id: "cleanup", label: "Cleanup", status: "pending" },
+      ];
+      return {
+        active: true,
+        state: "running",
+        job_type: "gemini_analysis",
+        title: state.activeGame?.title || "Gemini Film Analysis",
+        game_id: job.game_id || state.activeGameId,
+        stage,
+        progress_pct: Number(job.progress_pct) || 5,
+        message: job.message || "Analysing film with Gemini...",
+        download: { filename: "", bytes_downloaded: 0, total_bytes: 0, speed_bps: 0, pct: 0 },
+        segments: { current: segCur, total: segTotal },
+        clips: { current: 0, total: 0 },
+        plays_detected: Number(job.plays_detected) || 0,
+        errors: job.error ? [job.error] : [],
+        error: job.error || "",
+        elapsed_sec: elapsedSec,
+        dismissed: false,
+        retry_payload: { action: "gemini_analysis", game_id: job.game_id || state.activeGameId, replace_ai: true },
+        steps,
+      };
+    }
+    return rawPipe || null;
+  }
+
   function renderPipelineTracker(p) {
-    state.pipeline = p;
+    if (!p) return;
+    const isActive = Boolean(p.active);
+    const effectiveState = isActive ? "running" : (p.state || "idle");
+    const normalized = { ...p, active: isActive, state: effectiveState };
+    state.pipeline = normalized;
+
+    if (isActive) {
+      state.pipelineAnchorElapsed = Math.max(0, Number(normalized.elapsed_sec) || 0);
+      state.pipelineAnchorTime = Date.now();
+      startPipelineElapsedTicker();
+    } else {
+      stopPipelineElapsedTicker();
+    }
+
     const bar = $("globalPipelineBar");
     const card = $("pipelineTrackerCard");
-    if (!p) return;
 
-    const stageText = PIPELINE_STAGE_LABELS[p.stage] || p.stage || "Idle";
-    const elapsedText = fmtElapsed(p.elapsed_sec || 0);
-    const pct = Math.max(0, Math.min(100, Number(p.progress_pct) || 0));
-    const dl = p.download || {};
-    const seg = p.segments || {};
-    const clips = p.clips || {};
-    const exactError = (p.errors && p.errors.length ? p.errors.join("\n") : p.error) || "";
-    const canRetry = !p.active && p.state === "failed" && Boolean(p.retry_payload);
-    const canDismiss = !p.active && p.state !== "idle";
+    const stageText = PIPELINE_STAGE_LABELS[normalized.stage] || normalized.stage || (isActive ? "Running" : "Idle");
+    const elapsedText = fmtElapsed(normalized.elapsed_sec || 0);
+    const pct = Math.max(0, Math.min(100, Number(normalized.progress_pct) || 0));
+    const dl = normalized.download || {};
+    const seg = normalized.segments || {};
+    const clips = normalized.clips || {};
+    const exactError = (normalized.errors && normalized.errors.length ? normalized.errors.join("\n") : normalized.error) || "";
+    const canRetry = !isActive && effectiveState === "failed" && Boolean(normalized.retry_payload);
+    const canDismiss = !isActive && effectiveState !== "idle";
 
     // Build compact counters summary
     const counterParts = [];
@@ -1300,32 +1397,32 @@
     }
     if (seg.total > 0) counterParts.push(`Seg ${seg.current}/${seg.total}`);
     if (clips.total > 0) counterParts.push(`Clip ${clips.current}/${clips.total}`);
-    if (p.plays_detected > 0) counterParts.push(`${p.plays_detected} plays`);
+    if (normalized.plays_detected > 0) counterParts.push(`${normalized.plays_detected} plays`);
     const countersStr = counterParts.join(" · ");
 
-    const stepsHtml = renderStepPillsHtml(p.steps);
+    const stepsHtml = renderStepPillsHtml(normalized.steps);
 
     // 1. Global persistent status bar (visible across all tabs when active or un-dismissed completed/failed)
     if (bar) {
-      const showBar = p.state !== "idle" && !p.dismissed;
+      const showBar = isActive || (effectiveState !== "idle" && !normalized.dismissed);
       bar.classList.toggle("hidden", !showBar);
       if (showBar) {
-        bar.className = `pipeline-bar state-${p.state}`;
-        $("globalPipelineDot").className = `pipeline-dot ${p.state}`;
-        $("globalPipelineTitle").textContent = p.title || "Film Processing";
+        bar.className = `pipeline-bar state-${effectiveState}`;
+        $("globalPipelineDot").className = `pipeline-dot ${effectiveState}`;
+        $("globalPipelineTitle").textContent = normalized.title || "Film Processing";
         $("globalPipelineStage").textContent = stageText;
         $("globalPipelineElapsed").textContent = elapsedText;
-        $("globalPipelineMsg").textContent = p.message || stageText;
+        $("globalPipelineMsg").textContent = normalized.message || stageText;
         $("globalPipelineCounters").textContent = countersStr;
         $("globalPipelinePct").textContent = `${pct}%`;
         const fill = $("globalPipelineFill");
         fill.style.width = `${pct}%`;
-        fill.className = `pipeline-progress-fill ${p.state}`;
+        fill.className = `pipeline-progress-fill ${effectiveState}`;
 
         $("btnGlobalPipelineRetry").classList.toggle("hidden", !canRetry);
         $("btnGlobalPipelineDismiss").classList.toggle("hidden", !canDismiss);
 
-        const expanded = state.pipelineExpanded || p.state === "failed";
+        const expanded = state.pipelineExpanded || effectiveState === "failed";
         $("globalPipelineDetails").classList.toggle("hidden", !expanded);
         $("btnGlobalPipelineExpand").setAttribute("aria-expanded", String(expanded));
         $("btnGlobalPipelineExpand").textContent = expanded ? "Hide" : "Details";
@@ -1342,7 +1439,7 @@
         }
         if (seg.total > 0) metaBits.push(`Proxy / AI Segments: ${seg.current} of ${seg.total}`);
         if (clips.total > 0) metaBits.push(`Sliced Clips: ${clips.current} of ${clips.total}`);
-        if (p.plays_detected > 0) metaBits.push(`Plays Detected: ${p.plays_detected}`);
+        if (normalized.plays_detected > 0) metaBits.push(`Plays Detected: ${normalized.plays_detected}`);
         metaBits.push(`Elapsed: ${elapsedText}`);
         $("globalPipelineMeta").innerHTML = metaBits.map((m) => `<span>${escapeHtml(m)}</span>`).join("");
 
@@ -1359,15 +1456,15 @@
 
     // 2. Detailed Pipeline Tracker Card inside Import & Sync
     if (card) {
-      $("cardPipelineDot").className = `pipeline-dot ${p.state}`;
-      $("cardPipelineTitle").textContent = p.title ? `Film Processing — ${p.title}` : "Film Processing Pipeline";
-      $("cardPipelineSub").textContent = p.state === "idle"
+      $("cardPipelineDot").className = `pipeline-dot ${effectiveState}`;
+      $("cardPipelineTitle").textContent = normalized.title ? `Film Processing — ${normalized.title}` : "Film Processing Pipeline";
+      $("cardPipelineSub").textContent = effectiveState === "idle"
         ? "Live status across Download, Proxy / Clip, Gemini AI Analyse, and Cleanup"
         : `Stage: ${stageText}`;
       const stBadge = $("cardPipelineStateBadge");
-      stBadge.textContent = p.state === "running" ? stageText : p.state.charAt(0).toUpperCase() + p.state.slice(1);
+      stBadge.textContent = effectiveState === "running" ? stageText : effectiveState.charAt(0).toUpperCase() + effectiveState.slice(1);
       stBadge.className = `status-pill ${
-        p.state === "completed" ? "status-confirmed" : p.state === "failed" ? "status-ai" : "status-manual"
+        effectiveState === "completed" ? "status-confirmed" : effectiveState === "failed" ? "status-ai" : "status-manual"
       }`;
       $("cardPipelineElapsed").textContent = elapsedText;
       $("btnCardPipelineRetry").classList.toggle("hidden", !canRetry);
@@ -1375,11 +1472,11 @@
 
       $("cardPipelineSteps").innerHTML = stepsHtml;
       $("cardPipelineMsg").textContent =
-        p.message || "Idle — start a Veo import, Gemini AI analysis, or ffmpeg clip slice to track live progress here.";
+        normalized.message || "Idle — start a Veo import, Gemini AI analysis, or ffmpeg clip slice to track live progress here.";
       $("cardPipelinePct").textContent = `${pct}%`;
       const cFill = $("cardPipelineFill");
       cFill.style.width = `${pct}%`;
-      cFill.className = `pipeline-progress-fill ${p.state}`;
+      cFill.className = `pipeline-progress-fill ${effectiveState}`;
 
       const dlCellVal = dl.bytes_downloaded > 0
         ? `${fmtBytes(dl.bytes_downloaded)}${dl.total_bytes > 0 ? ` / ${fmtBytes(dl.total_bytes)}` : ""}${dl.speed_bps > 0 ? ` · ${fmtBytes(dl.speed_bps)}/s` : ""}`
@@ -1401,11 +1498,11 @@
         </div>
         <div class="pipeline-stat-cell">
           <div class="pipeline-stat-label">Plays Detected</div>
-          <div class="pipeline-stat-val mono">${p.plays_detected || 0}</div>
+          <div class="pipeline-stat-val mono">${normalized.plays_detected || 0}</div>
         </div>
         <div class="pipeline-stat-cell">
           <div class="pipeline-stat-label">Elapsed / Stage</div>
-          <div class="pipeline-stat-val mono">${escapeHtml(elapsedText)} · ${escapeHtml(stageText)}</div>
+          <div id="cardPipelineElapsedStageVal" class="pipeline-stat-val mono">${escapeHtml(elapsedText)} · ${escapeHtml(stageText)}</div>
         </div>`;
 
       const cErr = $("cardPipelineError");
@@ -1433,7 +1530,23 @@
 
   async function pollPipelineStatusOnce() {
     try {
-      const p = await api("/api/pipeline/status");
+      let p = await api("/api/pipeline/status");
+      if (!p.active && p.state === "idle" && state.activeGameId) {
+        try {
+          const job = await api(`/api/games/${state.activeGameId}/analysis-job`);
+          const fallbackPipe = synthesizePipelineFromJob(job);
+          if (fallbackPipe && (fallbackPipe.active || fallbackPipe.state !== "idle")) {
+            p = fallbackPipe;
+            if (["queued", "chunking", "uploading", "analyzing", "slicing"].includes(job.status)) {
+              const banner = $("analysisBanner");
+              if (banner) banner.classList.remove("hidden");
+              if ($("analysisBannerText")) $("analysisBannerText").textContent = job.message || "Analyzing film...";
+              if ($("analysisBannerPct")) $("analysisBannerPct").textContent = `${job.progress_pct || 0}%`;
+              if ($("analysisBannerBar")) $("analysisBannerBar").style.width = `${job.progress_pct || 5}%`;
+            }
+          }
+        } catch (_) {}
+      }
       const prevActive = state.wasPipelineActive;
       state.wasPipelineActive = Boolean(p.active);
       renderPipelineTracker(p);
@@ -1500,7 +1613,8 @@
         showToast("Retrying Veo auto-sync...");
         startVeoSyncPolling();
       } else if (rp.action === "gemini_analysis" && rp.game_id) {
-        await api(`/api/games/${rp.game_id}/analyze?replace_ai=${rp.replace_ai !== false}`, { method: "POST" });
+        const job = await api(`/api/games/${rp.game_id}/analyze?replace_ai=${rp.replace_ai !== false}`, { method: "POST" });
+        updateAnalysisBanner(job);
         showToast("Retrying Gemini AI analysis...");
         startJobPolling();
       } else if (rp.action === "slice_clips" && rp.game_id) {
@@ -1578,11 +1692,12 @@
     if (!state.activeGameId) return;
     try {
       const job = await api(`/api/games/${state.activeGameId}/analyze`, { method: "POST" });
-      showToast("Started Gemini 720p/5fps proxy analysis...");
-      updateAnalysisBanner(job);
+      showToast("Started two-stage Gemini 3.x film analysis...");
       state.wasPipelineActive = true;
-      await pollPipelineStatusOnce();
+      updateAnalysisBanner(job);
+      startPipelinePolling();
       startJobPolling();
+      await pollPipelineStatusOnce();
     } catch (err) {
       showToast(err.message, true);
     }
@@ -1591,29 +1706,44 @@
   function updateAnalysisBanner(job) {
     const banner = $("analysisBanner");
     const statusText = $("importJobStatus");
+    const resolvedPipe = synthesizePipelineFromJob(job);
+    if (resolvedPipe) {
+      renderPipelineTracker(resolvedPipe);
+      if (resolvedPipe.active) {
+        state.wasPipelineActive = true;
+        startPipelinePolling();
+      }
+    }
+
     if (!job || job.status === "idle") {
-      banner.classList.add("hidden");
+      if (banner) banner.classList.add("hidden");
       return;
     }
-    if (job.pipeline) renderPipelineTracker(job.pipeline);
-    statusText.textContent = `[${job.status}] ${job.error || job.message || ""}`;
-    if (["queued", "chunking", "uploading", "analyzing"].includes(job.status)) {
-      banner.classList.remove("hidden");
-      $("analysisBannerText").textContent = job.message || "Analyzing film...";
-      $("analysisBannerPct").textContent = `${job.progress_pct || 0}%`;
-      $("analysisBannerBar").style.width = `${job.progress_pct || 5}%`;
-    } else {
+    if (statusText) statusText.textContent = `[${job.status}] ${job.error || job.message || ""}`;
+    if (["queued", "chunking", "uploading", "analyzing", "slicing"].includes(job.status)) {
+      if (banner) banner.classList.remove("hidden");
+      if ($("analysisBannerText")) $("analysisBannerText").textContent = job.message || "Analyzing film...";
+      if ($("analysisBannerPct")) $("analysisBannerPct").textContent = `${job.progress_pct || 0}%`;
+      if ($("analysisBannerBar")) $("analysisBannerBar").style.width = `${job.progress_pct || 5}%`;
+    } else if (banner) {
       banner.classList.add("hidden");
     }
   }
 
   async function pollAnalysisJobOnce() {
     if (!state.activeGameId) return;
-    const job = await api(`/api/games/${state.activeGameId}/analysis-job`);
-    updateAnalysisBanner(job);
-    if (["queued", "chunking", "uploading", "analyzing"].includes(job.status)) {
-      startJobPolling();
-    }
+    try {
+      const job = await api(`/api/games/${state.activeGameId}/analysis-job`);
+      updateAnalysisBanner(job);
+      const isJobRunning = ["queued", "chunking", "uploading", "analyzing", "slicing"].includes(job.status);
+      if (isJobRunning || job.pipeline?.active) {
+        state.wasPipelineActive = true;
+        startPipelinePolling();
+      }
+      if (isJobRunning) {
+        startJobPolling();
+      }
+    } catch (_) {}
   }
 
   function startJobPolling() {
@@ -1628,9 +1758,11 @@
           showToast(job.message || "Gemini pre-tagging complete!");
           await loadGames(state.activeGameId);
           await loadHealthAndAutomation();
+          await pollPipelineStatusOnce();
         } else if (job.status === "failed") {
           clearInterval(state.jobPollTimer);
           showToast(job.error || "Gemini analysis failed", true);
+          await pollPipelineStatusOnce();
         }
       } catch (_) {}
     }, 2000);
@@ -2445,6 +2577,14 @@
     $("btnCardPipelineDismiss").addEventListener("click", dismissPipelineStatus);
     $("btnGlobalPipelineRetry").addEventListener("click", retryPipelineJob);
     $("btnCardPipelineRetry").addEventListener("click", retryPipelineJob);
+
+    // Refresh live job status immediately when a backgrounded mobile/desktop tab becomes visible
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        pollPipelineStatusOnce();
+        pollAnalysisJobOnce();
+      }
+    });
   }
 
   // ==================== INIT ====================

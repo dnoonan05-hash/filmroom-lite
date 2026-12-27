@@ -12,6 +12,7 @@ STAGE_TO_PILL: dict[str, str] = {
     "importing": "download",
     "proxying": "proxy_clip",
     "slicing": "proxy_clip",
+    "uploading": "analyze",
     "analyzing": "analyze",
     "cleanup": "cleanup",
 }

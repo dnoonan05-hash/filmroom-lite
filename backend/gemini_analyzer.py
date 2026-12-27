@@ -1406,7 +1406,7 @@ def run_gemini_analysis_job(
         )
         if tracker:
             tracker.update(
-                stage="analyzing",
+                stage="uploading",
                 mark_pill_done="proxy_clip",
                 segments=(0, len(segments)),
                 progress_pct=20 if manage_tracker_lifecycle else 52,
