@@ -112,6 +112,24 @@ class VeoSyncTrigger(BaseModel):
     delete_raw_after_slice: bool | None = None
 
 
+class VeoListRequest(BaseModel):
+    club_url: str | None = None
+
+
+class VeoSelectedMatch(BaseModel):
+    external_id: str = Field(..., min_length=1)
+    title: str = Field(..., min_length=1)
+    match_url: str = Field(..., min_length=1)
+    game_date: str = ""
+    duration: str = ""
+
+
+class VeoImportSelectedRequest(BaseModel):
+    matches: list[VeoSelectedMatch] = Field(..., min_length=1)
+    run_analysis: bool = True
+    delete_raw_after_slice: bool | None = None
+
+
 class TeamProfileUpdate(BaseModel):
     team_name: str = ""
     home_jersey_color: str = ""
@@ -166,10 +184,13 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
     app.state.db = db
     app.state.veo_sync_state = {
         "running": False,
+        "mode": "",
+        "message": "",
         "last_run_at": None,
         "last_result": None,
         "last_error": "",
     }
+    app.state.veo_recordings_cache = []
     veo_sync_lock = threading.Lock()
 
     static_dir = cfg.project_root / "static"
@@ -340,21 +361,50 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         return enrich_game(game)
 
     @app.delete("/api/games/{game_id}")
-    def delete_game(game_id: int, delete_files: bool = Query(default=False)) -> dict[str, Any]:
+    def delete_game(game_id: int, delete_files: bool = Query(default=True)) -> dict[str, Any]:
         game = db.get_game(game_id)
         if not game:
             raise HTTPException(status_code=404, detail="Game not found")
         bytes_freed = 0
-        if delete_files and game.get("video_path"):
-            vp = Path(game["video_path"])
-            if vp.is_file() and is_managed_video(vp, cfg.videos_dir):
-                _, bytes_freed = delete_raw_video_file(vp, cfg.videos_dir)
+        raw_deleted = False
+        clips_removed = False
+        proxies_removed = 0
+
+        if delete_files:
+            if game.get("video_path"):
+                vp = Path(game["video_path"])
+                other_refs = [
+                    g for g in db.list_games()
+                    if g["id"] != game_id and g.get("video_path") and Path(g["video_path"]).resolve() == vp.resolve()
+                ]
+                if not other_refs and vp.is_file() and is_managed_video(vp, cfg.videos_dir):
+                    raw_deleted, freed = delete_raw_video_file(vp, cfg.videos_dir)
+                    bytes_freed += freed
+
             clips_dir = cfg.clips_dir / f"game_{game_id}"
             if clips_dir.is_dir():
                 bytes_freed += _dir_size_bytes(clips_dir)
                 shutil.rmtree(clips_dir, ignore_errors=True)
+                clips_removed = True
+
+            # Clean up any temporary proxy folders left for this game
+            if cfg.proxies_dir.is_dir():
+                for proxy_subdir in list(cfg.proxies_dir.glob(f"*_game_{game_id}")):
+                    if proxy_subdir.is_dir():
+                        bytes_freed += _dir_size_bytes(proxy_subdir)
+                        shutil.rmtree(proxy_subdir, ignore_errors=True)
+                        proxies_removed += 1
+
+        # Foreign keys (ON DELETE CASCADE) automatically delete associated plays and analysis_jobs
         db.delete_game(game_id)
-        return {"deleted": True, "bytes_freed": bytes_freed}
+        return {
+            "deleted": True,
+            "game_id": game_id,
+            "bytes_freed": bytes_freed,
+            "raw_deleted": raw_deleted,
+            "clips_removed": clips_removed,
+            "proxies_removed": proxies_removed,
+        }
 
     @app.get("/api/games/{game_id}/video")
     def stream_game_video(game_id: int, request: Request) -> Response:
@@ -700,6 +750,157 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 detail=f"Automated Veo login failed: {exc}. Use the veo_cookies.json upload/paste fallback.",
             ) from exc
 
+    def _reannotate_cached_recordings() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for r in app.state.veo_recordings_cache:
+            existing = db.get_game_by_external_id(r["external_id"])
+            out.append(
+                {
+                    **r,
+                    "already_imported": existing is not None,
+                    "imported_game_id": existing["id"] if existing else None,
+                }
+            )
+        return out
+
+    @app.get("/api/veo/recordings")
+    def get_cached_veo_recordings() -> dict[str, Any]:
+        recs = _reannotate_cached_recordings()
+        return {
+            "recordings": recs,
+            "count": len(recs),
+            "already_imported_count": sum(1 for r in recs if r["already_imported"]),
+        }
+
+    @app.post("/api/veo/recordings")
+    def fetch_veo_recordings(payload: VeoListRequest) -> dict[str, Any]:
+        """Use Playwright to list available Veo recordings without downloading any video."""
+        cookies_info = get_cookies_status(cfg.veo_cookies_path)
+        creds_email, creds_password = get_veo_credentials_raw()
+        if not cookies_info.get("configured") and not (creds_email and creds_password):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Neither Veo login cookies nor .env credentials are configured. "
+                    "Sign in with your Veo credentials or upload/paste veo_cookies.json first."
+                ),
+            )
+        club_url = (payload.club_url or db.get_setting("veo_club_url", cfg.veo_club_url)).strip()
+        if not club_url:
+            raise HTTPException(status_code=400, detail="Set your Veo Club Recordings URL before listing recordings.")
+
+        from scripts.veo_sync import (
+            VeoAuthError,
+            VeoChallengeRequiredError,
+            list_veo_recordings,
+        )
+
+        try:
+            recs = list_veo_recordings(
+                db=db,
+                settings=cfg,
+                club_url=club_url,
+                cookies_path=cfg.veo_cookies_path,
+                email=creds_email,
+                password=creds_password,
+            )
+        except VeoChallengeRequiredError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except VeoAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to list Veo recordings: {exc}",
+            ) from exc
+
+        app.state.veo_recordings_cache = recs
+        return {
+            "recordings": recs,
+            "count": len(recs),
+            "already_imported_count": sum(1 for r in recs if r["already_imported"]),
+        }
+
+    @app.post("/api/veo/import-selected")
+    def trigger_veo_selective_import(
+        payload: VeoImportSelectedRequest,
+        background_tasks: BackgroundTasks,
+    ) -> dict[str, Any]:
+        """Download and import only user-selected Veo recordings, optionally running Gemini analysis."""
+        cookies_info = get_cookies_status(cfg.veo_cookies_path)
+        creds_email, creds_password = get_veo_credentials_raw()
+        if not cookies_info.get("configured") and not (creds_email and creds_password):
+            raise HTTPException(
+                status_code=400,
+                detail="Configure Veo cookies or .env credentials before importing recordings.",
+            )
+
+        with veo_sync_lock:
+            if app.state.veo_sync_state["running"]:
+                raise HTTPException(status_code=409, detail="A Veo import/sync job is already running.")
+            app.state.veo_sync_state["running"] = True
+            app.state.veo_sync_state["mode"] = "selective"
+            app.state.veo_sync_state["message"] = (
+                f"Downloading {len(payload.matches)} selected recording(s)"
+                + (" + Gemini AI analysis..." if payload.run_analysis else " (video only)...")
+            )
+            app.state.veo_sync_state["last_error"] = ""
+
+        delete_raw = (
+            payload.delete_raw_after_slice
+            if payload.delete_raw_after_slice is not None
+            else (db.get_setting("auto_delete_raw_after_slice", "false") == "true")
+        )
+
+        def _run_selective() -> None:
+            try:
+                from scripts.veo_sync import VeoMatchInfo, import_selected_veo_recordings
+
+                match_objs = [
+                    VeoMatchInfo(
+                        external_id=m.external_id,
+                        title=m.title,
+                        match_url=m.match_url,
+                        game_date=m.game_date,
+                        duration=m.duration,
+                    )
+                    for m in payload.matches
+                ]
+                result = import_selected_veo_recordings(
+                    db=db,
+                    settings=cfg,
+                    selected_matches=match_objs,
+                    cookies_path=cfg.veo_cookies_path,
+                    run_analysis=payload.run_analysis,
+                    delete_raw_after_slice=delete_raw,
+                    email=creds_email,
+                    password=creds_password,
+                )
+                with veo_sync_lock:
+                    app.state.veo_sync_state["last_result"] = result
+                    app.state.veo_sync_state["last_error"] = ""
+                    app.state.veo_sync_state["message"] = (
+                        f"Imported {result['imported_count']} recording(s)"
+                        + (f", skipped {result['skipped_count']} already imported" if result["skipped_count"] else "")
+                        + (f" ({len(result['errors'])} error(s))" if result["errors"] else ".")
+                    )
+            except Exception as exc:
+                with veo_sync_lock:
+                    app.state.veo_sync_state["last_error"] = str(exc)
+                    app.state.veo_sync_state["message"] = f"Import failed: {exc}"
+            finally:
+                with veo_sync_lock:
+                    app.state.veo_sync_state["running"] = False
+                    app.state.veo_sync_state["last_run_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+        background_tasks.add_task(_run_selective)
+        return {
+            "started": True,
+            "mode": "selective",
+            "selected_count": len(payload.matches),
+            "run_analysis": payload.run_analysis,
+        }
+
     @app.get("/api/veo/sync/status")
     def veo_sync_status() -> dict[str, Any]:
         return {
@@ -729,6 +930,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             if app.state.veo_sync_state["running"]:
                 raise HTTPException(status_code=409, detail="A Veo sync job is already running.")
             app.state.veo_sync_state["running"] = True
+            app.state.veo_sync_state["mode"] = "auto"
+            app.state.veo_sync_state["message"] = "Running automatic Veo sync for all new matches..."
             app.state.veo_sync_state["last_error"] = ""
 
         delete_raw = (
@@ -756,16 +959,20 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 with veo_sync_lock:
                     app.state.veo_sync_state["last_result"] = result
                     app.state.veo_sync_state["last_error"] = ""
+                    app.state.veo_sync_state["message"] = (
+                        f"Auto-sync complete: {result.get('synced_count', 0)} synced of {result.get('discovered_count', 0)} found."
+                    )
             except Exception as exc:
                 with veo_sync_lock:
                     app.state.veo_sync_state["last_error"] = str(exc)
+                    app.state.veo_sync_state["message"] = f"Sync failed: {exc}"
             finally:
                 with veo_sync_lock:
                     app.state.veo_sync_state["running"] = False
                     app.state.veo_sync_state["last_run_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
         background_tasks.add_task(_run_sync)
-        return {"started": True, "club_url": club_url}
+        return {"started": True, "mode": "auto", "club_url": club_url}
 
     # ---------- Team Profile, Roster & Playbook ----------
 

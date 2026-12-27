@@ -23,6 +23,7 @@
       <div class="game-picker-wrap">
         <label class="sr-only" for="gameSelect">Active Game</label>
         <select id="gameSelect" class="game-select" aria-label="Select game"></select>
+        <button id="btnDeleteGameTop" class="btn btn-danger-ghost btn-xs" title="Delete active game and all its files">Delete Game</button>
       </div>
     </div>
 
@@ -526,10 +527,11 @@
             <button id="btnSliceAllClips" class="btn btn-secondary btn-sm">Slice All Play Clips</button>
             <button id="btnSliceAndDeleteRaw" class="btn btn-amber btn-sm">Slice Clips &amp; Delete Raw MP4</button>
             <button id="btnDeleteRawOnly" class="btn btn-danger-ghost btn-sm">Delete Raw MP4</button>
+            <button id="btnDeleteGameStorage" class="btn btn-danger-ghost btn-sm">Delete Game</button>
           </div>
         </div>
 
-        <!-- Headless Veo Automation: Optional .env Login + Cookie Upload/Paste Fallback -->
+        <!-- Headless Veo Automation: Auth + Selective Import & Auto-Sync Modes -->
         <div class="card panel-card full-span">
           <div class="card-header">
             <div>
@@ -564,21 +566,6 @@
                 <button id="btnClearVeoCreds" class="btn btn-danger-ghost btn-sm">Clear .env Login</button>
               </div>
               <div id="veoLoginOutput" class="muted mono small-gap"></div>
-
-              <hr class="divider" style="margin:6px 0" />
-
-              <div class="field-group">
-                <label class="field-label" for="inpVeoClubUrl">Veo Club Recordings URL</label>
-                <div class="inline-action-row">
-                  <input id="inpVeoClubUrl" type="url" placeholder="https://app.veo.co/clubs/your-club/recordings/" />
-                  <button id="btnSaveVeoUrl" class="btn btn-secondary btn-sm">Save URL</button>
-                </div>
-              </div>
-
-              <div class="action-row wrap-row">
-                <button id="btnRunVeoSync" class="btn btn-primary btn-sm">Check &amp; Sync Veo Now</button>
-              </div>
-              <div id="veoSyncOutput" class="muted mono small-gap"></div>
             </div>
 
             <div class="form-stack">
@@ -595,15 +582,78 @@
 
               <div class="field-group">
                 <label class="field-label" for="txtVeoCookies">Or Paste <code>veo_cookies.json</code> Directly</label>
-                <textarea id="txtVeoCookies" rows="5" class="mono" placeholder='Paste Playwright storage_state {"cookies": [...]} or browser cookie JSON array [{"name": "...", "value": "...", "domain": ".veo.co"}]'></textarea>
+                <textarea id="txtVeoCookies" rows="4" class="mono" placeholder='Paste Playwright storage_state {"cookies": [...]} or browser cookie JSON array [{"name": "...", "value": "...", "domain": ".veo.co"}]'></textarea>
               </div>
 
               <div class="action-row wrap-row">
                 <button id="btnSaveCookiesPaste" class="btn btn-secondary btn-sm">Validate &amp; Save Pasted Cookies</button>
                 <button id="btnDeleteCookies" class="btn btn-danger-ghost btn-sm">Remove Saved Cookies</button>
               </div>
+            </div>
+          </div>
 
-              <div class="cli-box">
+          <hr class="divider" />
+
+          <!-- Veo Club URL + Selective Import vs Automatic Sync Mode -->
+          <div class="veo-recordings-section">
+            <div class="veo-url-mode-bar">
+              <div class="field-group" style="flex:1;min-width:260px">
+                <label class="field-label" for="inpVeoClubUrl">Veo Club Recordings URL</label>
+                <div class="inline-action-row">
+                  <input id="inpVeoClubUrl" type="url" placeholder="https://app.veo.co/clubs/your-club/recordings/" />
+                  <button id="btnSaveVeoUrl" class="btn btn-secondary btn-sm">Save URL</button>
+                </div>
+              </div>
+              <div class="field-group">
+                <label class="field-label">Veo Import Mode</label>
+                <div class="subtab-bar" style="padding:0">
+                  <button id="veoModeSelective" class="subtab active" data-veo-mode="selective">Selective Import</button>
+                  <button id="veoModeAuto" class="subtab" data-veo-mode="auto">Automatic Sync</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Mode 1: Selective Veo Import -->
+            <div id="veoPaneSelective" class="veo-mode-pane">
+              <div class="veo-selective-toolbar">
+                <div class="action-row wrap-row" style="padding:0">
+                  <button id="btnListVeoRecordings" class="btn btn-primary btn-sm">List Veo Recordings</button>
+                  <button id="btnVeoSelectNew" class="btn btn-ghost btn-xs">Select All New</button>
+                  <button id="btnVeoClearSelection" class="btn btn-ghost btn-xs">Clear</button>
+                </div>
+                <div class="veo-import-options">
+                  <span class="field-label">After Download:</span>
+                  <div class="pill-group" id="veoPostImportMode">
+                    <button type="button" class="pill active" data-run-analysis="true">Queue Gemini Analysis</button>
+                    <button type="button" class="pill" data-run-analysis="false">Import Video Only</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="veoRecordingsTableWrap" class="veo-recordings-wrap">
+                <p class="muted" style="margin:0">Click <strong>List Veo Recordings</strong> to inspect available matches on your Veo club page without downloading any videos yet.</p>
+              </div>
+
+              <div class="action-row wrap-row" style="padding:10px 0 0;align-items:center">
+                <button id="btnImportSelectedVeo" class="btn btn-primary btn-sm" disabled>Download &amp; Import Selected (0)</button>
+                <span id="veoSyncOutput" class="muted mono"></span>
+              </div>
+            </div>
+
+            <!-- Mode 2: Automatic Sync All New -->
+            <div id="veoPaneAuto" class="veo-mode-pane hidden">
+              <div class="info-box" style="margin:0 0 10px">
+                Automatic Sync scans your Veo club page and downloads every recording not yet stored in SQLite (up to 3 per run).
+              </div>
+              <label class="switch-label" style="margin-bottom:10px">
+                <input type="checkbox" id="chkAutoSyncSkipAnalyze" />
+                <span>Import video only (skip immediate Gemini analysis)</span>
+              </label>
+              <div class="action-row wrap-row" style="padding:0;align-items:center">
+                <button id="btnRunVeoSync" class="btn btn-primary btn-sm">Check &amp; Sync All New Matches</button>
+                <span id="veoAutoSyncOutput" class="muted mono"></span>
+              </div>
+              <div class="cli-box" style="margin-top:12px">
                 <div class="cli-label">CLI / Cron Commands</div>
                 <code>python scripts/veo_sync.py --login-from-env</code>
                 <code>python scripts/veo_sync.py --save-cookies</code>
@@ -766,6 +816,23 @@
         <div><kbd>N</kbd><span>Add new play at current video time</span></div>
         <div><kbd>1</kbd>–<kbd>4</kbd><span>Set Down (1st–4th)</span></div>
         <div><kbd>Q</kbd> / <kbd>W</kbd> / <kbd>E</kbd><span>Set Hash (Left / Middle / Right)</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- In-App Confirmation Modal (works reliably in embedded previews & mobile) -->
+  <div id="confirmModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-card">
+      <div class="card-header">
+        <h2 id="confirmModalTitle">Confirm Action</h2>
+        <button id="btnConfirmCancelX" type="button" class="btn btn-ghost btn-xs">Esc</button>
+      </div>
+      <div class="confirm-modal-body">
+        <p id="confirmModalMessage"></p>
+      </div>
+      <div class="confirm-modal-actions">
+        <button id="btnConfirmCancel" type="button" class="btn btn-secondary btn-sm">Cancel</button>
+        <button id="btnConfirmOk" type="button" class="btn btn-danger btn-sm">Delete</button>
       </div>
     </div>
   </div>

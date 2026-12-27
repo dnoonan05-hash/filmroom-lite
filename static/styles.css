@@ -131,6 +131,9 @@ code {
 
 .game-picker-wrap {
   min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .game-select {
@@ -272,6 +275,15 @@ code {
 
 .btn-danger-ghost:hover:not(:disabled) {
   background: var(--red-bg);
+}
+
+.btn-danger {
+  background: var(--red);
+  color: #fff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #f87171;
 }
 
 .btn-toggle {
@@ -1266,6 +1278,64 @@ textarea {
   font-weight: 700;
 }
 
+.veo-recordings-section {
+  padding: 0 15px;
+}
+
+.veo-url-mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 12px;
+}
+
+.veo-mode-pane {
+  background: #0e1319;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+}
+
+.veo-selective-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.veo-import-options {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.veo-import-options .pill {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.veo-recordings-wrap {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: #0b0f14;
+  max-height: 320px;
+  overflow: auto;
+}
+
+.veo-recordings-wrap input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--emerald);
+  cursor: pointer;
+}
+
 /* ==================== TEAM PROFILE & PLAYBOOK ==================== */
 
 .playbook-file-list {
@@ -1400,6 +1470,28 @@ textarea {
   justify-content: space-between;
   gap: 12px;
   font-size: 13px;
+}
+
+.confirm-modal-body {
+  padding: 15px 16px;
+}
+
+.confirm-modal-body p {
+  margin: 0;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.55;
+  white-space: pre-line;
+}
+
+.confirm-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 11px 16px;
+  border-top: 1px solid var(--border);
+  background: #10151c;
+  border-radius: 0 0 var(--radius) var(--radius);
 }
 
 kbd {

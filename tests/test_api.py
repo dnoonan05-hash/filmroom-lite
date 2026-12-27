@@ -479,3 +479,140 @@ def test_veo_env_credentials_and_auto_login_with_challenge_fallback(client, monk
     assert r_clr.json()["configured"] is False
 
 
+def test_delete_game_removes_sql_and_all_associated_files(client):
+    c, app, settings = client
+    db: Database = app.state.db
+    game = c.get("/api/games").json()[0]
+    game_id = game["id"]
+    raw_video = Path(game["video_path"])
+    assert raw_video.is_file()
+
+    # Create a sliced clip, an analysis job row, and a leftover temp proxy folder for this game
+    play_id = c.get(f"/api/games/{game_id}/plays").json()[0]["id"]
+    assert c.get(f"/api/plays/{play_id}/clip").status_code == 200
+    clips_dir = settings.clips_dir / f"game_{game_id}"
+    assert clips_dir.is_dir()
+
+    job = db.create_analysis_job(game_id, message="Pending job")
+    proxy_dir = settings.proxies_dir / f"job_{job['id']}_game_{game_id}"
+    proxy_dir.mkdir(parents=True, exist_ok=True)
+    (proxy_dir / "proxy_seg_000.mp4").write_bytes(b"fake-proxy-bytes")
+
+    # Delete the game (default delete_files=True)
+    res = c.delete(f"/api/games/{game_id}")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["deleted"] is True
+    assert body["raw_deleted"] is True
+    assert body["clips_removed"] is True
+    assert body["proxies_removed"] == 1
+    assert body["bytes_freed"] > 0
+
+    # Verify SQLite cascade deletion (game, plays, analysis_jobs) & disk cleanup
+    assert c.get("/api/games").json() == []
+    assert db.list_plays(game_id) == []
+    assert db.get_analysis_job(job["id"]) is None
+    assert not raw_video.exists()
+    assert not clips_dir.exists()
+    assert not proxy_dir.exists()
+
+
+def test_selective_veo_list_and_import_selected(client, monkeypatch):
+    c, app, settings = client
+    db: Database = app.state.db
+    import scripts.veo_sync as veo_sync_mod
+
+    # Seed one Veo game already in SQLite so we can verify "Already Imported" badge
+    existing = db.create_game(
+        title="Westlake vs. Bayside",
+        opponent="Bayside",
+        game_date="2026-10-09",
+        video_path="",
+        video_source="veo_sync",
+        external_id="veo:match-001",
+    )
+
+    # Save valid cookies so endpoints allow listing & importing
+    c.post(
+        "/api/veo/cookies",
+        json={"cookies_json": json.dumps([{"name": "sid", "value": "x", "domain": ".veo.co", "path": "/"}])},
+    )
+
+    # Mock Playwright discovery returning 1 already-imported and 1 new match (with duration)
+    def fake_list_recordings(db, settings, club_url=None, **kwargs):
+        discovered = veo_sync_mod.extract_veo_matches_from_links(
+            [
+                {
+                    "href": "/matches/match-001/",
+                    "title": "Westlake vs. Bayside",
+                    "date": "2026-10-09",
+                    "duration": "1:35:10",
+                },
+                {
+                    "href": "/matches/match-002/",
+                    "title": "Westlake vs. Geelong",
+                    "date": "2026-10-18",
+                    "duration": "1:42:05",
+                },
+            ]
+        )
+        return veo_sync_mod.annotate_recordings_with_db(db, discovered)
+
+    monkeypatch.setattr(veo_sync_mod, "list_veo_recordings", fake_list_recordings)
+
+    r_list = c.post("/api/veo/recordings", json={})
+    assert r_list.status_code == 200
+    data = r_list.json()
+    assert data["count"] == 2
+    assert data["already_imported_count"] == 1
+    by_id = {r["external_id"]: r for r in data["recordings"]}
+    assert by_id["veo:match-001"]["already_imported"] is True
+    assert by_id["veo:match-001"]["imported_game_id"] == existing["id"]
+    assert by_id["veo:match-002"]["already_imported"] is False
+    assert by_id["veo:match-002"]["duration"] == "1:42:05"
+
+    # Mock selective download/import for ONLY match-002 with run_analysis=False (video only)
+    captured = {}
+
+    def fake_import_selected(db, settings, selected_matches, run_analysis=True, **kwargs):
+        captured["ids"] = [m.external_id for m in selected_matches]
+        captured["run_analysis"] = run_analysis
+        for m in selected_matches:
+            db.create_game(
+                title=m.title,
+                game_date=m.game_date,
+                video_path="",
+                video_source="veo_sync",
+                external_id=m.external_id,
+            )
+        return {"imported_count": len(selected_matches), "skipped_count": 0, "imported": [], "errors": []}
+
+    monkeypatch.setattr(veo_sync_mod, "import_selected_veo_recordings", fake_import_selected)
+
+    r_imp = c.post(
+        "/api/veo/import-selected",
+        json={
+            "matches": [
+                {
+                    "external_id": "veo:match-002",
+                    "title": "Westlake vs. Geelong",
+                    "match_url": "https://app.veo.co/matches/match-002/",
+                    "game_date": "2026-10-18",
+                    "duration": "1:42:05",
+                }
+            ],
+            "run_analysis": False,
+        },
+    )
+    assert r_imp.status_code == 200
+    assert r_imp.json()["started"] is True
+    assert r_imp.json()["run_analysis"] is False
+    assert captured["ids"] == ["veo:match-002"]
+    assert captured["run_analysis"] is False
+
+    # Cached recordings GET endpoint re-annotates live SQLite state -> match-002 is now Already Imported
+    r_cached = c.get("/api/veo/recordings").json()
+    assert r_cached["already_imported_count"] == 2
+
+
+

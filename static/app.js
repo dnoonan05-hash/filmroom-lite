@@ -22,6 +22,10 @@
     },
     jobPollTimer: null,
     noteSaveTimer: null,
+    veoRecordings: [],
+    veoSelectedIds: new Set(),
+    veoRunAnalysisOnImport: true,
+    veoSyncPollTimer: null,
   };
 
   // DOM helpers
@@ -52,6 +56,29 @@
     el._t = setTimeout(() => {
       el.className = "toast";
     }, 3200);
+  }
+
+  let _confirmResolver = null;
+
+  function resolveConfirmModal(accepted) {
+    const modal = $("confirmModal");
+    if (modal) modal.classList.add("hidden");
+    const fn = _confirmResolver;
+    _confirmResolver = null;
+    if (fn) fn(Boolean(accepted));
+  }
+
+  function confirmDialog({ title = "Confirm Action", message = "", confirmLabel = "Delete" }) {
+    const modal = $("confirmModal");
+    if (!modal) return Promise.resolve(false);
+    $("confirmModalTitle").textContent = title;
+    $("confirmModalMessage").textContent = message;
+    $("btnConfirmOk").textContent = confirmLabel;
+    modal.classList.remove("hidden");
+    $("btnConfirmOk").focus();
+    return new Promise((resolve) => {
+      _confirmResolver = resolve;
+    });
   }
 
   async function api(url, opts = {}) {
@@ -95,6 +122,7 @@
       loadStats();
     } else if (viewName === "import") {
       loadHealthAndAutomation();
+      loadCachedVeoRecordings();
     } else if (viewName === "playbook") {
       loadTeamProfile();
     }
@@ -223,19 +251,36 @@
   async function loadGames(selectId = null) {
     state.games = await api("/api/games");
     const sel = $("gameSelect");
+
+    if (!state.games.length) {
+      sel.innerHTML = `<option value="">No games imported</option>`;
+      sel.disabled = true;
+      $("btnDeleteGameTop").disabled = true;
+      state.activeGameId = null;
+      state.activeGame = null;
+      state.plays = [];
+      state.selectedPlayId = null;
+      configureVideoForGame(null);
+      renderPlayQueue();
+      renderTagger();
+      updateHud();
+      if (state.activeView === "stats") {
+        await loadStats();
+      }
+      if (state.health) {
+        renderAutomationPanel();
+      }
+      return;
+    }
+
+    sel.disabled = false;
+    $("btnDeleteGameTop").disabled = false;
     sel.innerHTML = state.games
       .map(
         (g) =>
           `<option value="${g.id}">${escapeHtml(g.title)} (${g.confirmed_count}/${g.play_count})</option>`
       )
       .join("");
-
-    if (!state.games.length) {
-      state.activeGameId = null;
-      state.activeGame = null;
-      state.plays = [];
-      return;
-    }
 
     const targetId =
       selectId && state.games.some((g) => g.id === selectId)
@@ -246,6 +291,33 @@
 
     sel.value = String(targetId);
     await selectGame(targetId);
+  }
+
+  async function deleteActiveGame() {
+    if (!state.activeGameId || !state.activeGame) return;
+    const title = state.activeGame.title;
+    const ok = await confirmDialog({
+      title: `Delete "${title}"?`,
+      message:
+        "This permanently removes the game, all tagged plays, analysis jobs, sliced clips, temp proxies, and its managed raw MP4 from disk.",
+      confirmLabel: "Delete Game",
+    });
+    if (!ok) return;
+
+    const deletedId = state.activeGameId;
+    try {
+      const res = await api(`/api/games/${deletedId}?delete_files=true`, { method: "DELETE" });
+      const freedTxt = res.bytes_freed ? ` (freed ${fmtBytes(res.bytes_freed)})` : "";
+      showToast(`Deleted "${title}"${freedTxt}`);
+      state.activeGameId = null;
+      state.activeGame = null;
+      state.selectedPlayId = null;
+      await loadGames();
+      await loadHealthAndAutomation();
+      await loadCachedVeoRecordings();
+    } catch (err) {
+      showToast(err.message, true);
+    }
   }
 
   async function selectGame(gameId) {
@@ -275,7 +347,17 @@
 
   function configureVideoForGame(game) {
     const emptyOverlay = $("videoEmptyOverlay");
-    if (game && game.raw_video_exists && !game.raw_video_deleted) {
+    const emptyMsg = $("videoEmptyMsg");
+    if (!game) {
+      state.playingIndividualClip = true;
+      video.removeAttribute("data-src");
+      video.removeAttribute("src");
+      video.load();
+      emptyMsg.textContent = "No game loaded yet.";
+      emptyOverlay.classList.remove("hidden");
+      return;
+    }
+    if (game.raw_video_exists && !game.raw_video_deleted) {
       state.playingIndividualClip = false;
       emptyOverlay.classList.add("hidden");
       const targetSrc = `/api/games/${game.id}/video`;
@@ -290,6 +372,7 @@
       video.removeAttribute("data-src");
       video.removeAttribute("src");
       video.load();
+      emptyMsg.textContent = "Raw full-game video was deleted to save disk space.";
       emptyOverlay.classList.remove("hidden");
     }
   }
@@ -654,7 +737,12 @@
   async function deleteCurrentPlay() {
     const play = getSelectedPlay();
     if (!play) return;
-    if (!window.confirm(`Delete Play #${play.play_number}?`)) return;
+    const ok = await confirmDialog({
+      title: `Delete Play #${play.play_number}?`,
+      message: "This removes the play tag and its cached sliced clip.",
+      confirmLabel: "Delete Play",
+    });
+    if (!ok) return;
     const idx = getSelectedPlayIndex();
     try {
       await api(`/api/plays/${play.id}`, { method: "DELETE" });
@@ -694,7 +782,17 @@
   // ==================== STATS VIEW ====================
 
   async function loadStats() {
-    if (!state.activeGameId) return;
+    if (!state.activeGameId) {
+      $("kpiGrid").innerHTML = `<div class="kpi-card" style="grid-column:1/-1"><div class="kpi-label">No Game Loaded</div><div class="kpi-sub">Import an MP4 or select a Veo recording in Import &amp; Sync to view coaching stats.</div></div>`;
+      $("chartRunPassDown").innerHTML = `<p class="muted">No active game.</p>`;
+      $("chartRunPassDistance").innerHTML = `<p class="muted">No active game.</p>`;
+      $("chartHashDirection").innerHTML = `<p class="muted">No active game.</p>`;
+      $("chartDiscipline").innerHTML = `<p class="muted">No active game.</p>`;
+      $("formationTableWrap").innerHTML = `<p class="muted" style="padding:14px">No active game.</p>`;
+      $("playerTableWrap").innerHTML = `<p class="muted" style="padding:14px">No active game.</p>`;
+      $("jerseyFilterChips").innerHTML = "";
+      return;
+    }
     const f = state.statsFilters;
     const qs = new URLSearchParams({
       phase: f.phase,
@@ -751,6 +849,8 @@
     $("btnDeleteRawOnly").disabled = disableDelete;
     $("btnSliceAndDeleteRaw").disabled = disableDelete;
     $("btnSliceAllClips").disabled = !g || !g.raw_video_exists;
+    $("btnDeleteGameStorage").disabled = !g;
+    $("btnRunGemini").disabled = !g || !g.raw_video_exists;
 
     // Veo .env credentials status
     const vcred = h.veo_credentials || {};
@@ -784,6 +884,146 @@
     if (!$("inpVeoClubUrl").matches(":focus")) {
       $("inpVeoClubUrl").value = h.veo_club_url || "";
     }
+  }
+
+  async function loadCachedVeoRecordings() {
+    try {
+      const res = await api("/api/veo/recordings");
+      state.veoRecordings = res.recordings || [];
+      // Drop selections that are now already imported
+      for (const r of state.veoRecordings) {
+        if (r.already_imported) state.veoSelectedIds.delete(r.external_id);
+      }
+      renderVeoRecordings();
+    } catch (_) {}
+  }
+
+  async function fetchVeoRecordings() {
+    const btn = $("btnListVeoRecordings");
+    btn.disabled = true;
+    btn.textContent = "Listing...";
+    $("veoSyncOutput").textContent = "Checking Veo club recordings page via Playwright...";
+    try {
+      const res = await api("/api/veo/recordings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ club_url: $("inpVeoClubUrl").value.trim() || null }),
+      });
+      state.veoRecordings = res.recordings || [];
+      state.veoSelectedIds.clear();
+      renderVeoRecordings();
+      $("veoSyncOutput").textContent = `Found ${res.count} recording(s) (${res.already_imported_count} already imported).`;
+      showToast(`Found ${res.count} Veo recording(s)`);
+    } catch (err) {
+      $("veoSyncOutput").textContent = err.message;
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "List Veo Recordings";
+    }
+  }
+
+  function renderVeoRecordings() {
+    const wrap = $("veoRecordingsTableWrap");
+    const recs = state.veoRecordings || [];
+    const importBtn = $("btnImportSelectedVeo");
+
+    if (!recs.length) {
+      wrap.innerHTML = `<p class="muted" style="margin:0">Click <strong>List Veo Recordings</strong> to inspect available matches on your Veo club page without downloading any videos yet.</p>`;
+      importBtn.disabled = true;
+      importBtn.textContent = "Download & Import Selected (0)";
+      return;
+    }
+
+    wrap.innerHTML = `
+      <table class="play-table" id="veoRecordingsTable">
+        <thead>
+          <tr>
+            <th style="width:34px"></th>
+            <th>Recording Title</th>
+            <th>Date</th>
+            <th>Duration</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${recs
+            .map((r) => {
+              const checked = state.veoSelectedIds.has(r.external_id) ? "checked" : "";
+              const disabled = r.already_imported ? "disabled" : "";
+              const badge = r.already_imported
+                ? `<span class="status-pill status-confirmed">Already Imported</span>`
+                : `<span class="status-pill status-manual">New</span>`;
+              return `
+                <tr>
+                  <td><input type="checkbox" data-veo-select="${escapeHtml(r.external_id)}" ${checked} ${disabled} aria-label="Select ${escapeHtml(r.title)}" /></td>
+                  <td><strong>${escapeHtml(r.title)}</strong></td>
+                  <td class="mono">${escapeHtml(r.game_date || "—")}</td>
+                  <td class="mono">${escapeHtml(r.duration || "—")}</td>
+                  <td>${badge}</td>
+                </tr>`;
+            })
+            .join("")}
+        </tbody>
+      </table>`;
+
+    const selCount = state.veoSelectedIds.size;
+    importBtn.disabled = selCount === 0;
+    importBtn.textContent = `Download & Import Selected (${selCount})`;
+  }
+
+  async function importSelectedVeo() {
+    const selected = state.veoRecordings.filter((r) => state.veoSelectedIds.has(r.external_id) && !r.already_imported);
+    if (!selected.length) {
+      showToast("Select at least one new recording to import", true);
+      return;
+    }
+    try {
+      await api("/api/veo/import-selected", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          matches: selected.map((m) => ({
+            external_id: m.external_id,
+            title: m.title,
+            match_url: m.match_url,
+            game_date: m.game_date || "",
+            duration: m.duration || "",
+          })),
+          run_analysis: state.veoRunAnalysisOnImport,
+        }),
+      });
+      const modeLabel = state.veoRunAnalysisOnImport ? "+ Gemini AI analysis" : "(video only)";
+      $("veoSyncOutput").textContent = `Downloading ${selected.length} selected recording(s) ${modeLabel}...`;
+      showToast(`Started importing ${selected.length} Veo recording(s)`);
+      startVeoSyncPolling();
+    } catch (err) {
+      $("veoSyncOutput").textContent = err.message;
+      showToast(err.message, true);
+    }
+  }
+
+  function startVeoSyncPolling() {
+    clearInterval(state.veoSyncPollTimer);
+    state.veoSyncPollTimer = setInterval(async () => {
+      try {
+        const st = await api("/api/veo/sync/status");
+        const msg = st.last_error || st.message || (st.running ? "Running Veo import..." : "");
+        $("veoSyncOutput").textContent = msg;
+        $("veoAutoSyncOutput").textContent = msg;
+        if (!st.running) {
+          clearInterval(state.veoSyncPollTimer);
+          await loadGames();
+          await loadHealthAndAutomation();
+          await loadCachedVeoRecordings();
+          if (st.last_error) {
+            showToast(st.last_error, true);
+          } else if (st.message) {
+            showToast(st.message);
+          }
+        }
+      } catch (_) {}
+    }, 2000);
   }
 
   async function startGeminiAnalysis() {
@@ -854,6 +1094,8 @@
     });
 
     $("gameSelect").addEventListener("change", (e) => selectGame(Number(e.target.value)));
+    $("btnDeleteGameTop").addEventListener("click", deleteActiveGame);
+    $("btnDeleteGameStorage").addEventListener("click", deleteActiveGame);
 
     // Quick CSV button in top bar
     $("btnQuickExportPlays").addEventListener("click", () => {
@@ -1145,7 +1387,12 @@
 
     $("btnSliceAndDeleteRaw").addEventListener("click", async () => {
       if (!state.activeGameId) return;
-      if (!window.confirm("Slice all play clips via ffmpeg and then permanently delete the raw full-game MP4 from data/videos/?")) return;
+      const ok = await confirmDialog({
+        title: "Slice Clips & Delete Raw MP4?",
+        message: "Slice all play clips via ffmpeg and then permanently delete the raw full-game MP4 from data/videos/?",
+        confirmLabel: "Slice & Delete Raw",
+      });
+      if (!ok) return;
       try {
         const res = await api(`/api/games/${state.activeGameId}/raw-video?slice_clips_first=true`, {
           method: "DELETE",
@@ -1160,7 +1407,12 @@
 
     $("btnDeleteRawOnly").addEventListener("click", async () => {
       if (!state.activeGameId) return;
-      if (!window.confirm("Delete the raw full-game MP4 from data/videos/? Tagged plays, stats, and any sliced clips are kept.")) return;
+      const ok = await confirmDialog({
+        title: "Delete Raw Full-Game MP4?",
+        message: "Delete the raw full-game MP4 from data/videos/? Tagged plays, stats, and any sliced clips are kept.",
+        confirmLabel: "Delete Raw MP4",
+      });
+      if (!ok) return;
       try {
         const res = await api(`/api/games/${state.activeGameId}/raw-video?slice_clips_first=false`, {
           method: "DELETE",
@@ -1196,7 +1448,12 @@
     });
 
     $("btnClearVeoCreds").addEventListener("click", async () => {
-      if (!window.confirm("Remove VEO_EMAIL and VEO_PASSWORD from local .env?")) return;
+      const ok = await confirmDialog({
+        title: "Clear Veo .env Login?",
+        message: "Remove VEO_EMAIL and VEO_PASSWORD from local .env?",
+        confirmLabel: "Clear Login",
+      });
+      if (!ok) return;
       try {
         await api("/api/veo/credentials", { method: "DELETE" });
         $("inpVeoEmail").value = "";
@@ -1286,7 +1543,12 @@
     });
 
     $("btnDeleteCookies").addEventListener("click", async () => {
-      if (!window.confirm("Remove saved veo_cookies.json from disk?")) return;
+      const ok = await confirmDialog({
+        title: "Remove Saved Cookies?",
+        message: "Remove saved veo_cookies.json from disk?",
+        confirmLabel: "Remove Cookies",
+      });
+      if (!ok) return;
       try {
         await api("/api/veo/cookies", { method: "DELETE" });
         await loadHealthAndAutomation();
@@ -1296,16 +1558,68 @@
       }
     });
 
+    // Veo Import Mode toggle (Selective vs Automatic Sync)
+    document.querySelectorAll("[data-veo-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.veoMode;
+        document.querySelectorAll("[data-veo-mode]").forEach((b) => b.classList.toggle("active", b === btn));
+        $("veoPaneSelective").classList.toggle("hidden", mode !== "selective");
+        $("veoPaneAuto").classList.toggle("hidden", mode !== "auto");
+      });
+    });
+
+    // Post-import analysis option (Queue Gemini Analysis vs Import Video Only)
+    $("veoPostImportMode").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-run-analysis]");
+      if (!btn) return;
+      state.veoRunAnalysisOnImport = btn.dataset.runAnalysis === "true";
+      $("veoPostImportMode")
+        .querySelectorAll(".pill")
+        .forEach((p) => p.classList.toggle("active", p === btn));
+    });
+
+    $("btnListVeoRecordings").addEventListener("click", fetchVeoRecordings);
+
+    $("btnVeoSelectNew").addEventListener("click", () => {
+      for (const r of state.veoRecordings) {
+        if (!r.already_imported) state.veoSelectedIds.add(r.external_id);
+      }
+      renderVeoRecordings();
+    });
+
+    $("btnVeoClearSelection").addEventListener("click", () => {
+      state.veoSelectedIds.clear();
+      renderVeoRecordings();
+    });
+
+    $("veoRecordingsTableWrap").addEventListener("change", (e) => {
+      const chk = e.target.closest("input[data-veo-select]");
+      if (!chk) return;
+      const id = chk.dataset.veoSelect;
+      if (chk.checked) state.veoSelectedIds.add(id);
+      else state.veoSelectedIds.delete(id);
+      const selCount = state.veoSelectedIds.size;
+      $("btnImportSelectedVeo").disabled = selCount === 0;
+      $("btnImportSelectedVeo").textContent = `Download & Import Selected (${selCount})`;
+    });
+
+    $("btnImportSelectedVeo").addEventListener("click", importSelectedVeo);
+
     $("btnRunVeoSync").addEventListener("click", async () => {
       try {
         await api("/api/veo/sync", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ club_url: $("inpVeoClubUrl").value.trim() || null }),
+          body: JSON.stringify({
+            club_url: $("inpVeoClubUrl").value.trim() || null,
+            skip_analyze: $("chkAutoSyncSkipAnalyze").checked,
+          }),
         });
-        $("veoSyncOutput").textContent = "Veo Playwright sync started in background...";
-        showToast("Started Veo sync check");
+        $("veoAutoSyncOutput").textContent = "Automatic Veo sync started in background...";
+        showToast("Started automatic Veo sync");
+        startVeoSyncPolling();
       } catch (err) {
+        $("veoAutoSyncOutput").textContent = err.message;
         showToast(err.message, true);
       }
     });
@@ -1361,7 +1675,12 @@
     $("playbookFileList").addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-del-playbook-file]");
       if (!btn) return;
-      if (!window.confirm("Remove this playbook file?")) return;
+      const ok = await confirmDialog({
+        title: "Remove Playbook File?",
+        message: "Remove this uploaded playbook file from disk and Gemini context?",
+        confirmLabel: "Remove File",
+      });
+      if (!ok) return;
       try {
         state.teamBundle = await api(`/api/team-profile/playbook-files/${btn.dataset.delPlaybookFile}`, {
           method: "DELETE",
@@ -1371,6 +1690,14 @@
       } catch (err) {
         showToast(err.message, true);
       }
+    });
+
+    // Confirmation modal bindings
+    $("btnConfirmOk").addEventListener("click", () => resolveConfirmModal(true));
+    $("btnConfirmCancel").addEventListener("click", () => resolveConfirmModal(false));
+    $("btnConfirmCancelX").addEventListener("click", () => resolveConfirmModal(false));
+    $("confirmModal").addEventListener("click", (e) => {
+      if (e.target === $("confirmModal")) resolveConfirmModal(false);
     });
 
     $("formAddRoster").addEventListener("submit", async (e) => {
@@ -1432,9 +1759,14 @@
     // Desktop Keyboard Shortcuts
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (_confirmResolver) {
+          resolveConfirmModal(false);
+          return;
+        }
         $("shortcutsModal").classList.add("hidden");
         return;
       }
+      if (_confirmResolver) return;
       if (state.activeView !== "review") return;
 
       const tag = (e.target.tagName || "").toLowerCase();

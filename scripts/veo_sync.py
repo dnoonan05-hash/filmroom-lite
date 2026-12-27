@@ -49,6 +49,7 @@ class VeoMatchInfo:
     title: str
     match_url: str
     game_date: str = ""
+    duration: str = ""
     download_url: str = ""
 
 
@@ -74,6 +75,7 @@ def extract_veo_matches_from_links(items: list[dict[str, Any]]) -> list[VeoMatch
         seen.add(match_id)
         title = str(item.get("title") or "").strip() or f"Veo Match {m.group(1)}"
         game_date = str(item.get("date") or "").strip()
+        duration = str(item.get("duration") or "").strip()
         full_url = href if href.startswith("http") else f"https://app.veo.co{href}"
         matches.append(
             VeoMatchInfo(
@@ -81,6 +83,7 @@ def extract_veo_matches_from_links(items: list[dict[str, Any]]) -> list[VeoMatch
                 title=title,
                 match_url=full_url,
                 game_date=game_date,
+                duration=duration,
             )
         )
     return matches
@@ -89,6 +92,25 @@ def extract_veo_matches_from_links(items: list[dict[str, Any]]) -> list[VeoMatch
 def filter_new_matches(db: Database, discovered: list[VeoMatchInfo]) -> list[VeoMatchInfo]:
     """Filter out Veo matches that are already stored in SQLite."""
     return [m for m in discovered if db.get_game_by_external_id(m.external_id) is None]
+
+
+def annotate_recordings_with_db(db: Database, discovered: list[VeoMatchInfo]) -> list[dict[str, Any]]:
+    """Return UI-ready recording dicts annotated with already_imported status from SQLite."""
+    out: list[dict[str, Any]] = []
+    for m in discovered:
+        existing = db.get_game_by_external_id(m.external_id)
+        out.append(
+            {
+                "external_id": m.external_id,
+                "title": m.title,
+                "match_url": m.match_url,
+                "game_date": m.game_date,
+                "duration": m.duration,
+                "already_imported": existing is not None,
+                "imported_game_id": existing["id"] if existing else None,
+            }
+        )
+    return out
 
 
 class VeoAuthError(RuntimeError):
@@ -250,10 +272,13 @@ def discover_veo_matches(page: Any, club_url: str) -> list[VeoMatchInfo]:
                 const text = (a.innerText || a.getAttribute('aria-label') || '').trim();
                 const lines = text.split(/\\n+/).map(s => s.trim()).filter(Boolean);
                 const dateLine = lines.find(l => /\\d{4}-\\d{2}-\\d{2}|\\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\b/i.test(l)) || '';
+                const durationLine = lines.find(l => /^\\d{1,2}:\\d{2}(:\\d{2})?$|\\b\\d+\\s*(min|mins|h\\s*\\d+m)\\b/i.test(l)) || '';
+                const titleLine = lines.find(l => l !== dateLine && l !== durationLine) || lines[0] || '';
                 return {
                     href: a.getAttribute('href') || '',
-                    title: lines[0] || '',
+                    title: titleLine,
                     date: dateLine,
+                    duration: durationLine,
                 };
             });
         }"""
@@ -355,6 +380,146 @@ def process_downloaded_game(
                 db.update_game(game["id"], raw_video_deleted=1)
 
     return {"game": db.get_game(game["id"]), "job": job_result}
+
+
+def _ensure_storage_state(
+    cookies_path: Path,
+    email: str,
+    password: str,
+) -> dict[str, Any]:
+    if not cookies_path.is_file():
+        if email and password:
+            login_with_credentials_and_save_cookies(cookies_path, email, password, headless=True)
+        else:
+            raise FileNotFoundError(
+                f"Veo cookies file not found at {cookies_path} and VEO_EMAIL/VEO_PASSWORD are not set in .env."
+            )
+    return load_playwright_storage_state(cookies_path)
+
+
+def list_veo_recordings(
+    db: Database,
+    settings: Settings,
+    club_url: str | None = None,
+    cookies_path: Path | None = None,
+    email: str | None = None,
+    password: str | None = None,
+) -> list[dict[str, Any]]:
+    """Use Playwright to fetch available Veo recordings and annotate already-imported ones."""
+    from playwright.sync_api import sync_playwright
+
+    target_url = (club_url or db.get_setting("veo_club_url") or settings.veo_club_url).strip()
+    if not target_url:
+        raise ValueError(
+            "VEO_CLUB_URL is not configured. Set VEO_CLUB_URL in .env or save it in the Import & Sync tab."
+        )
+
+    c_path = Path(cookies_path or settings.veo_cookies_path)
+    veo_email = (email if email is not None else settings.veo_email).strip()
+    veo_password = (password if password is not None else settings.veo_password).strip()
+
+    def _fetch(state_obj: dict[str, Any]) -> list[VeoMatchInfo]:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(storage_state=state_obj)
+            page = context.new_page()
+            try:
+                return discover_veo_matches(page, target_url)
+            finally:
+                browser.close()
+
+    storage_state = _ensure_storage_state(c_path, veo_email, veo_password)
+    try:
+        discovered = _fetch(storage_state)
+    except VeoAuthError:
+        if veo_email and veo_password:
+            login_with_credentials_and_save_cookies(c_path, veo_email, veo_password, headless=True)
+            storage_state = load_playwright_storage_state(c_path)
+            discovered = _fetch(storage_state)
+        else:
+            raise
+
+    return annotate_recordings_with_db(db, discovered)
+
+
+def import_selected_veo_recordings(
+    db: Database,
+    settings: Settings,
+    selected_matches: list[VeoMatchInfo],
+    cookies_path: Path | None = None,
+    run_analysis: bool = True,
+    delete_raw_after_slice: bool = False,
+    email: str | None = None,
+    password: str | None = None,
+) -> dict[str, Any]:
+    """Download and import only the user-selected Veo recordings."""
+    from playwright.sync_api import sync_playwright
+
+    c_path = Path(cookies_path or settings.veo_cookies_path)
+    veo_email = (email if email is not None else settings.veo_email).strip()
+    veo_password = (password if password is not None else settings.veo_password).strip()
+
+    to_import: list[VeoMatchInfo] = []
+    skipped = 0
+    for m in selected_matches:
+        if db.get_game_by_external_id(m.external_id) is not None:
+            skipped += 1
+        else:
+            to_import.append(m)
+
+    if not to_import:
+        return {
+            "imported_count": 0,
+            "skipped_count": skipped,
+            "imported": [],
+            "errors": [],
+        }
+
+    imported: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    def _download_all(state_obj: dict[str, Any]) -> None:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(storage_state=state_obj, accept_downloads=True)
+            page = context.new_page()
+            try:
+                for match in to_import:
+                    try:
+                        mp4_path = download_veo_match_mp4(page, match, settings.videos_dir)
+                        res = process_downloaded_game(
+                            db=db,
+                            settings=settings,
+                            match=match,
+                            video_path=mp4_path,
+                            skip_analyze=not run_analysis,
+                            delete_raw_after_slice=delete_raw_after_slice,
+                        )
+                        imported.append(res)
+                    except VeoAuthError:
+                        raise
+                    except Exception as exc:
+                        errors.append(f"{match.title} ({match.external_id}): {exc}")
+            finally:
+                browser.close()
+
+    storage_state = _ensure_storage_state(c_path, veo_email, veo_password)
+    try:
+        _download_all(storage_state)
+    except VeoAuthError:
+        if veo_email and veo_password:
+            login_with_credentials_and_save_cookies(c_path, veo_email, veo_password, headless=True)
+            storage_state = load_playwright_storage_state(c_path)
+            _download_all(storage_state)
+        else:
+            raise
+
+    return {
+        "imported_count": len(imported),
+        "skipped_count": skipped,
+        "imported": imported,
+        "errors": errors,
+    }
 
 
 def sync_veo_matches(
