@@ -1083,9 +1083,16 @@
     const h = state.health;
     if (!h) return;
     const p = h.proxy_spec;
+    const segModel = h.gemini_segmentation_model || "models/gemini-3.5-flash-lite";
+    const segLvl = h.gemini_segmentation_thinking_level || "minimal";
+    const anaModel = h.gemini_analysis_model || h.gemini_model || "models/gemini-3.8-flash";
+    const anaLvl = h.gemini_analysis_thinking_level || h.gemini_thinking_level || "medium";
+    const rpmDelay = h.gemini_analysis_rpm_delay_sec ?? 13;
+    const batchSize = h.gemini_stage2_batch_size ?? 3;
+    const stageSummary = `Stage 1 (Play Segmentation): <code>${escapeHtml(segModel)}</code> (thinking: ${escapeHtml(segLvl)}) on <strong>${p.height}p @ ${p.fps}fps</strong> ${Math.round(p.segment_seconds / 60)}-min proxies &rarr; ffmpeg clip slicing.<br/>Stage 2 (Batched Clip Analysis): <code>${escapeHtml(anaModel)}</code> (thinking: ${escapeHtml(anaLvl)}, batches of ${batchSize}, ${rpmDelay}s pacing &le;5 RPM) on concatenated play mini-reels.`;
     $("geminiStatusBox").innerHTML = h.gemini_configured
-      ? `<strong style="color:var(--emerald)">Gemini API Ready</strong> &middot; Model: <code>${escapeHtml(h.gemini_model)}</code><br/>Proxy profile: <strong>${p.height}p @ ${p.fps}fps (${escapeHtml(p.video_bitrate)})</strong>, <strong>${Math.round(p.segment_seconds / 60)}-min segments</strong> (${p.overlap_seconds}s overlap), resumable Files API upload, automatic proxy cleanup.`
-      : `<strong style="color:var(--amber)">GEMINI_API_KEY not set in .env</strong><br/>Copy <code>.env.example</code> to <code>.env</code> and add <code>GEMINI_API_KEY</code> to enable AI play detection. Proxy profile: ${p.height}p @ ${p.fps}fps (${escapeHtml(p.video_bitrate)}), ${Math.round(p.segment_seconds / 60)}-min segments with auto-cleanup.`;
+      ? `<strong style="color:var(--emerald)">Gemini API Ready (Two-Stage Pipeline)</strong><br/>${stageSummary}`
+      : `<strong style="color:var(--amber)">GEMINI_API_KEY not set in .env</strong><br/>Copy <code>.env.example</code> to <code>.env</code> and add <code>GEMINI_API_KEY</code> to enable AI play detection.<br/>${stageSummary}`;
 
     const g = state.activeGame;
     const rawLine = g

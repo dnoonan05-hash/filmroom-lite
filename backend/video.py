@@ -266,6 +266,106 @@ def cleanup_proxy_dir(proxy_dir: Path) -> int:
     return bytes_freed
 
 
+def concatenate_clips_to_reel(
+    clip_entries: list[tuple[int, Path]],
+    output_path: Path,
+) -> list[dict[str, Any]]:
+    """Concatenate a batch of sliced play clips into a temporary mini-reel with ffmpeg.
+
+    Tries stream-copy (`-c copy`) first for speed, and automatically falls back to
+    re-encoding if codecs/timebases differ. Returns each play's exact start/end offset
+    within the concatenated mini-reel.
+    """
+    ensure_ffmpeg_installed()
+    if not clip_entries:
+        raise ValueError("clip_entries must contain at least one play clip.")
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    manifest: list[dict[str, Any]] = []
+    cursor = 0.0
+    list_lines: list[str] = []
+
+    for play_id, clip_path in clip_entries:
+        p = Path(clip_path).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Play clip not found for play_id={play_id}: {p}")
+        meta = probe_video(p)
+        dur = max(0.5, float(meta.duration_sec or 0.0))
+        manifest.append(
+            {
+                "play_id": int(play_id),
+                "clip_path": p,
+                "reel_start_sec": round(cursor, 2),
+                "reel_end_sec": round(cursor + dur, 2),
+                "duration_sec": round(dur, 2),
+            }
+        )
+        cursor += dur
+        escaped = str(p).replace("'", "'\\''")
+        list_lines.append(f"file '{escaped}'")
+
+    # Single-clip batch: direct copy without unnecessary re-muxing
+    if len(clip_entries) == 1:
+        shutil.copy2(manifest[0]["clip_path"], out)
+        return manifest
+
+    concat_list_path = out.with_suffix(".concat.txt")
+    concat_list_path.write_text("\n".join(list_lines) + "\n", encoding="utf-8")
+
+    try:
+        copy_cmd = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list_path),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(out),
+        ]
+        res = subprocess.run(copy_cmd, capture_output=True, text=True)
+        if res.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+            reencode_cmd = [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list_path),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-movflags",
+                "+faststart",
+                str(out),
+            ]
+            res2 = subprocess.run(reencode_cmd, capture_output=True, text=True)
+            if res2.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+                raise RuntimeError(f"ffmpeg batch concat failed: {res2.stderr[-400:]}")
+    finally:
+        concat_list_path.unlink(missing_ok=True)
+
+    return manifest
+
+
 def is_managed_video(video_path: Path, videos_dir: Path) -> bool:
     """Return True if video_path resides strictly inside data/videos/."""
     try:

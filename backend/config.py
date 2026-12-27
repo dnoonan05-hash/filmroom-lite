@@ -11,6 +11,17 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env")
 
+DEFAULT_GEMINI_SEGMENTATION_MODEL = "models/gemini-3.5-flash-lite"
+DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL = "minimal"
+DEFAULT_GEMINI_ANALYSIS_MODEL = "models/gemini-3.8-flash"
+DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL = "medium"
+DEFAULT_GEMINI_ANALYSIS_RPM_DELAY_SEC = 13.0
+DEFAULT_STAGE2_BATCH_SIZE = 3
+
+# Backwards-compatible aliases pointing to Stage 2 analysis model defaults
+DEFAULT_GEMINI_MODEL = DEFAULT_GEMINI_ANALYSIS_MODEL
+DEFAULT_GEMINI_THINKING_LEVEL = DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -34,6 +45,13 @@ class Settings:
     proxy_video_bitrate: str
     host: str
     port: int
+    gemini_thinking_level: str = DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL
+    gemini_segmentation_model: str = DEFAULT_GEMINI_SEGMENTATION_MODEL
+    gemini_segmentation_thinking_level: str = DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL
+    gemini_analysis_model: str = DEFAULT_GEMINI_ANALYSIS_MODEL
+    gemini_analysis_thinking_level: str = DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL
+    gemini_analysis_rpm_delay_sec: float = DEFAULT_GEMINI_ANALYSIS_RPM_DELAY_SEC
+    stage2_batch_size: int = DEFAULT_STAGE2_BATCH_SIZE
 
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.videos_dir, self.clips_dir, self.proxies_dir, self.playbooks_dir):
@@ -108,6 +126,34 @@ def get_settings() -> Settings:
     data_dir = _resolve_path(os.getenv("DATA_DIR", "data"), PROJECT_ROOT)
     cookies_raw = os.getenv("VEO_COOKIES_PATH", str(data_dir / "veo_cookies.json"))
     cookies_path = _resolve_path(cookies_raw, PROJECT_ROOT)
+
+    seg_model = (
+        os.getenv("GEMINI_SEGMENTATION_MODEL", DEFAULT_GEMINI_SEGMENTATION_MODEL).strip()
+        or DEFAULT_GEMINI_SEGMENTATION_MODEL
+    )
+    seg_thinking = (
+        os.getenv("GEMINI_SEGMENTATION_THINKING_LEVEL", DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL).strip().lower()
+        or DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL
+    )
+    ana_model = (
+        os.getenv("GEMINI_ANALYSIS_MODEL", "").strip()
+        or os.getenv("GEMINI_MODEL", "").strip()
+        or DEFAULT_GEMINI_ANALYSIS_MODEL
+    )
+    ana_thinking = (
+        os.getenv("GEMINI_ANALYSIS_THINKING_LEVEL", "").strip().lower()
+        or os.getenv("GEMINI_THINKING_LEVEL", "").strip().lower()
+        or DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL
+    )
+    try:
+        rpm_delay = max(0.0, float(os.getenv("GEMINI_ANALYSIS_RPM_DELAY_SEC", str(DEFAULT_GEMINI_ANALYSIS_RPM_DELAY_SEC))))
+    except ValueError:
+        rpm_delay = DEFAULT_GEMINI_ANALYSIS_RPM_DELAY_SEC
+    try:
+        batch_size = max(1, int(os.getenv("STAGE2_BATCH_SIZE", str(DEFAULT_STAGE2_BATCH_SIZE))))
+    except ValueError:
+        batch_size = DEFAULT_STAGE2_BATCH_SIZE
+
     s = Settings(
         project_root=PROJECT_ROOT,
         data_dir=data_dir,
@@ -121,7 +167,14 @@ def get_settings() -> Settings:
         veo_email=os.getenv("VEO_EMAIL", "").strip(),
         veo_password=os.getenv("VEO_PASSWORD", "").strip(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+        gemini_model=ana_model,
+        gemini_thinking_level=ana_thinking,
+        gemini_segmentation_model=seg_model,
+        gemini_segmentation_thinking_level=seg_thinking,
+        gemini_analysis_model=ana_model,
+        gemini_analysis_thinking_level=ana_thinking,
+        gemini_analysis_rpm_delay_sec=rpm_delay,
+        stage2_batch_size=batch_size,
         proxy_segment_seconds=int(os.getenv("PROXY_SEGMENT_SECONDS", "900")),
         proxy_overlap_seconds=int(os.getenv("PROXY_OVERLAP_SECONDS", "15")),
         proxy_height=int(os.getenv("PROXY_HEIGHT", "720")),

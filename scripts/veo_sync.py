@@ -831,6 +831,9 @@ def process_downloaded_game(
             plays = db.list_plays(game["id"])
             total_clips = len(plays)
             for idx, p in enumerate(plays, start=1):
+                clip_out = settings.clips_dir / f"game_{game['id']}" / f"play_{p['id']}.mp4"
+                if clip_out.is_file():
+                    continue
                 if tracker:
                     tracker.update(
                         stage="slicing",
@@ -838,7 +841,6 @@ def process_downloaded_game(
                         progress_pct=90 + int((idx / max(1, total_clips)) * 6),
                         message=f"Slicing play clip {idx} of {total_clips} via ffmpeg...",
                     )
-                clip_out = settings.clips_dir / f"game_{game['id']}" / f"play_{p['id']}.mp4"
                 slice_play_clip(video_path, p["start_sec"], p["end_sec"], clip_out, accurate=True)
                 db.update_play(p["id"], {"clip_path": str(clip_out)})
             if tracker:

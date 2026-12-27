@@ -35,7 +35,7 @@ def make_test_settings(tmp_path: Path, gemini_key: str = "") -> Settings:
         veo_email="",
         veo_password="",
         gemini_api_key=gemini_key,
-        gemini_model="gemini-2.5-flash",
+        gemini_model="models/gemini-3.8-flash",
         proxy_segment_seconds=900,
         proxy_overlap_seconds=15,
         proxy_height=720,
@@ -1039,6 +1039,307 @@ def test_legacy_sqlite_migration_and_retroactive_recalculate_dd(tmp_path: Path):
         # Play 5 after Kickoff automatically reset to 1st & 10
         assert plays[4]["calculated_down"] == 1 and plays[4]["calculated_distance"] == 10
         assert plays[4]["down"] == 1 and plays[4]["distance"] == 10
+
+
+def test_gemini_38_config_thinking_level_429_backoff_and_env_override(client, monkeypatch):
+    from backend.config import (
+        DEFAULT_GEMINI_ANALYSIS_MODEL,
+        DEFAULT_GEMINI_SEGMENTATION_MODEL,
+    )
+    from backend.gemini_analyzer import (
+        build_gemini_generation_config,
+        call_with_rate_limit_backoff,
+        resolve_two_stage_gemini_config,
+    )
+
+    c, _, settings = client
+
+    # 1. Default Stage 1 & Stage 2 models, thinking levels, and <= 5 RPM pacing
+    for env_key in (
+        "GEMINI_MODEL",
+        "GEMINI_THINKING_LEVEL",
+        "GEMINI_SEGMENTATION_MODEL",
+        "GEMINI_SEGMENTATION_THINKING_LEVEL",
+        "GEMINI_ANALYSIS_MODEL",
+        "GEMINI_ANALYSIS_THINKING_LEVEL",
+        "GEMINI_ANALYSIS_RPM_DELAY_SEC",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    assert DEFAULT_GEMINI_SEGMENTATION_MODEL == "models/gemini-3.5-flash-lite"
+    assert DEFAULT_GEMINI_ANALYSIS_MODEL == "models/gemini-3.8-flash"
+    h0 = c.get("/api/health").json()
+    assert h0["gemini_segmentation_model"] == "models/gemini-3.5-flash-lite"
+    assert h0["gemini_segmentation_thinking_level"] == "minimal"
+    assert h0["gemini_analysis_model"] == "models/gemini-3.8-flash"
+    assert h0["gemini_analysis_thinking_level"] == "medium"
+    assert h0["gemini_analysis_rpm_delay_sec"] == 13.0
+    assert h0["gemini_stage2_batch_size"] == 3
+
+    # 2. Gemini 3.x GenerateContentConfig removes ALL deprecated sampling params & uses thinking_level only
+    for lvl in ("minimal", "low", "medium"):
+        cfg = build_gemini_generation_config(lvl)
+        assert cfg.response_mime_type == "application/json"
+        assert cfg.temperature is None
+        assert cfg.top_p is None
+        assert cfg.top_k is None
+        assert cfg.frequency_penalty is None
+        assert cfg.presence_penalty is None
+        assert cfg.candidate_count is None
+        assert cfg.thinking_config is not None
+        assert cfg.thinking_config.thinking_budget is None
+        assert str(cfg.thinking_config.thinking_level).lower().endswith(lvl)
+
+    # 3. 429 rate-limit backoff retries transiently and recovers cleanly
+    sleeps: list[float] = []
+    retry_events: list[tuple[int, float]] = []
+    attempts = {"n": 0}
+
+    def flaky_call():
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+        return "ok-plays"
+
+    result = call_with_rate_limit_backoff(
+        flaky_call,
+        max_attempts=4,
+        base_delay_sec=4.0,
+        sleep_fn=sleeps.append,
+        on_retry=lambda att, _mx, w, _e: retry_events.append((att, w)),
+    )
+    assert result == "ok-plays"
+    assert sleeps == [4.0, 8.0]
+    assert retry_events == [(1, 4.0), (2, 8.0)]
+
+    # 4. Exhausted 429 error clearly suggests fallback to models/gemini-3.5-flash-lite
+    def always_429():
+        raise RuntimeError("429 RESOURCE_EXHAUSTED: rate limit reached")
+
+    with pytest.raises(RuntimeError) as exc_info:
+        call_with_rate_limit_backoff(always_429, max_attempts=2, base_delay_sec=2.0, sleep_fn=lambda _: None)
+    assert "429" in str(exc_info.value)
+    assert "models/gemini-3.5-flash-lite" in str(exc_info.value)
+
+    # 5. Live .env model, batch size, and pacing swap takes effect immediately
+    env_file = settings.data_dir.parent / ".env"
+    env_file.write_text(
+        "GEMINI_SEGMENTATION_MODEL=models/gemini-3.5-flash-lite\n"
+        "GEMINI_SEGMENTATION_THINKING_LEVEL=minimal\n"
+        "GEMINI_ANALYSIS_MODEL=models/gemini-3.5-flash-lite\n"
+        "GEMINI_ANALYSIS_THINKING_LEVEL=low\n"
+        "STAGE2_BATCH_SIZE=4\n"
+        "GEMINI_ANALYSIS_RPM_DELAY_SEC=14\n",
+        encoding="utf-8",
+    )
+    gcfg = resolve_two_stage_gemini_config(settings)
+    assert gcfg["segmentation_model"] == "models/gemini-3.5-flash-lite"
+    assert gcfg["segmentation_thinking_level"] == "minimal"
+    assert gcfg["analysis_model"] == "models/gemini-3.5-flash-lite"
+    assert gcfg["analysis_thinking_level"] == "low"
+    assert gcfg["stage2_batch_size"] == 4
+    assert gcfg["analysis_rpm_delay_sec"] == 14.0
+    h = c.get("/api/health").json()
+    assert h["gemini_analysis_model"] == "models/gemini-3.5-flash-lite"
+    assert h["gemini_analysis_thinking_level"] == "low"
+    assert h["gemini_stage2_batch_size"] == 4
+    assert h["gemini_analysis_rpm_delay_sec"] == 14.0
+
+
+def test_two_stage_batched_mini_reel_validation_retry_and_cleanup(tmp_path: Path, cached_demo_mp4: Path):
+    from backend.gemini_analyzer import PLAY_SEGMENTATION_PROMPT, analyze_clip_batch_with_gemini
+    from backend.pipeline_status import PipelineTracker
+
+    settings = make_test_settings(tmp_path, gemini_key="fake-test-key")
+    shutil.copy2(cached_demo_mp4, settings.videos_dir / "demo_westlake_oakridge.mp4")
+    app = create_app(settings=settings, seed_demo=True)
+
+    with TestClient(app):
+        db: Database = app.state.db
+        game_id = db.list_games()[0]["id"]
+
+        stage1_calls: list[dict] = []
+        batch_gen_calls: list[dict] = []
+        observed_reel_paths: list[Path] = []
+        pacing_sleeps: list[float] = []
+
+        def fake_stage1(seg, api_key, model_name, prompt=None, thinking_level=None, **_kw):
+            stage1_calls.append(
+                {
+                    "segment_path": seg.path,
+                    "model": model_name,
+                    "thinking_level": thinking_level,
+                    "prompt": prompt,
+                }
+            )
+            # 4 plays -> with STAGE2_BATCH_SIZE=3, produces Batch 1 (3 clips) + Batch 2 (1 clip)
+            return parse_gemini_plays_json(
+                json.dumps(
+                    {
+                        "plays": [
+                            {"start_sec": 2.0, "end_sec": 6.0, "confidence": 0.93},
+                            {"start_sec": 10.0, "end_sec": 14.0, "confidence": 0.91},
+                            {"start_sec": 18.0, "end_sec": 22.0, "confidence": 0.90},
+                            {"start_sec": 26.0, "end_sec": 30.0, "confidence": 0.89},
+                        ]
+                    }
+                ),
+                offset_sec=seg.start_offset_sec,
+            )
+
+        batch1_attempts = {"n": 0}
+        batch2_attempts = {"n": 0}
+
+        def fake_batch_generator(reel_path, manifest, model_name, api_key, prompt, playbook_files, thinking_level):
+            assert reel_path.is_file() and reel_path.stat().st_size > 0
+            observed_reel_paths.append(reel_path)
+            batch_gen_calls.append(
+                {
+                    "model": model_name,
+                    "thinking_level": thinking_level,
+                    "manifest": manifest,
+                    "prompt": prompt,
+                }
+            )
+            pids = [item["play_id"] for item in manifest]
+            # Verify prompt explicitly lists every play_id and its reel timestamp window + team context
+            assert "Westlake Varsity" in prompt
+            for item in manifest:
+                assert f"play_id={item['play_id']}" in prompt
+                assert f"{item['reel_start_sec']:.2f}s" in prompt
+
+            if len(pids) == 3:
+                batch1_attempts["n"] += 1
+                # Attempt 1 omits the 3rd play_id -> triggers automatic 1x batch retry!
+                if batch1_attempts["n"] == 1:
+                    return json.dumps(
+                        [
+                            {
+                                "play_id": pids[0],
+                                "quarter": "1",
+                                "phase": "Offense",
+                                "ai_down": 1,
+                                "ai_distance": 10,
+                                "ai_dd_confidence": "high",
+                                "play_type": "Run",
+                                "formation": "Shotgun",
+                                "direction": "Right",
+                                "result": "Gain",
+                                "yards_gained": 6,
+                                "jersey_number": "24",
+                                "notes": "Batch 1 Play A inside zone.",
+                                "confidence": 0.95,
+                            },
+                            {
+                                "play_id": pids[1],
+                                "quarter": "1",
+                                "phase": "Offense",
+                                "ai_down": 2,
+                                "ai_distance": 4,
+                                "ai_dd_confidence": "high",
+                                "play_type": "Pass",
+                                "formation": "Trips",
+                                "direction": "Left",
+                                "result": "Complete",
+                                "yards_gained": 14,
+                                "jersey_number": "11",
+                                "notes": "Batch 1 Play B quick slant.",
+                                "confidence": 0.94,
+                            },
+                        ]
+                    )
+                # Retry returns the missing 3rd play_id cleanly!
+                return json.dumps(
+                    [
+                        {
+                            "play_id": pids[2],
+                            "quarter": "1",
+                            "phase": "Offense",
+                            "ai_down": 1,
+                            "ai_distance": 10,
+                            "ai_dd_confidence": "high",
+                            "play_type": "Run",
+                            "formation": "Pistol",
+                            "direction": "Middle",
+                            "result": "Gain",
+                            "yards_gained": 5,
+                            "jersey_number": "24",
+                            "notes": "Batch 1 Play C recovered on retry.",
+                            "confidence": 0.92,
+                        }
+                    ]
+                )
+
+            # Batch 2 (1 play): returns empty array twice -> should retry once and then flag the play!
+            batch2_attempts["n"] += 1
+            return "[]"
+
+        def real_concat_batch_analyzer(batch_entries, **kwargs):
+            return analyze_clip_batch_with_gemini(
+                batch_entries,
+                generator=fake_batch_generator,
+                **kwargs,
+            )
+
+        tracker = PipelineTracker()
+        tracker.start("gemini_analysis", "Two-Stage Batched Test", game_id=game_id, stage="proxying")
+        job = db.create_analysis_job(game_id)
+
+        res = run_gemini_analysis_job(
+            db,
+            settings,
+            game_id,
+            job["id"],
+            replace_ai=True,
+            segment_analyzer=fake_stage1,
+            batch_analyzer=real_concat_batch_analyzer,
+            tracker=tracker,
+            sleep_fn=pacing_sleeps.append,
+        )
+
+        assert res["status"] == "completed"
+        assert res["plays_detected"] == 4
+        assert res["proxies_cleaned"] == 1
+        assert "models/gemini-3.5-flash-lite" in res["message"]
+        assert "models/gemini-3.8-flash" in res["message"]
+        assert "batch=3" in res["message"]
+        assert "1 play(s) flagged" in res["message"]
+
+        # Stage 1 checks
+        assert len(stage1_calls) == 1
+        assert stage1_calls[0]["model"] == "models/gemini-3.5-flash-lite"
+        assert stage1_calls[0]["thinking_level"] == "minimal"
+        assert stage1_calls[0]["prompt"] == PLAY_SEGMENTATION_PROMPT
+        assert not stage1_calls[0]["segment_path"].exists()
+
+        # Stage 2 batching + retry checks: Batch 1 called twice (initial + 1 retry), Batch 2 called twice (initial + 1 retry)
+        assert batch1_attempts["n"] == 2
+        assert batch2_attempts["n"] == 2
+        assert len(batch_gen_calls) == 4
+        assert all(c["model"] == "models/gemini-3.8-flash" for c in batch_gen_calls)
+        assert all(c["thinking_level"] == "medium" for c in batch_gen_calls)
+
+        # Every temporary batch mini-reel file was deleted after analysis
+        assert len(observed_reel_paths) == 4
+        for rp in observed_reel_paths:
+            assert not rp.exists()
+        assert list(settings.proxies_dir.rglob("*.mp4")) == []
+
+        # ~13s RPM pacing applied between each of the 4 Stage 2 calls (3 waits total)
+        assert len(pacing_sleeps) == 3
+        assert all(10.0 <= w <= 13.0 for w in pacing_sleeps)
+
+        # Verify all 3 Batch 1 plays mapped cleanly by play_id, and Batch 2 play was flagged!
+        ai_plays = [p for p in db.list_plays(game_id) if p["status"] == "ai_suggested"]
+        assert len(ai_plays) == 4
+        assert ai_plays[0]["notes"] == "Batch 1 Play A inside zone."
+        assert ai_plays[1]["notes"] == "Batch 1 Play B quick slant."
+        assert ai_plays[2]["notes"] == "Batch 1 Play C recovered on retry."
+        assert "Stage 2 AI incomplete" in ai_plays[3]["notes"]
+        assert ai_plays[3]["ai_confidence"] == 0.0
+        assert all(p["clip_path"] and Path(p["clip_path"]).is_file() for p in ai_plays)
+
+
+
 
 
 

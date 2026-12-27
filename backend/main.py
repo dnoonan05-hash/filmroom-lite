@@ -24,7 +24,11 @@ from backend.down_distance import (
     recompute_all_calculated_dd,
 )
 from backend.exporter import export_plays_csv, export_stats_csv
-from backend.gemini_analyzer import build_team_playbook_context, run_gemini_analysis_job
+from backend.gemini_analyzer import (
+    build_team_playbook_context,
+    resolve_active_gemini_config,
+    run_gemini_analysis_job,
+)
 from backend.pipeline_status import PipelineTracker
 from backend.seed import ensure_demo_seed
 from backend.stats import compute_coaching_stats
@@ -275,10 +279,20 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         stored = db.get_all_settings()
+        from backend.gemini_analyzer import resolve_two_stage_gemini_config
+
+        gcfg = resolve_two_stage_gemini_config(cfg)
         return {
             "status": "ok",
             "gemini_configured": bool(cfg.gemini_api_key),
-            "gemini_model": cfg.gemini_model,
+            "gemini_model": gcfg["analysis_model"],
+            "gemini_thinking_level": gcfg["analysis_thinking_level"],
+            "gemini_segmentation_model": gcfg["segmentation_model"],
+            "gemini_segmentation_thinking_level": gcfg["segmentation_thinking_level"],
+            "gemini_analysis_model": gcfg["analysis_model"],
+            "gemini_analysis_thinking_level": gcfg["analysis_thinking_level"],
+            "gemini_analysis_rpm_delay_sec": gcfg["analysis_rpm_delay_sec"],
+            "gemini_stage2_batch_size": gcfg["stage2_batch_size"],
             "proxy_spec": {
                 "height": cfg.proxy_height,
                 "fps": cfg.proxy_fps,
