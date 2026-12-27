@@ -615,4 +615,130 @@ def test_selective_veo_list_and_import_selected(client, monkeypatch):
     assert r_cached["already_imported_count"] == 2
 
 
+def test_veo_download_interception_ranking_and_debug_dump(tmp_path: Path, monkeypatch):
+    import scripts.veo_sync as veo_sync_mod
+
+    # 1. Verify payload MP4 extraction & ranking (prefers full download MP4 over highlights/thumbnails/m3u8)
+    sample_api_payload = {
+        "match": {
+            "thumbnail": "https://cdn.veo.co/thumbs/match1.jpg",
+            "stream_hls": "https://cdn.veo.co/hls/match1/master.m3u8",
+            "highlights": [
+                {"clip_url": "https://d123.cloudfront.net/clips/highlight_01.mp4?Signature=abc"}
+            ],
+            "videos": [
+                {
+                    "kind": "panoramic",
+                    "download_url": "https://d123.cloudfront.net/matches/full_panoramic.mp4?Signature=secret123",
+                }
+            ],
+        }
+    }
+    candidates = veo_sync_mod.extract_mp4_urls_from_payload(sample_api_payload)
+    assert len(candidates) == 2
+    best = veo_sync_mod.pick_best_mp4_url(candidates)
+    assert "full_panoramic.mp4" in best
+
+    # 2. End-to-end mocked Page test: confirms wait_until="domcontentloaded" and background JSON interception
+    class FakeLocator:
+        def __init__(self):
+            self.first = self
+
+        def count(self):
+            return 0
+
+        def nth(self, idx):
+            return self
+
+        def is_visible(self):
+            return False
+
+        def wait_for(self, **kwargs):
+            return None
+
+    class FakeResponse:
+        def __init__(self, url: str, status: int, headers: dict, body: dict):
+            self.url = url
+            self.status = status
+            self.headers = headers
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class FakePage:
+        def __init__(self, emit_video_json: bool = True):
+            self.url = "https://app.veo.co/matches/test-slug/"
+            self._handlers = {}
+            self.goto_calls = []
+            self.emit_video_json = emit_video_json
+
+        def on(self, event, fn):
+            self._handlers[event] = fn
+
+        def remove_listener(self, event, fn):
+            self._handlers.pop(event, None)
+
+        def goto(self, url, wait_until=None, timeout=None):
+            self.goto_calls.append((url, wait_until, timeout))
+            handler = self._handlers.get("response")
+            if handler:
+                body = sample_api_payload if self.emit_video_json else {"match": {"status": "ready"}}
+                handler(
+                    FakeResponse(
+                        "https://app.veo.co/api/app/matches/test-slug/videos/?token=supersecret",
+                        200,
+                        {"content-type": "application/json"},
+                        body,
+                    )
+                )
+
+        def locator(self, sel):
+            return FakeLocator()
+
+        def wait_for_timeout(self, ms):
+            return None
+
+        def title(self):
+            return "Westlake vs Oakridge | Veo"
+
+        def evaluate(self, script):
+            if "getBoundingClientRect" in script:
+                return ["Share | testid=share-btn", "More options | aria=More options"]
+            return []
+
+    match = veo_sync_mod.VeoMatchInfo(
+        external_id="veo:test-slug",
+        title="Westlake vs Oakridge",
+        match_url="https://app.veo.co/matches/test-slug/",
+    )
+
+    streamed = {}
+
+    def fake_stream(page, video_url, tmp_p, target_p):
+        streamed["url"] = video_url
+        target_p.write_bytes(b"fake-mp4-data")
+        return target_p
+
+    monkeypatch.setattr(veo_sync_mod, "_stream_download_url", fake_stream)
+
+    page_ok = FakePage(emit_video_json=True)
+    out = veo_sync_mod.download_veo_match_mp4(page_ok, match, tmp_path / "videos")
+    assert out.is_file()
+    assert page_ok.goto_calls[0][1] == "domcontentloaded"
+    assert "full_panoramic.mp4" in streamed["url"]
+
+    # 3. Fallback debug dump when no download button or MP4 URL is found (redacts query tokens!)
+    page_missing = FakePage(emit_video_json=False)
+    with pytest.raises(RuntimeError) as exc_info:
+        veo_sync_mod.download_veo_match_mp4(page_missing, match, tmp_path / "videos")
+    err_msg = str(exc_info.value)
+    assert "Debug dump:" in err_msg
+    assert "https://app.veo.co/matches/test-slug/" in err_msg
+    assert "Share | testid=share-btn" in err_msg
+    assert "More options | aria=More options" in err_msg
+    assert "supersecret" not in err_msg
+
+
+
 

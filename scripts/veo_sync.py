@@ -195,7 +195,8 @@ def login_with_credentials_and_save_cookies(
         context = browser.new_context()
         page = context.new_page()
         try:
-            page.goto(login_url, wait_until="networkidle", timeout=60000)
+            page.goto(login_url, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(1500)
 
             challenge = detect_login_challenge(page)
             if challenge:
@@ -228,12 +229,13 @@ def login_with_credentials_and_save_cookies(
             ).first
             submit_btn.click()
 
-            # Wait briefly for redirect or challenge screen
+            # Wait briefly for redirect or challenge screen without relying on networkidle
             page.wait_for_timeout(3500)
             try:
-                page.wait_for_load_state("networkidle", timeout=15000)
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
             except Exception:
                 pass
+            page.wait_for_timeout(1500)
 
             challenge = detect_login_challenge(page)
             if challenge:
@@ -254,8 +256,13 @@ def login_with_credentials_and_save_cookies(
 
 def discover_veo_matches(page: Any, club_url: str) -> list[VeoMatchInfo]:
     """Navigate to Veo recordings dashboard and extract match cards/links."""
-    page.goto(club_url, wait_until="networkidle", timeout=60000)
-    if "/login" in page.url.lower() or "auth" in page.url.lower():
+    page.goto(club_url, wait_until="domcontentloaded", timeout=60000)
+    try:
+        page.locator('a[href*="/matches/"]').first.wait_for(state="visible", timeout=15000)
+    except Exception:
+        page.wait_for_timeout(3000)
+
+    if "/login" in page.url.lower() or "auth." in page.url.lower():
         raise VeoAuthError(
             "Veo session expired or cookies invalid (redirected to login). "
             "Upload fresh veo_cookies.json in the web UI or sign in with .env credentials."
@@ -286,60 +293,377 @@ def discover_veo_matches(page: Any, club_url: str) -> list[VeoMatchInfo]:
     return extract_veo_matches_from_links(raw_items or [])
 
 
+_IGNORED_ASSET_EXTENSIONS = (
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".gif",
+    ".svg",
+    ".vtt",
+    ".srt",
+    ".css",
+    ".js",
+    ".woff",
+    ".woff2",
+    ".ico",
+)
+_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+", re.IGNORECASE)
+
+
+def _is_candidate_mp4_url(url: str, field_key: str = "") -> bool:
+    """Return True if a URL looks like a downloadable MP4 or Veo video download link."""
+    if not url or not url.startswith(("http://", "https://")):
+        return False
+    low = url.lower()
+    path_only = low.split("?", 1)[0]
+    if path_only.endswith(_IGNORED_ASSET_EXTENSIONS):
+        return False
+    if any(bad in path_only for bad in ("/thumbnail", "/poster", "/avatar", "/sprite", ".m3u8", ".mpd")):
+        return False
+    if ".mp4" in low:
+        return True
+    key_low = (field_key or "").lower()
+    if any(k in key_low for k in ("download", "mp4", "video_url", "videourl", "media_url")):
+        if any(host in low for host in ("veo.co", "veocdn", "cloudfront.net", "amazonaws.com", "storage.googleapis.com")):
+            return True
+    return False
+
+
+def score_veo_video_url(url: str, field_key: str = "") -> int:
+    """Rank candidate Veo MP4/download URLs so full-match downloads beat previews/clips."""
+    low = url.lower()
+    key_low = (field_key or "").lower()
+    score = 0
+    if ".mp4" in low:
+        score += 50
+    if "download" in key_low or "download" in low:
+        score += 40
+    if any(k in key_low or k in low for k in ("panoramic", "follow_cam", "follow-cam", "full", "standard", "1080", "720")):
+        score += 20
+    if any(k in key_low or k in low for k in ("highlight", "clip", "preview", "teaser", "thumb")):
+        score -= 35
+    if any(host in low for host in ("veocdn", "cloudfront.net", "amazonaws.com", "storage.googleapis.com", "veo.co")):
+        score += 10
+    return score
+
+
+def extract_mp4_urls_from_payload(payload: Any, parent_key: str = "") -> list[tuple[str, str]]:
+    """Recursively extract (url, field_key) pairs for candidate MP4/download URLs from JSON/text."""
+    found: list[tuple[str, str]] = []
+
+    def _walk(obj: Any, key: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                _walk(v, str(k))
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item, key)
+        elif isinstance(obj, str):
+            s = obj.strip()
+            if s.startswith(("http://", "https://")):
+                if _is_candidate_mp4_url(s, key):
+                    found.append((s, key))
+            elif "http" in s and (".mp4" in s.lower() or "download" in key.lower()):
+                for m in _URL_RE.findall(s):
+                    if _is_candidate_mp4_url(m, key):
+                        found.append((m, key))
+
+    _walk(payload, parent_key)
+    return found
+
+
+def pick_best_mp4_url(candidates: list[tuple[str, str]]) -> str:
+    """Deduplicate and pick the highest-ranked downloadable MP4 URL."""
+    best_by_url: dict[str, int] = {}
+    for url, key in candidates:
+        sc = score_veo_video_url(url, key)
+        if url not in best_by_url or sc > best_by_url[url]:
+            best_by_url[url] = sc
+    if not best_by_url:
+        return ""
+    return max(best_by_url.items(), key=lambda kv: kv[1])[0]
+
+
+def _redact_url_for_debug(url: str) -> str:
+    """Strip query parameters from URLs before logging in debug dumps so signed tokens never leak."""
+    return url.split("?", 1)[0]
+
+
+def collect_page_debug_summary(
+    page: Any,
+    intercepted_api_urls: list[str] | None = None,
+    candidate_urls: list[tuple[str, str]] | None = None,
+) -> str:
+    """Collect URL, page title, and visible button/menu/link labels for troubleshooting Veo DOM changes."""
+    current_url = ""
+    title = ""
+    labels: list[str] = []
+    try:
+        current_url = str(page.url or "")
+    except Exception:
+        pass
+    try:
+        title = str(page.title() or "")
+    except Exception:
+        pass
+    try:
+        labels = page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll(
+                    'button, a, [role="button"], [role="menuitem"], [data-testid]'
+                ));
+                const seen = new Set();
+                const out = [];
+                for (const el of els) {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width === 0 && rect.height === 0) continue;
+                    const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                    const aria = (el.getAttribute('aria-label') || '').trim();
+                    const testid = (el.getAttribute('data-testid') || '').trim();
+                    const label = [txt, aria && aria !== txt ? `aria=${aria}` : '', testid ? `testid=${testid}` : '']
+                        .filter(Boolean)
+                        .join(' | ');
+                    if (!label || seen.has(label)) continue;
+                    seen.add(label);
+                    out.push(label.slice(0, 80));
+                    if (out.length >= 25) break;
+                }
+                return out;
+            }"""
+        ) or []
+    except Exception:
+        labels = []
+
+    api_sample = [_redact_url_for_debug(u) for u in (intercepted_api_urls or [])[:8]]
+    cand_sample = [_redact_url_for_debug(u) for u, _ in (candidate_urls or [])[:5]]
+    parts = [
+        f"url={current_url}",
+        f"title={title!r}",
+        f"buttons_and_menus={labels}",
+        f"intercepted_api_count={len(intercepted_api_urls or [])}",
+    ]
+    if api_sample:
+        parts.append(f"api_sample={api_sample}")
+    if cand_sample:
+        parts.append(f"mp4_candidates={cand_sample}")
+    return "; ".join(parts)
+
+
+def _stream_download_url(page: Any, video_url: str, tmp_path: Path, target_path: Path) -> Path:
+    """Stream a large Veo MP4 directly to disk with low memory usage using browser cookies."""
+    import httpx
+
+    cookies_dict: dict[str, str] = {}
+    try:
+        for c in page.context.cookies([video_url]):
+            cookies_dict[c["name"]] = c["value"]
+    except Exception:
+        pass
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Referer": "https://app.veo.co/",
+    }
+    try:
+        with httpx.stream(
+            "GET",
+            video_url,
+            cookies=cookies_dict or None,
+            headers=headers,
+            follow_redirects=True,
+            timeout=httpx.Timeout(300.0, connect=30.0),
+        ) as resp:
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            with tmp_path.open("wb") as out:
+                for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
+                    if chunk:
+                        out.write(chunk)
+        if tmp_path.stat().st_size == 0:
+            raise RuntimeError("Downloaded empty file")
+        tmp_path.replace(target_path)
+        return target_path
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+
+    # Fallback via Playwright context request API
+    resp = page.context.request.get(video_url, timeout=300000)
+    if not resp.ok:
+        raise RuntimeError(f"Failed downloading Veo MP4 ({resp.status}): {_redact_url_for_debug(video_url)}")
+    tmp_path.write_bytes(resp.body())
+    tmp_path.replace(target_path)
+    return target_path
+
+
+def _try_click_download_trigger(page: Any, selectors: list[str], tmp_path: Path, target_path: Path) -> Path | None:
+    """Try clicking visible download buttons/menu items and capture a Playwright download event."""
+    for sel in selectors:
+        try:
+            loc = page.locator(sel)
+            count = min(loc.count(), 3)
+            for idx in range(count):
+                item = loc.nth(idx)
+                if not item.is_visible():
+                    continue
+                try:
+                    with page.expect_download(timeout=20000) as dl_info:
+                        item.click(timeout=5000)
+                    dl = dl_info.value
+                    dl.save_as(str(tmp_path))
+                    tmp_path.replace(target_path)
+                    return target_path
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    # Clicking may have opened a download modal/sub-menu or fired a JSON download API call
+                    page.wait_for_timeout(1000)
+        except Exception:
+            continue
+    return None
+
+
 def download_veo_match_mp4(page: Any, match: VeoMatchInfo, videos_dir: Path) -> Path:
-    """Open a Veo match page and download its MP4 video via Playwright."""
+    """Open a Veo match page, intercept background video/API URLs or click Download menu, and save MP4."""
     videos_dir.mkdir(parents=True, exist_ok=True)
     target_path = videos_dir / f"{sanitize_filename(match.external_id.replace('veo:', ''))}_{sanitize_filename(match.title)}.mp4"
     tmp_path = target_path.with_suffix(".mp4.part")
 
-    page.goto(match.match_url, wait_until="networkidle", timeout=60000)
+    mp4_candidates: list[tuple[str, str]] = []
+    intercepted_api_urls: list[str] = []
 
-    # Try locating a direct Download button / menu item on Veo match page
-    download_selectors = [
-        'a[download][href*=".mp4"]',
-        'button:has-text("Download")',
-        'a:has-text("Download")',
-        '[data-testid*="download" i]',
-    ]
-    trigger = None
-    for sel in download_selectors:
-        loc = page.locator(sel).first
-        if loc.count() > 0:
-            trigger = loc
-            break
-
-    if trigger is not None:
+    def _on_response(response: Any) -> None:
         try:
-            with page.expect_download(timeout=180000) as dl_info:
-                trigger.click()
-            dl = dl_info.value
-            dl.save_as(str(tmp_path))
-            tmp_path.replace(target_path)
-            return target_path
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
+            url = str(response.url or "")
+            status = int(response.status or 0)
+            if status < 200 or status >= 400:
+                return
+            ct = str(response.headers.get("content-type", "") or "").lower()
 
-    # Fallback: check for a direct <video src> or <source src> MP4 URL and download via browser cookies
-    video_url = page.evaluate(
-        """() => {
-            const v = document.querySelector('video');
-            if (v && v.src && v.src.startsWith('http')) return v.src;
-            const s = document.querySelector('video source[src]');
-            return s ? s.src : '';
-        }"""
-    )
-    if not video_url:
+            if "video/mp4" in ct or ("octet-stream" in ct and ".mp4" in url.lower()):
+                mp4_candidates.append((url, "network_video_mp4"))
+                return
+
+            if _is_candidate_mp4_url(url, "network_url"):
+                mp4_candidates.append((url, "network_url"))
+
+            if "json" in ct or ("veo.co" in url.lower() and "/api/" in url.lower()):
+                intercepted_api_urls.append(url)
+                if "json" in ct:
+                    try:
+                        data = response.json()
+                        mp4_candidates.extend(extract_mp4_urls_from_payload(data))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    page.on("response", _on_response)
+    try:
+        # Use domcontentloaded because Veo continuously streams video/analytics and times out on networkidle
+        page.goto(match.match_url, wait_until="domcontentloaded", timeout=60000)
+        try:
+            page.locator('video, button, [role="button"], a[download]').first.wait_for(
+                state="visible", timeout=15000
+            )
+        except Exception:
+            pass
+        # Allow background match/video JSON requests to settle
+        page.wait_for_timeout(3500)
+
+        if "/login" in page.url.lower() or "auth." in page.url.lower():
+            raise VeoAuthError(
+                "Veo session expired while opening match page (redirected to login). "
+                "Refresh veo_cookies.json or configure VEO_EMAIL / VEO_PASSWORD in .env."
+            )
+
+        # 1. Try direct visible Download buttons / links first
+        direct_download_selectors = [
+            'a[download][href*=".mp4"]',
+            'a[download]',
+            '[data-testid*="download" i]',
+            'button[aria-label*="download" i]',
+            'a[aria-label*="download" i]',
+            'button:has-text("Download")',
+            'a:has-text("Download")',
+            '[role="menuitem"]:has-text("Download")',
+        ]
+        downloaded = _try_click_download_trigger(page, direct_download_selectors, tmp_path, target_path)
+        if downloaded is not None:
+            return downloaded
+
+        # 2. Try expanding Download / Share / "..." overflow menu buttons to reveal Download item
+        menu_selectors = [
+            'button[aria-label*="more" i]',
+            'button[aria-label*="menu" i]',
+            'button[aria-label*="options" i]',
+            'button[aria-label*="share" i]',
+            '[data-testid*="more" i]',
+            '[data-testid*="menu" i]',
+            '[data-testid*="share" i]',
+            'button:has-text("Share")',
+            'button:has-text("...")',
+            'button:has-text("⋯")',
+            'button:has-text("⋮")',
+        ]
+        for msel in menu_selectors:
+            try:
+                loc = page.locator(msel)
+                if loc.count() == 0:
+                    continue
+                btn = loc.first
+                if not btn.is_visible():
+                    continue
+                btn.click(timeout=5000)
+                page.wait_for_timeout(900)
+                downloaded = _try_click_download_trigger(page, direct_download_selectors, tmp_path, target_path)
+                if downloaded is not None:
+                    return downloaded
+            except Exception:
+                continue
+
+        # 3. Also check DOM <video src> / <source src> (ignoring blob: URLs)
+        try:
+            dom_urls = page.evaluate(
+                """() => {
+                    const out = [];
+                    document.querySelectorAll('video').forEach(v => {
+                        if (v.src && v.src.startsWith('http')) out.push(v.src);
+                        if (v.currentSrc && v.currentSrc.startsWith('http')) out.push(v.currentSrc);
+                    });
+                    document.querySelectorAll('video source[src], a[href*=".mp4"]').forEach(el => {
+                        const u = el.getAttribute('src') || el.getAttribute('href') || '';
+                        if (u.startsWith('http')) out.push(u);
+                    });
+                    return out;
+                }"""
+            ) or []
+            for u in dom_urls:
+                if _is_candidate_mp4_url(u, "dom_video"):
+                    mp4_candidates.append((u, "dom_video"))
+        except Exception:
+            pass
+
+        # 4. Pick best intercepted API/CDN signed MP4 URL and stream-download it
+        best_url = pick_best_mp4_url(mp4_candidates)
+        if best_url:
+            return _stream_download_url(page, best_url, tmp_path, target_path)
+
+        # 5. Fallback debug dump so exact Veo UI labels & intercepted endpoints are visible
+        debug_info = collect_page_debug_summary(
+            page,
+            intercepted_api_urls=intercepted_api_urls,
+            candidate_urls=mp4_candidates,
+        )
+        print(f"[veo_sync] Download debug dump: {debug_info}", file=sys.stderr)
         raise RuntimeError(
             f"Could not locate a downloadable MP4 link on Veo page {match.match_url}. "
-            "Veo UI selectors may require opening the match download menu."
+            f"Debug dump: {debug_info}"
         )
-
-    resp = page.context.request.get(video_url, timeout=300000)
-    if not resp.ok:
-        raise RuntimeError(f"Failed downloading Veo MP4 ({resp.status}): {video_url}")
-    tmp_path.write_bytes(resp.body())
-    tmp_path.replace(target_path)
-    return target_path
+    finally:
+        try:
+            page.remove_listener("response", _on_response)
+        except Exception:
+            pass
 
 
 def process_downloaded_game(
