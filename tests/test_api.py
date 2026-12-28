@@ -2354,6 +2354,233 @@ def test_stage2_unit_jersey_colors_and_visual_dd_guardrails(tmp_path: Path, cach
         assert all_plays[2]["down"] == 3 and all_plays[2]["distance"] == 2
 
 
+def test_agentic_video_processing_toggle_trial_cap_and_token_logging(
+    tmp_path: Path, cached_demo_mp4: Path, monkeypatch, caplog
+):
+    import json as _json
+    import logging
+    import types as _types
+    from backend.config import DEFAULT_MAX_TRIAL_SECONDS, DEFAULT_VIDEO_PROCESSING_MODE
+    from backend.gemini_analyzer import (
+        SegmentationResponseSchema,
+        analyze_clip_batch_with_gemini,
+        build_interactions_request_kwargs,
+        build_interactions_video_input,
+        normalize_video_processing_mode,
+        run_gemini_analysis_job,
+        segment_video_with_gemini,
+    )
+    from backend.pipeline_status import PipelineTracker
+    from backend.video import ProxySegment, create_proxy_segments, probe_video
+
+    # 1. Defaults & safe normalization
+    assert DEFAULT_VIDEO_PROCESSING_MODE == "static"
+    assert DEFAULT_MAX_TRIAL_SECONDS == 0
+    assert normalize_video_processing_mode(None) == "static"
+    assert normalize_video_processing_mode("bogus") == "static"
+    assert normalize_video_processing_mode("AGENTIC") == "agentic"
+    assert normalize_video_processing_mode("Auto") == "auto"
+
+    # 2. Exact video input shape (no content_layers) & Gemini 3.x request kwargs (no deprecated sampling params)
+    v_in = build_interactions_video_input(
+        uri="https://generativelanguage.googleapis.com/v1beta/files/abc123",
+        mime_type="video/mp4",
+        processing_mode="agentic",
+    )
+    assert v_in == {
+        "type": "video",
+        "uri": "https://generativelanguage.googleapis.com/v1beta/files/abc123",
+        "mime_type": "video/mp4",
+        "processing": "agentic",
+    }
+    assert "content_layers" not in v_in
+
+    req = build_interactions_request_kwargs(
+        "models/gemini-3.8-flash",
+        [v_in, {"type": "text", "text": "Detect plays"}],
+        thinking_level="medium",
+        response_schema=SegmentationResponseSchema,
+        timeout_sec=90,
+    )
+    assert req["model"] == "gemini-3.8-flash"
+    assert req["generation_config"]["thinking_level"] == "medium"
+    assert "thinking_budget" not in req["generation_config"]
+    for forbidden in ("temperature", "top_p", "top_k", "frequency_penalty", "presence_penalty", "candidate_count"):
+        assert forbidden not in req
+        assert forbidden not in req["generation_config"]
+    assert req["response_format"]["mime_type"] == "application/json"
+
+    # 3. Route Stage 1 & Stage 2 through client.interactions.create in agentic/auto mode and log total_tokens
+    recorded_calls: list[dict] = []
+    deleted_remotes: list[str] = []
+
+    class _FakeUsage:
+        def __init__(self, total, inp, out, thought):
+            self.total_tokens = total
+            self.total_input_tokens = inp
+            self.total_output_tokens = out
+            self.total_thought_tokens = thought
+
+    class _FakeInteraction:
+        def __init__(self, text, total_tokens):
+            self.output_text = text
+            self.usage = _FakeUsage(total_tokens, total_tokens - 50, 40, 10)
+
+    class _FakeInteractionsClient:
+        def create(self, **kwargs):
+            recorded_calls.append(kwargs)
+            if len(recorded_calls) == 1:
+                return _FakeInteraction(_json.dumps({"plays": [{"start_sec": 3.0, "end_sec": 9.0, "confidence": 0.9}]}), 4200)
+            return _FakeInteraction(
+                _json.dumps([{
+                    "play_id": 101, "quarter": "1", "jersey_check": "White jerseys on center QB",
+                    "phase": "Offense", "ai_down": None, "ai_distance": None, "ai_dd_confidence": "none",
+                    "down": None, "distance": None, "hash": "M", "field_zone": "Own Half",
+                    "visual_check": "OL pass set QB drops throws slant", "play_type": "Pass",
+                    "formation": "Shotgun", "formation_source": "generic", "concept": "", "concept_source": "generic",
+                    "direction": "Right", "result": "Complete", "yards_gained": 8, "jersey_number": "12",
+                    "notes": "Quick slant completion", "confidence": 0.9, "is_dead_ball": False,
+                }]),
+                6800,
+            )
+
+    class _FakeGenaiClient:
+        def __init__(self, api_key, http_options=None):
+            self.interactions = _FakeInteractionsClient()
+            self.models = None
+
+    import google.genai as _genai
+    monkeypatch.setattr(_genai, "Client", _FakeGenaiClient)
+
+    seg = ProxySegment(
+        index=0,
+        path=cached_demo_mp4,
+        start_offset_sec=0.0,
+        end_offset_sec=20.0,
+        size_bytes=cached_demo_mp4.stat().st_size,
+    )
+    s1_usage: dict = {}
+    with caplog.at_level(logging.INFO, logger="backend.gemini_analyzer"):
+        s1_plays = segment_video_with_gemini(
+            seg,
+            api_key="fake-key",
+            model_name="models/gemini-3.8-flash",
+            thinking_level="medium",
+            video_processing_mode="agentic",
+            uploader=lambda p, **kw: {"name": "files/seg0", "uri": "https://files.local/seg0"},
+            waiter=lambda n, **kw: {"name": n, "uri": "https://files.local/seg0", "state": "ACTIVE"},
+            remote_deleter=lambda n, **kw: deleted_remotes.append(n),
+            usage_out=s1_usage,
+        )
+    assert len(s1_plays) == 1
+    assert s1_usage["total_tokens"] == 4200
+    assert recorded_calls[0]["input"][0] == {
+        "type": "video",
+        "uri": "https://files.local/seg0",
+        "mime_type": "video/mp4",
+        "processing": "agentic",
+    }
+    assert "content_layers" not in recorded_calls[0]["input"][0]
+    assert "files/seg0" in deleted_remotes
+    assert "total_tokens=4200" in caplog.text
+
+    s2_usage: dict = {}
+    with caplog.at_level(logging.INFO, logger="backend.gemini_analyzer"):
+        mapped, missing = analyze_clip_batch_with_gemini(
+            [({"id": 101, "start_sec": 1.0, "end_sec": 7.0}, cached_demo_mp4)],
+            api_key="fake-key",
+            model_name="models/gemini-3.8-flash",
+            temp_dir=tmp_path,
+            batch_index=1,
+            thinking_level="high",
+            video_processing_mode="auto",
+            uploader=lambda p, **kw: {"name": "files/batch1", "uri": "https://files.local/batch1"},
+            waiter=lambda n, **kw: {"name": n, "uri": "https://files.local/batch1", "state": "ACTIVE"},
+            remote_deleter=lambda n, **kw: deleted_remotes.append(n),
+            usage_out=s2_usage,
+        )
+    assert not missing and mapped[101]["play_type"] == "Pass"
+    assert s2_usage["total_tokens"] == 6800
+    assert recorded_calls[1]["input"][0]["processing"] == "auto"
+    assert recorded_calls[1]["input"][0]["uri"] == "https://files.local/batch1"
+    assert "content_layers" not in recorded_calls[1]["input"][0]
+    assert "files/batch1" in deleted_remotes
+    assert "total_tokens=6800" in caplog.text
+
+    # 4. MAX_TRIAL_SECONDS caps create_proxy_segments strictly to first N seconds
+    full_meta = probe_video(cached_demo_mp4)
+    trial_cap = max(5.0, min(10.0, full_meta.duration_sec / 2.0))
+    trial_segs = create_proxy_segments(
+        source_video=cached_demo_mp4,
+        output_dir=tmp_path / "trial_proxies",
+        segment_seconds=5,
+        overlap_seconds=1,
+        height=360,
+        fps=2,
+        video_bitrate="300k",
+        max_duration_sec=trial_cap,
+    )
+    assert trial_segs
+    assert max(s.end_offset_sec for s in trial_segs) <= trial_cap + 0.05
+
+    # 5. End-to-end job aggregates Stage 1 + Stage 2 total_tokens and isolates trial proxy cache dir
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    db = Database(settings.db_path)
+    g = db.create_game(title="AB Trial Game", video_path=str(cached_demo_mp4), duration_sec=full_meta.duration_sec)
+    seen_modes: list[str] = []
+
+    def s1_stub(segment, api_key, model_name, video_processing_mode="static", usage_out=None, **_kw):
+        seen_modes.append(f"s1:{video_processing_mode}")
+        if usage_out is not None:
+            usage_out["total_tokens"] = 1500
+        return [{"start_sec": 1.0, "end_sec": 6.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9}]
+
+    def s2_stub(entries, video_processing_mode="static", usage_out=None, **_kw):
+        seen_modes.append(f"s2:{video_processing_mode}")
+        if usage_out is not None:
+            usage_out["total_tokens"] = 2500
+        p, _ = entries[0]
+        return ({p["id"]: {"play_id": p["id"], "phase": "Offense", "play_type": "Run", "formation": "Shotgun", "hash": "M", "direction": "Left", "result": "Gain", "yards_gained": 4, "notes": "Inside zone", "ai_confidence": 0.9, "stage2_status": "done"}}, [])
+
+    job = db.create_analysis_job(g["id"])
+    res = run_gemini_analysis_job(
+        db,
+        settings,
+        g["id"],
+        job["id"],
+        segment_seconds=10,
+        video_processing_mode="agentic",
+        max_trial_seconds=int(trial_cap),
+        segment_analyzer=s1_stub,
+        batch_analyzer=s2_stub,
+        tracker=PipelineTracker(),
+        sleep_fn=lambda _: None,
+    )
+    assert res["status"] == "completed"
+    assert "s1:agentic" in seen_modes and "s2:agentic" in seen_modes
+    assert "processing=agentic" in res["message"]
+    assert "total_tokens=4000" in res["message"]
+    assert f"trial={int(trial_cap)}s" in res["message"]
+
+    # 6. API health / settings / analyze endpoint validation and persistence
+    app = create_app(settings=settings, seed_demo=False)
+    with TestClient(app) as c:
+        h = c.get("/api/health").json()
+        assert h["video_processing_mode"] == "static"
+        assert h["max_trial_seconds"] == 0
+
+        assert c.post("/api/settings", json={"video_processing_mode": "invalid"}).status_code == 400
+        saved = c.post("/api/settings", json={"video_processing_mode": "agentic", "max_trial_seconds": 600})
+        assert saved.status_code == 200
+        assert saved.json()["video_processing_mode"] == "agentic"
+        assert saved.json()["max_trial_seconds"] == 600
+        assert c.post(f"/api/games/{g['id']}/analyze?video_processing_mode=bad").status_code == 400
+
+        # Reset temp .env value cleanly so subsequent tests see default
+        c.post("/api/settings", json={"video_processing_mode": "static", "max_trial_seconds": 0})
+
+
+
 
 
 

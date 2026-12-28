@@ -243,6 +243,7 @@ def create_proxy_segments(
     video_bitrate: str = "900k",
     progress_cb: Any = None,
     reuse_existing: bool = True,
+    max_duration_sec: float | None = None,
 ) -> list[ProxySegment]:
     """Create lightweight 720p/5fps (~900kbps) proxy segments for Gemini Files API, reusing valid cached segments on disk."""
     ensure_ffmpeg_installed()
@@ -250,8 +251,9 @@ def create_proxy_segments(
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    cap_sec = float(max_duration_sec) if (max_duration_sec is not None and float(max_duration_sec) > 0) else None
     src_stat = src.stat()
-    expected_meta = {
+    expected_meta: dict[str, Any] = {
         "source_path": str(src.resolve()),
         "source_size": int(src_stat.st_size),
         "source_mtime_ns": int(src_stat.st_mtime_ns),
@@ -261,6 +263,8 @@ def create_proxy_segments(
         "fps": int(fps),
         "video_bitrate": str(video_bitrate),
     }
+    if cap_sec is not None:
+        expected_meta["max_duration_sec"] = round(cap_sec, 2)
     meta_path = out_dir / ".proxy_meta.json"
     cache_valid = False
     if reuse_existing and meta_path.is_file():
@@ -275,7 +279,8 @@ def create_proxy_segments(
         meta_path.write_text(json.dumps(expected_meta), encoding="utf-8")
 
     meta = probe_video(src)
-    windows = compute_segment_windows(meta.duration_sec, segment_seconds, overlap_seconds)
+    effective_duration = min(meta.duration_sec, cap_sec) if cap_sec is not None else meta.duration_sec
+    windows = compute_segment_windows(effective_duration, segment_seconds, overlap_seconds)
     total_windows = len(windows)
     segments: list[ProxySegment] = []
 

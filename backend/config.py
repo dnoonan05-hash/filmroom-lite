@@ -17,6 +17,9 @@ DEFAULT_GEMINI_ANALYSIS_MODEL = "models/gemini-3.8-flash"
 DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL = "high"
 DEFAULT_GEMINI_ANALYSIS_RPM_DELAY_SEC = 13.0
 DEFAULT_STAGE2_BATCH_SIZE = 3
+DEFAULT_VIDEO_PROCESSING_MODE = "static"
+VALID_VIDEO_PROCESSING_MODES = {"static", "agentic", "auto"}
+DEFAULT_MAX_TRIAL_SECONDS = 0
 
 # Backwards-compatible aliases pointing to Stage 2 analysis model defaults
 DEFAULT_GEMINI_MODEL = DEFAULT_GEMINI_ANALYSIS_MODEL
@@ -52,6 +55,8 @@ class Settings:
     gemini_analysis_thinking_level: str = DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL
     gemini_analysis_rpm_delay_sec: float = DEFAULT_GEMINI_ANALYSIS_RPM_DELAY_SEC
     stage2_batch_size: int = DEFAULT_STAGE2_BATCH_SIZE
+    video_processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE
+    max_trial_seconds: int = DEFAULT_MAX_TRIAL_SECONDS
 
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.videos_dir, self.clips_dir, self.proxies_dir, self.playbooks_dir):
@@ -153,6 +158,13 @@ def get_settings() -> Settings:
         batch_size = max(1, int(os.getenv("STAGE2_BATCH_SIZE", str(DEFAULT_STAGE2_BATCH_SIZE))))
     except ValueError:
         batch_size = DEFAULT_STAGE2_BATCH_SIZE
+    vproc_mode = os.getenv("VIDEO_PROCESSING_MODE", DEFAULT_VIDEO_PROCESSING_MODE).strip().lower()
+    if vproc_mode not in VALID_VIDEO_PROCESSING_MODES:
+        vproc_mode = DEFAULT_VIDEO_PROCESSING_MODE
+    try:
+        max_trial_sec = max(0, int(os.getenv("MAX_TRIAL_SECONDS", str(DEFAULT_MAX_TRIAL_SECONDS))))
+    except ValueError:
+        max_trial_sec = DEFAULT_MAX_TRIAL_SECONDS
 
     s = Settings(
         project_root=PROJECT_ROOT,
@@ -175,6 +187,8 @@ def get_settings() -> Settings:
         gemini_analysis_thinking_level=ana_thinking,
         gemini_analysis_rpm_delay_sec=rpm_delay,
         stage2_batch_size=batch_size,
+        video_processing_mode=vproc_mode,
+        max_trial_seconds=max_trial_sec,
         proxy_segment_seconds=int(os.getenv("PROXY_SEGMENT_SECONDS", "120")),
         proxy_overlap_seconds=int(os.getenv("PROXY_OVERLAP_SECONDS", "15")),
         proxy_height=int(os.getenv("PROXY_HEIGHT", "720")),

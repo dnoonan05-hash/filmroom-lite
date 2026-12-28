@@ -1748,7 +1748,22 @@
     const anaLvl = h.gemini_analysis_thinking_level || h.gemini_thinking_level || "high";
     const rpmDelay = h.gemini_analysis_rpm_delay_sec ?? 13;
     const batchSize = h.gemini_stage2_batch_size ?? 3;
-    const stageSummary = `Stage 1 (Play Segmentation): <code>${escapeHtml(segModel)}</code> (thinking: ${escapeHtml(segLvl)}) on <strong>${p.height}p @ ${p.fps}fps</strong> ${Math.round(p.segment_seconds / 60)}-min proxies &rarr; ffmpeg clip slicing.<br/>Stage 2 (Batched Clip Analysis): <code>${escapeHtml(anaModel)}</code> (thinking: ${escapeHtml(anaLvl)}, batches of ${batchSize}, ${rpmDelay}s pacing &le;5 RPM) on concatenated play mini-reels.`;
+    const vprocMode = h.video_processing_mode || "static";
+    const maxTrialSec = Number(h.max_trial_seconds || 0);
+    const trialBadge = maxTrialSec > 0 ? ` &middot; <strong>Trial cap: ${maxTrialSec}s</strong>` : "";
+    const modeNote = vprocMode === "static"
+      ? `<code>static</code> (generate_content)`
+      : `<code>${escapeHtml(vprocMode)}</code> (Interactions API)`;
+    const modeSel = $("selVideoProcessingMode");
+    if (modeSel && modeSel.dataset.userEdited !== "1") modeSel.value = vprocMode;
+    const trialSel = $("selMaxTrialSeconds");
+    if (trialSel && trialSel.dataset.userEdited !== "1") {
+      const targetTrial = String(maxTrialSec);
+      if (Array.from(trialSel.options).some((o) => o.value === targetTrial)) {
+        trialSel.value = targetTrial;
+      }
+    }
+    const stageSummary = `Stage 1 (Play Segmentation): <code>${escapeHtml(segModel)}</code> (thinking: ${escapeHtml(segLvl)}) on <strong>${p.height}p @ ${p.fps}fps</strong> ${Math.round(p.segment_seconds / 60)}-min proxies &rarr; ffmpeg clip slicing.<br/>Stage 2 (Batched Clip Analysis): <code>${escapeHtml(anaModel)}</code> (thinking: ${escapeHtml(anaLvl)}, batches of ${batchSize}, ${rpmDelay}s pacing &le;5 RPM) on concatenated play mini-reels.<br/>Video processing: ${modeNote}${trialBadge}`;
     $("geminiStatusBox").innerHTML = h.gemini_configured
       ? `<strong style="color:var(--emerald)">Gemini API Ready (Two-Stage Pipeline)</strong><br/>${stageSummary}`
       : `<strong style="color:var(--amber)">GEMINI_API_KEY not set in .env</strong><br/>Copy <code>.env.example</code> to <code>.env</code> and add <code>GEMINI_API_KEY</code> to enable AI play detection.<br/>${stageSummary}`;
@@ -2259,8 +2274,11 @@
   async function resumeStage2Analysis() {
     if (!state.activeGameId) return;
     try {
-      const job = await api(`/api/games/${state.activeGameId}/resume-stage2`, { method: "POST" });
-      showToast(`Resuming Stage 2 on ${job.unanalyzed_count || "unanalyzed"} clip(s)...`);
+      const modeSel = $("selVideoProcessingMode");
+      const modeVal = modeSel && modeSel.value ? modeSel.value : "";
+      const modeQs = modeVal ? `?video_processing_mode=${encodeURIComponent(modeVal)}` : "";
+      const job = await api(`/api/games/${state.activeGameId}/resume-stage2${modeQs}`, { method: "POST" });
+      showToast(`Resuming Stage 2 on ${job.unanalyzed_count || "unanalyzed"} clip(s)${modeVal ? ` (${modeVal})` : ""}...`);
       state.wasPipelineActive = true;
       updateAnalysisBanner(job);
       startPipelinePolling();
@@ -2305,13 +2323,18 @@
         showToast("Retrying Veo auto-sync...");
         startVeoSyncPolling();
       } else if (rp.action === "resume_stage2" && rp.game_id) {
-        const job = await api(`/api/games/${rp.game_id}/resume-stage2`, { method: "POST" });
+        const modeQs = rp.video_processing_mode ? `?video_processing_mode=${encodeURIComponent(rp.video_processing_mode)}` : "";
+        const job = await api(`/api/games/${rp.game_id}/resume-stage2${modeQs}`, { method: "POST" });
         updateAnalysisBanner(job);
         showToast("Retrying Resume Stage 2...");
         startJobPolling();
       } else if (rp.action === "gemini_analysis" && rp.game_id) {
-        const segQs = rp.segment_seconds ? `&segment_seconds=${encodeURIComponent(rp.segment_seconds)}` : "";
-        const job = await api(`/api/games/${rp.game_id}/analyze?replace_ai=${rp.replace_ai !== false}${segQs}`, { method: "POST" });
+        const qs = new URLSearchParams();
+        qs.set("replace_ai", rp.replace_ai !== false ? "true" : "false");
+        if (rp.segment_seconds) qs.set("segment_seconds", String(rp.segment_seconds));
+        if (rp.video_processing_mode) qs.set("video_processing_mode", rp.video_processing_mode);
+        if (rp.max_trial_seconds && Number(rp.max_trial_seconds) > 0) qs.set("max_trial_seconds", String(rp.max_trial_seconds));
+        const job = await api(`/api/games/${rp.game_id}/analyze?${qs.toString()}`, { method: "POST" });
         updateAnalysisBanner(job);
         showToast("Retrying Gemini AI analysis (reusing cached proxies)...");
         startJobPolling();
@@ -2402,11 +2425,18 @@
         });
         if (!ok) return;
       }
+      const qs = new URLSearchParams();
       const segSel = $("selProxySegDuration");
-      const segVal = segSel && segSel.value ? Number(segSel.value) : null;
-      const segQs = segVal ? `?segment_seconds=${encodeURIComponent(segVal)}` : "";
-      const job = await api(`/api/games/${state.activeGameId}/analyze${segQs}`, { method: "POST" });
-      showToast("Started two-stage Gemini 3.x film analysis...");
+      if (segSel && segSel.value) qs.set("segment_seconds", segSel.value);
+      const modeSel = $("selVideoProcessingMode");
+      const modeVal = modeSel && modeSel.value ? modeSel.value : "";
+      if (modeVal) qs.set("video_processing_mode", modeVal);
+      const trialSel = $("selMaxTrialSeconds");
+      const trialVal = trialSel && trialSel.value ? Number(trialSel.value) : 0;
+      if (trialVal > 0) qs.set("max_trial_seconds", String(trialVal));
+      const qsStr = qs.toString() ? `?${qs.toString()}` : "";
+      const job = await api(`/api/games/${state.activeGameId}/analyze${qsStr}`, { method: "POST" });
+      showToast(`Started Gemini analysis${modeVal ? ` (${modeVal})` : ""}${trialVal > 0 ? ` — ${trialVal}s trial` : ""}...`);
       state.wasPipelineActive = true;
       updateAnalysisBanner(job);
       startPipelinePolling();
@@ -2903,6 +2933,39 @@
     if ($("selProxySegDuration")) {
       $("selProxySegDuration").addEventListener("change", (e) => {
         e.target.dataset.userEdited = "1";
+      });
+    }
+    if ($("selVideoProcessingMode")) {
+      $("selVideoProcessingMode").addEventListener("change", async (e) => {
+        e.target.dataset.userEdited = "1";
+        try {
+          state.health = await api("/api/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ video_processing_mode: e.target.value }),
+          });
+          renderAutomationPanel();
+          showToast(`Video processing mode saved: ${e.target.value}`);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+    if ($("selMaxTrialSeconds")) {
+      $("selMaxTrialSeconds").addEventListener("change", async (e) => {
+        e.target.dataset.userEdited = "1";
+        const val = Number(e.target.value || 0);
+        try {
+          state.health = await api("/api/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ max_trial_seconds: val }),
+          });
+          renderAutomationPanel();
+          showToast(val > 0 ? `Stage 1 trial cap saved: first ${val}s` : "Stage 1 trial cap disabled (full game)");
+        } catch (err) {
+          showToast(err.message, true);
+        }
       });
     }
 

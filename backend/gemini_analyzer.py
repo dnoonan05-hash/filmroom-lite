@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import re
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from backend.config import (
     DEFAULT_GEMINI_ANALYSIS_MODEL,
@@ -22,7 +23,10 @@ from backend.config import (
     DEFAULT_GEMINI_SEGMENTATION_MODEL,
     DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL,
     DEFAULT_GEMINI_THINKING_LEVEL,
+    DEFAULT_MAX_TRIAL_SECONDS,
     DEFAULT_STAGE2_BATCH_SIZE,
+    DEFAULT_VIDEO_PROCESSING_MODE,
+    VALID_VIDEO_PROCESSING_MODES,
     Settings,
     read_dotenv_pair,
 )
@@ -1124,6 +1128,199 @@ def build_gemini_generation_config(
     return types.GenerateContentConfig(**kwargs)
 
 
+def normalize_video_processing_mode(val: Any) -> str:
+    """Normalize VIDEO_PROCESSING_MODE to 'static', 'agentic', or 'auto' (defaulting safely to 'static')."""
+    mode = str(val or DEFAULT_VIDEO_PROCESSING_MODE).strip().lower()
+    return mode if mode in VALID_VIDEO_PROCESSING_MODES else DEFAULT_VIDEO_PROCESSING_MODE
+
+
+def normalize_interactions_model(model_name: str) -> str:
+    """Strip optional 'models/' prefix for the Interactions API (e.g. 'models/gemini-3.8-flash' -> 'gemini-3.8-flash')."""
+    name = str(model_name or DEFAULT_GEMINI_ANALYSIS_MODEL).strip()
+    return name[7:] if name.startswith("models/") else name
+
+
+def build_interactions_video_input(
+    uri: str = "",
+    mime_type: str = "video/mp4",
+    processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE,
+    data_b64: str | None = None,
+) -> dict[str, Any]:
+    """Build a video input item for client.interactions.create(...) without content_layers."""
+    mode = normalize_video_processing_mode(processing_mode)
+    item: dict[str, Any] = {
+        "type": "video",
+        "mime_type": mime_type or "video/mp4",
+        "processing": mode,
+    }
+    if uri:
+        item["uri"] = uri
+    elif data_b64:
+        item["data"] = data_b64
+    else:
+        raise ValueError("Interactions video input requires either a Files API uri or base64 data.")
+    return item
+
+
+def build_interactions_request_kwargs(
+    model_name: str,
+    input_items: list[dict[str, Any]],
+    *,
+    thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL,
+    response_schema: Any = None,
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    timeout_sec: float | None = None,
+) -> dict[str, Any]:
+    """Build Gemini 3.x-compatible kwargs for client.interactions.create(...).
+
+    - Omits deprecated sampling parameters (temperature, top_p, top_k,
+      frequency_penalty, presence_penalty, candidate_count).
+    - Uses thinking_level inside generation_config (no thinking_budget).
+    - Enforces JSON schema output via response_format when supplied.
+    """
+    level = str(thinking_level or DEFAULT_GEMINI_THINKING_LEVEL).strip().lower()
+    if level not in VALID_THINKING_LEVELS:
+        level = DEFAULT_GEMINI_THINKING_LEVEL
+
+    kwargs: dict[str, Any] = {
+        "model": normalize_interactions_model(model_name),
+        "input": input_items,
+        "generation_config": {
+            "thinking_level": level,
+            "max_output_tokens": max(1024, int(max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS)),
+        },
+    }
+    if response_schema is not None:
+        json_schema = TypeAdapter(response_schema).json_schema()
+        kwargs["response_format"] = {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": json_schema,
+        }
+    if timeout_sec is not None and timeout_sec > 0:
+        kwargs["timeout"] = float(timeout_sec)
+    return kwargs
+
+
+def extract_interaction_output_text(interaction: Any) -> str:
+    """Extract text output from an Interactions API response object."""
+    out = getattr(interaction, "output_text", None)
+    if isinstance(out, str) and out:
+        return out
+    steps = getattr(interaction, "steps", None) or []
+    parts: list[str] = []
+    for step in steps:
+        content = getattr(step, "content", None)
+        if isinstance(content, list):
+            for c in content:
+                txt = getattr(c, "text", None)
+                if isinstance(txt, str) and txt:
+                    parts.append(txt)
+        else:
+            txt = getattr(step, "text", None)
+            if isinstance(txt, str) and txt:
+                parts.append(txt)
+    return "".join(parts)
+
+
+def extract_usage_tokens(resp: Any) -> dict[str, int | None]:
+    """Extract token usage counts from either Interaction.usage or generate_content usage_metadata."""
+    if resp is None:
+        return {"total_tokens": None, "input_tokens": None, "output_tokens": None, "thought_tokens": None}
+
+    def _as_int(obj: Any, attr: str) -> int | None:
+        val = getattr(obj, attr, None)
+        if val is None and isinstance(obj, dict):
+            val = obj.get(attr)
+        try:
+            return int(val) if val is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    usage = getattr(resp, "usage", None)
+    if usage is not None:
+        return {
+            "total_tokens": _as_int(usage, "total_tokens"),
+            "input_tokens": _as_int(usage, "total_input_tokens"),
+            "output_tokens": _as_int(usage, "total_output_tokens"),
+            "thought_tokens": _as_int(usage, "total_thought_tokens"),
+        }
+
+    meta = getattr(resp, "usage_metadata", None)
+    if meta is not None:
+        return {
+            "total_tokens": _as_int(meta, "total_token_count"),
+            "input_tokens": _as_int(meta, "prompt_token_count"),
+            "output_tokens": _as_int(meta, "candidates_token_count"),
+            "thought_tokens": _as_int(meta, "thoughts_token_count"),
+        }
+
+    return {"total_tokens": None, "input_tokens": None, "output_tokens": None, "thought_tokens": None}
+
+
+def format_token_usage_log(usage: dict[str, int | None]) -> str:
+    """Format extracted token counts cleanly for A/B comparison logs."""
+    total = usage.get("total_tokens")
+    if total is None:
+        return "total_tokens=n/a"
+    details: list[str] = []
+    if usage.get("input_tokens") is not None:
+        details.append(f"in={usage['input_tokens']}")
+    if usage.get("output_tokens") is not None:
+        details.append(f"out={usage['output_tokens']}")
+    if usage.get("thought_tokens") is not None:
+        details.append(f"thought={usage['thought_tokens']}")
+    suffix = f" ({', '.join(details)})" if details else ""
+    return f"total_tokens={total}{suffix}"
+
+
+def _build_interactions_playbook_inputs(
+    playbook_files: list[dict[str, Any]],
+    *,
+    uploader: Callable[..., dict[str, Any]],
+    wait_fn: Callable[[str], dict[str, Any]],
+    uploaded_remotes: list[str],
+    sleep_fn: Callable[[float], None],
+    on_retry: Callable[[int, int, float, Exception], None] | None = None,
+    log_prefix: str = "Stage 2",
+) -> list[dict[str, Any]]:
+    """Convert playbook PDFs/images into Interactions API document/image input dicts."""
+    items: list[dict[str, Any]] = []
+    for pf in playbook_files or []:
+        p_path = Path(pf.get("stored_path") or "")
+        mime = str(pf.get("mime_type") or "")
+        if not p_path.is_file() or not mime:
+            continue
+        item_type = "image" if mime.startswith("image/") else "document"
+        size = p_path.stat().st_size
+        if size <= INLINE_PLAYBOOK_MAX_BYTES:
+            items.append(
+                {
+                    "type": item_type,
+                    "data": base64.b64encode(p_path.read_bytes()).decode("ascii"),
+                    "mime_type": mime,
+                }
+            )
+        else:
+            logger.info("%s: uploading playbook file %s (%.2f MB)", log_prefix, p_path.name, size / (1024 * 1024))
+            up_pb = call_with_rate_limit_backoff(
+                lambda p=p_path, m=mime, n=(pf.get("original_name") or p_path.name): uploader(
+                    p,
+                    display_name=n,
+                    mime_type=m,
+                ),
+                sleep_fn=sleep_fn,
+                on_retry=on_retry,
+            )
+            pb_name = up_pb["name"]
+            uploaded_remotes.append(pb_name)
+            pb_active = wait_fn(pb_name)
+            pb_uri = pb_active.get("uri") or up_pb.get("uri", "")
+            if pb_uri:
+                items.append({"type": item_type, "uri": pb_uri, "mime_type": mime})
+    return items
+
+
 def is_rate_limit_error(exc: Exception) -> bool:
     """Return True if an exception represents an HTTP 429 / RESOURCE_EXHAUSTED rate limit."""
     for attr in ("code", "status_code"):
@@ -1398,6 +1595,7 @@ def segment_video_with_gemini(
     model_name: str = DEFAULT_GEMINI_SEGMENTATION_MODEL,
     prompt: str | None = None,
     thinking_level: str = DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL,
+    video_processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE,
     uploader: Callable[..., dict[str, Any]] = resumable_upload_to_gemini_files,
     waiter: Callable[..., dict[str, Any]] = wait_for_gemini_file_active,
     remote_deleter: Callable[..., None] = delete_gemini_file,
@@ -1405,10 +1603,12 @@ def segment_video_with_gemini(
     on_retry: Callable[[int, int, float, Exception], None] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     cancel_check: Callable[[], bool] | None = None,
+    usage_out: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Stage 1: Upload one proxy segment and detect play start/end timestamps with compact structured JSON."""
     import inspect
 
+    mode = normalize_video_processing_mode(video_processing_mode)
     if cancel_check and cancel_check():
         raise _JobCancelledError("Job cancelled by user before Stage 1 upload.")
 
@@ -1441,14 +1641,62 @@ def segment_video_with_gemini(
         file_uri = active_meta.get("uri") or file_uri
 
         if cancel_check and cancel_check():
-            raise _JobCancelledError("Job cancelled by user before Stage 1 generate_content.")
+            raise _JobCancelledError("Job cancelled by user before Stage 1 inference.")
 
+        t_gen = time.monotonic()
+        usage_info: dict[str, int | None] = {
+            "total_tokens": None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "thought_tokens": None,
+        }
         if generator is not None:
             raw_text = call_with_rate_limit_backoff(
                 lambda: generator(file_uri, model_name, api_key, active_prompt, thinking_level),
                 sleep_fn=sleep_fn,
                 on_retry=on_retry,
             )
+        elif mode in ("agentic", "auto"):
+            from google import genai
+            from google.genai import types
+
+            video_item = build_interactions_video_input(
+                uri=file_uri,
+                mime_type="video/mp4",
+                processing_mode=mode,
+            )
+            input_items = [
+                video_item,
+                {"type": "text", "text": active_prompt},
+            ]
+            req_kwargs = build_interactions_request_kwargs(
+                model_name,
+                input_items,
+                thinking_level=thinking_level,
+                response_schema=SegmentationResponseSchema,
+                timeout_sec=STAGE1_GENERATE_TIMEOUT_SEC,
+            )
+            http_opts = types.HttpOptions(timeout=STAGE1_GENERATE_TIMEOUT_SEC * 1000)
+            genai_client = genai.Client(api_key=api_key, http_options=http_opts)
+            logger.info(
+                "Stage 1 segment #%d: calling interactions.create (model=%s, processing=%s, thinking=%s, timeout=%ds)",
+                segment.index,
+                req_kwargs["model"],
+                mode,
+                thinking_level,
+                STAGE1_GENERATE_TIMEOUT_SEC,
+            )
+            interaction = call_with_rate_limit_backoff(
+                lambda: _run_with_hard_timeout(
+                    lambda: genai_client.interactions.create(**req_kwargs),
+                    timeout_sec=STAGE1_GENERATE_TIMEOUT_SEC,
+                    label=f"Stage 1 segment #{segment.index} interactions.create ({mode})",
+                ),
+                sleep_fn=sleep_fn,
+                on_retry=on_retry,
+            )
+            usage_info = extract_usage_tokens(interaction)
+            raw_text = extract_interaction_output_text(interaction) or '{"plays":[]}'
         else:
             from google import genai
             from google.genai import types
@@ -1476,8 +1724,20 @@ def segment_video_with_gemini(
                 sleep_fn=sleep_fn,
                 on_retry=on_retry,
             )
+            usage_info = extract_usage_tokens(response)
             raw_text = response.text or '{"plays":[]}'
 
+        if usage_out is not None:
+            usage_out.update(usage_info)
+        logger.info(
+            "Stage 1 segment #%d finished in %.2fs (model=%s, processing=%s, %s, %d chars)",
+            segment.index,
+            time.monotonic() - t_gen,
+            model_name,
+            mode,
+            format_token_usage_log(usage_info),
+            len(raw_text),
+        )
         return parse_stage1_segmentation_json(raw_text, offset_sec=segment.start_offset_sec)
     finally:
         remote_deleter(file_name, api_key=api_key)
@@ -1492,20 +1752,30 @@ def analyze_clip_with_gemini(
     prompt: str | None = None,
     playbook_files: list[dict[str, Any]] | None = None,
     thinking_level: str = DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL,
+    video_processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE,
     uploader: Callable[..., dict[str, Any]] = resumable_upload_to_gemini_files,
     waiter: Callable[..., dict[str, Any]] = wait_for_gemini_file_active,
     remote_deleter: Callable[..., None] = delete_gemini_file,
     generator: Callable[..., str] | None = None,
     on_retry: Callable[[int, int, float, Exception], None] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    usage_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Stage 2: Run detailed play & stat analysis on a single sliced play clip (skipping dead time)."""
+    mode = normalize_video_processing_mode(video_processing_mode)
     active_prompt = prompt or CLIP_ANALYSIS_PROMPT
     path = Path(clip_path)
     if not path.is_file():
         raise FileNotFoundError(f"Sliced play clip not found on disk: {path}")
 
     uploaded_remotes: list[str] = []
+    t_gen = time.monotonic()
+    usage_info: dict[str, int | None] = {
+        "total_tokens": None,
+        "input_tokens": None,
+        "output_tokens": None,
+        "thought_tokens": None,
+    }
     try:
         if generator is not None:
             raw_text = call_with_rate_limit_backoff(
@@ -1513,6 +1783,62 @@ def analyze_clip_with_gemini(
                 sleep_fn=sleep_fn,
                 on_retry=on_retry,
             )
+        elif mode in ("agentic", "auto"):
+            from google import genai
+            from google.genai import types
+
+            up_clip = call_with_rate_limit_backoff(
+                lambda: uploader(
+                    path,
+                    api_key=api_key,
+                    display_name=path.name,
+                    mime_type="video/mp4",
+                ),
+                sleep_fn=sleep_fn,
+                on_retry=on_retry,
+            )
+            c_name = up_clip["name"]
+            uploaded_remotes.append(c_name)
+            c_meta = waiter(c_name, api_key=api_key)
+            c_uri = c_meta.get("uri") or up_clip.get("uri", "")
+            input_items: list[dict[str, Any]] = [
+                build_interactions_video_input(uri=c_uri, mime_type="video/mp4", processing_mode=mode),
+            ]
+            input_items.extend(
+                _build_interactions_playbook_inputs(
+                    playbook_files or [],
+                    uploader=lambda p, display_name, mime_type: uploader(
+                        p, api_key=api_key, display_name=display_name, mime_type=mime_type
+                    ),
+                    wait_fn=lambda rn: waiter(rn, api_key=api_key),
+                    uploaded_remotes=uploaded_remotes,
+                    sleep_fn=sleep_fn,
+                    on_retry=on_retry,
+                    log_prefix="Stage 2 clip",
+                )
+            )
+            input_items.append({"type": "text", "text": active_prompt})
+
+            http_opts = types.HttpOptions(timeout=STAGE2_GENERATE_TIMEOUT_SEC * 1000)
+            genai_client = genai.Client(api_key=api_key, http_options=http_opts)
+            req_kwargs = build_interactions_request_kwargs(
+                model_name,
+                input_items,
+                thinking_level=thinking_level,
+                response_schema=SingleClipResponseSchema,
+                timeout_sec=STAGE2_GENERATE_TIMEOUT_SEC,
+            )
+            interaction = call_with_rate_limit_backoff(
+                lambda: _run_with_hard_timeout(
+                    lambda: genai_client.interactions.create(**req_kwargs),
+                    timeout_sec=STAGE2_GENERATE_TIMEOUT_SEC,
+                    label=f"Stage 2 clip interactions.create ({mode})",
+                ),
+                sleep_fn=sleep_fn,
+                on_retry=on_retry,
+            )
+            usage_info = extract_usage_tokens(interaction)
+            raw_text = extract_interaction_output_text(interaction) or '{"play":{}}'
         else:
             from google import genai
             from google.genai import types
@@ -1581,8 +1907,19 @@ def analyze_clip_with_gemini(
                 sleep_fn=sleep_fn,
                 on_retry=on_retry,
             )
+            usage_info = extract_usage_tokens(response)
             raw_text = response.text or '{"play":{}}'
 
+        if usage_out is not None:
+            usage_out.update(usage_info)
+        logger.info(
+            "Stage 2 clip %s finished in %.2fs (model=%s, processing=%s, %s)",
+            path.name,
+            time.monotonic() - t_gen,
+            model_name,
+            mode,
+            format_token_usage_log(usage_info),
+        )
         return parse_clip_analysis_json(raw_text, start_sec=start_sec, end_sec=end_sec)
     finally:
         for r_name in uploaded_remotes:
@@ -1723,6 +2060,7 @@ def analyze_clip_batch_with_gemini(
     playbook_items: list[dict[str, Any]] | None = None,
     game_context: dict[str, Any] | None = None,
     thinking_level: str = DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL,
+    video_processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE,
     uploader: Callable[..., dict[str, Any]] = resumable_upload_to_gemini_files,
     waiter: Callable[..., dict[str, Any]] = wait_for_gemini_file_active,
     remote_deleter: Callable[..., None] = delete_gemini_file,
@@ -1731,6 +2069,7 @@ def analyze_clip_batch_with_gemini(
     sleep_fn: Callable[[float], None] = time.sleep,
     uploaded_remotes_out: list[str] | None = None,
     reel_path_out: list[Path] | None = None,
+    usage_out: dict[str, Any] | None = None,
 ) -> tuple[dict[int, dict[str, Any]], list[int]]:
     """Stage 2: Concatenate a batch of sliced clips via -c copy into a mini-reel, analyse with Gemini 3.8, and clean up."""
     import inspect
@@ -1738,6 +2077,7 @@ def analyze_clip_batch_with_gemini(
     if not batch_entries:
         return {}, []
 
+    mode = normalize_video_processing_mode(video_processing_mode)
     batch_plays_by_id = {int(play["id"]): play for play, _ in batch_entries}
     play_ids = list(batch_plays_by_id.keys())
     reel_dir = Path(temp_dir) if temp_dir else batch_entries[0][1].parent
@@ -1746,7 +2086,12 @@ def analyze_clip_batch_with_gemini(
         reel_path_out.append(reel_path)
 
     t_concat = time.monotonic()
-    logger.info("Stage 2 batch #%d: starting mini-reel concat (-c copy) for play_ids=%s", batch_index, play_ids)
+    logger.info(
+        "Stage 2 batch #%d: starting mini-reel concat (-c copy) for play_ids=%s (processing=%s)",
+        batch_index,
+        play_ids,
+        mode,
+    )
     manifest = concatenate_clips_to_reel(
         [(int(play["id"]), clip_path) for play, clip_path in batch_entries],
         reel_path,
@@ -1775,13 +2120,20 @@ def analyze_clip_batch_with_gemini(
         return waiter(remote_name, api_key=api_key)
 
     uploaded_remotes: list[str] = uploaded_remotes_out if uploaded_remotes_out is not None else []
+    usage_info: dict[str, int | None] = {
+        "total_tokens": None,
+        "input_tokens": None,
+        "output_tokens": None,
+        "thought_tokens": None,
+    }
     try:
         if generator is not None:
             t_gen = time.monotonic()
             logger.info(
-                "Stage 2 batch #%d: calling custom generator (model=%s, thinking=%s, play_ids=%s)",
+                "Stage 2 batch #%d: calling custom generator (model=%s, processing=%s, thinking=%s, play_ids=%s)",
                 batch_index,
                 model_name,
+                mode,
                 thinking_level,
                 play_ids,
             )
@@ -1799,10 +2151,107 @@ def analyze_clip_batch_with_gemini(
                 on_retry=on_retry,
             )
             logger.info(
-                "Stage 2 batch #%d: generate_content finished in %.2fs (%d chars)",
+                "Stage 2 batch #%d: custom generator finished in %.2fs (processing=%s, %s, %d chars)",
                 batch_index,
                 time.monotonic() - t_gen,
+                mode,
+                format_token_usage_log(usage_info),
                 len(raw_text or ""),
+            )
+        elif mode in ("agentic", "auto"):
+            from google import genai
+            from google.genai import types
+
+            t_up = time.monotonic()
+            logger.info(
+                "Stage 2 batch #%d: uploading mini-reel %.2f MB to Gemini Files API for interactions (%s)...",
+                batch_index,
+                reel_size / (1024 * 1024),
+                mode,
+            )
+            up_reel = call_with_rate_limit_backoff(
+                lambda: uploader(
+                    reel_path,
+                    api_key=api_key,
+                    display_name=reel_path.name,
+                    mime_type="video/mp4",
+                ),
+                sleep_fn=sleep_fn,
+                on_retry=on_retry,
+            )
+            r_name = up_reel["name"]
+            uploaded_remotes.append(r_name)
+            logger.info(
+                "Stage 2 batch #%d: upload complete (%s) in %.2fs",
+                batch_index,
+                r_name,
+                time.monotonic() - t_up,
+            )
+            t_poll = time.monotonic()
+            r_meta = _wait_active(r_name)
+            logger.info(
+                "Stage 2 batch #%d: remote file %s ACTIVE in %.2fs",
+                batch_index,
+                r_name,
+                time.monotonic() - t_poll,
+            )
+            r_uri = r_meta.get("uri") or up_reel.get("uri", "")
+            input_items: list[dict[str, Any]] = [
+                build_interactions_video_input(uri=r_uri, mime_type="video/mp4", processing_mode=mode),
+            ]
+            input_items.extend(
+                _build_interactions_playbook_inputs(
+                    playbook_files or [],
+                    uploader=lambda p, display_name, mime_type: uploader(
+                        p, api_key=api_key, display_name=display_name, mime_type=mime_type
+                    ),
+                    wait_fn=_wait_active,
+                    uploaded_remotes=uploaded_remotes,
+                    sleep_fn=sleep_fn,
+                    on_retry=on_retry,
+                    log_prefix=f"Stage 2 batch #{batch_index}",
+                )
+            )
+            input_items.append({"type": "text", "text": batch_prompt})
+
+            http_opts = types.HttpOptions(timeout=STAGE2_GENERATE_TIMEOUT_SEC * 1000)
+            genai_client = genai.Client(api_key=api_key, http_options=http_opts)
+            req_kwargs = build_interactions_request_kwargs(
+                model_name,
+                input_items,
+                thinking_level=thinking_level,
+                response_schema=list[BatchClipPlaySchema],
+                timeout_sec=STAGE2_GENERATE_TIMEOUT_SEC,
+            )
+            t_gen = time.monotonic()
+            logger.info(
+                "Stage 2 batch #%d: calling interactions.create (model=%s, processing=%s, thinking=%s, play_ids=%s, timeout=%ds)",
+                batch_index,
+                req_kwargs["model"],
+                mode,
+                thinking_level,
+                play_ids,
+                STAGE2_GENERATE_TIMEOUT_SEC,
+            )
+            interaction = call_with_rate_limit_backoff(
+                lambda: _run_with_hard_timeout(
+                    lambda: genai_client.interactions.create(**req_kwargs),
+                    timeout_sec=STAGE2_GENERATE_TIMEOUT_SEC,
+                    label=f"Stage 2 batch #{batch_index} interactions.create ({mode})",
+                ),
+                max_attempts=1,  # outer batch loop handles retries with RPM pacing
+                sleep_fn=sleep_fn,
+                on_retry=on_retry,
+            )
+            usage_info = extract_usage_tokens(interaction)
+            raw_text = extract_interaction_output_text(interaction) or "[]"
+            logger.info(
+                "Stage 2 batch #%d: interactions.create returned in %.2fs (processing=%s, %s, %d chars)",
+                batch_index,
+                time.monotonic() - t_gen,
+                mode,
+                format_token_usage_log(usage_info),
+                len(raw_text),
             )
         else:
             from google import genai
@@ -1889,9 +2338,10 @@ def analyze_clip_batch_with_gemini(
             )
             t_gen = time.monotonic()
             logger.info(
-                "Stage 2 batch #%d: calling generate_content (model=%s, thinking=%s, play_ids=%s, timeout=%ds)",
+                "Stage 2 batch #%d: calling generate_content (model=%s, processing=%s, thinking=%s, play_ids=%s, timeout=%ds)",
                 batch_index,
                 model_name,
+                mode,
                 thinking_level,
                 play_ids,
                 STAGE2_GENERATE_TIMEOUT_SEC,
@@ -1910,14 +2360,19 @@ def analyze_clip_batch_with_gemini(
                 sleep_fn=sleep_fn,
                 on_retry=on_retry,
             )
+            usage_info = extract_usage_tokens(response)
             raw_text = response.text or "[]"
             logger.info(
-                "Stage 2 batch #%d: generate_content returned in %.2fs (%d chars)",
+                "Stage 2 batch #%d: generate_content returned in %.2fs (processing=%s, %s, %d chars)",
                 batch_index,
                 time.monotonic() - t_gen,
+                mode,
+                format_token_usage_log(usage_info),
                 len(raw_text),
             )
 
+        if usage_out is not None:
+            usage_out.update(usage_info)
         return parse_batch_clip_analysis_json(raw_text, batch_plays_by_id, playbook_items=playbook_items)
     except Exception:
         logger.error(
@@ -2010,6 +2465,19 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
     else:
         proxy_segment_seconds = int(settings.proxy_segment_seconds)
 
+    vproc_raw = read_dotenv_pair(
+        env_path, "VIDEO_PROCESSING_MODE", getattr(settings, "video_processing_mode", DEFAULT_VIDEO_PROCESSING_MODE)
+    )
+    video_processing_mode = normalize_video_processing_mode(vproc_raw)
+
+    trial_raw = read_dotenv_pair(
+        env_path, "MAX_TRIAL_SECONDS", str(getattr(settings, "max_trial_seconds", DEFAULT_MAX_TRIAL_SECONDS))
+    )
+    try:
+        max_trial_seconds = max(0, int(trial_raw))
+    except (TypeError, ValueError):
+        max_trial_seconds = int(getattr(settings, "max_trial_seconds", DEFAULT_MAX_TRIAL_SECONDS) or 0)
+
     return {
         "segmentation_model": seg_model,
         "segmentation_thinking_level": seg_thinking,
@@ -2018,6 +2486,8 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
         "analysis_rpm_delay_sec": rpm_delay_sec,
         "stage2_batch_size": stage2_batch_size,
         "proxy_segment_seconds": proxy_segment_seconds,
+        "video_processing_mode": video_processing_mode,
+        "max_trial_seconds": max_trial_seconds,
     }
 
 
@@ -2041,6 +2511,8 @@ def run_gemini_analysis_job(
     sleep_fn: Callable[[float], None] = time.sleep,
     segment_seconds: int | None = None,
     segment_max_retries: int = SEGMENT_MAX_RETRIES,
+    video_processing_mode: str | None = None,
+    max_trial_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Two-stage Gemini 3.x pipeline with per-segment checkpointing, retry, and disk proxy reuse.
 
@@ -2083,6 +2555,13 @@ def run_gemini_analysis_job(
     ana_thinking: str = gcfg["analysis_thinking_level"]
     rpm_delay_sec: float = gcfg["analysis_rpm_delay_sec"]
     stage2_batch_size: int = max(1, int(gcfg["stage2_batch_size"]))
+    effective_vproc_mode: str = normalize_video_processing_mode(
+        video_processing_mode if (video_processing_mode is not None and str(video_processing_mode).strip()) else gcfg["video_processing_mode"]
+    )
+    effective_max_trial: int = max(
+        0,
+        int(max_trial_seconds) if max_trial_seconds is not None else int(gcfg["max_trial_seconds"]),
+    )
     effective_seg_sec: int = max(
         10,
         int(segment_seconds) if segment_seconds is not None else int(gcfg["proxy_segment_seconds"]),
@@ -2120,6 +2599,8 @@ def run_gemini_analysis_job(
     s1_accepts_prompt = "prompt" in s1_params or s1_has_var_kw
     s1_accepts_playbook = "playbook_files" in s1_params or s1_has_var_kw
     s1_accepts_thinking = "thinking_level" in s1_params or s1_has_var_kw
+    s1_accepts_vproc = "video_processing_mode" in s1_params or s1_has_var_kw
+    s1_accepts_usage = "usage_out" in s1_params or s1_has_var_kw
     s1_accepts_on_retry = "on_retry" in s1_params or s1_has_var_kw
     s1_accepts_sleep = "sleep_fn" in s1_params or s1_has_var_kw
     s1_accepts_cancel = "cancel_check" in s1_params or s1_has_var_kw
@@ -2139,12 +2620,17 @@ def run_gemini_analysis_job(
     s2_accepts_on_retry = "on_retry" in s2_params or s2_has_var_kw
     s2_accepts_sleep = "sleep_fn" in s2_params or s2_has_var_kw
 
-    # Stable per-game + proxy-spec directory so retries reuse valid cached proxy segments on disk
+    # Stable per-game + proxy-spec directory so retries reuse valid cached proxy segments on disk;
+    # keep trial runs in a separate dir suffix so a 10-min A/B trial never invalidates full-game caches.
+    trial_suffix = f"_trial{effective_max_trial}s" if effective_max_trial > 0 else ""
     proxy_dir = (
         settings.proxies_dir
-        / f"cache_seg{effective_seg_sec}s_{settings.proxy_height}p_{settings.proxy_fps}fps_game_{game_id}"
+        / f"cache_seg{effective_seg_sec}s_{settings.proxy_height}p_{settings.proxy_fps}fps_game_{game_id}{trial_suffix}"
     )
     checkpointed_plays: list[dict[str, Any]] = []
+    stage1_tokens_total = 0
+    stage1_tokens_seen = False
+    stage2_tokens_summary: dict[str, Any] = {"total_tokens": 0, "seen": False}
     job_succeeded = False
 
     try:
@@ -2153,9 +2639,11 @@ def run_gemini_analysis_job(
             if (roster or playbook_files or team_profile.get("playbook_text"))
             else ""
         )
+        trial_note = f", trial cap {effective_max_trial}s" if effective_max_trial > 0 else ""
         start_msg = (
             f"Stage 1: Preparing {settings.proxy_height}p/{settings.proxy_fps}fps "
-            f"({settings.proxy_video_bitrate}) {seg_min_label} proxy segments (reusing cache if present)..."
+            f"({settings.proxy_video_bitrate}) {seg_min_label} proxy segments "
+            f"(processing={effective_vproc_mode}{trial_note}, reusing cache if present)..."
         )
         db.update_analysis_job(job_id, status="chunking", progress_pct=5, message=start_msg)
         if tracker:
@@ -2201,6 +2689,7 @@ def run_gemini_analysis_job(
             video_bitrate=settings.proxy_video_bitrate,
             progress_cb=_on_proxy_progress,
             reuse_existing=True,
+            max_duration_sec=float(effective_max_trial) if effective_max_trial > 0 else None,
         )
         _raise_if_cancelled("after proxy creation")
         total_segs = max(1, len(segments))
@@ -2273,6 +2762,11 @@ def run_gemini_analysis_job(
                     s1_kwargs["playbook_files"] = playbook_files
                 if s1_accepts_thinking:
                     s1_kwargs["thinking_level"] = ana_thinking
+            if s1_accepts_vproc:
+                s1_kwargs["video_processing_mode"] = effective_vproc_mode
+            seg_usage: dict[str, Any] = {}
+            if s1_accepts_usage:
+                s1_kwargs["usage_out"] = seg_usage
             if s1_accepts_on_retry:
                 s1_kwargs["on_retry"] = _on_s1_retry
             if s1_accepts_sleep:
@@ -2285,6 +2779,7 @@ def run_gemini_analysis_job(
             for seg_attempt in range(1, max_seg_attempts + 1):
                 _raise_if_cancelled(f"before Stage 1 segment {idx} attempt {seg_attempt}")
                 try:
+                    seg_usage.clear()
                     seg_plays = active_stage1_fn(seg, settings.gemini_api_key, stage1_model_used, **s1_kwargs)
                     break
                 except _JobCancelledError:
@@ -2311,6 +2806,10 @@ def run_gemini_analysis_job(
 
             _raise_if_cancelled(f"after Stage 1 segment {idx}/{len(segments)}")
 
+            if seg_usage.get("total_tokens") is not None:
+                stage1_tokens_total += int(seg_usage["total_tokens"])
+                stage1_tokens_seen = True
+
             if use_two_stage:
                 seg_plays, dropped_plays = filter_valid_stage1_plays(seg_plays, MIN_RAW_PLAY_DURATION_SEC)
                 if dropped_plays:
@@ -2324,10 +2823,12 @@ def run_gemini_analysis_job(
 
             seg_len = float(getattr(seg, "end_offset_sec", 0) - getattr(seg, "start_offset_sec", 0))
             logger.info(
-                "Stage 1 segment %d/%d (%.0fs): %d valid live play(s) detected",
+                "Stage 1 segment %d/%d (%.0fs, processing=%s, %s): %d valid live play(s) detected",
                 idx,
                 len(segments),
                 seg_len,
+                effective_vproc_mode,
+                format_token_usage_log(seg_usage),
                 len(seg_plays),
             )
 
@@ -2487,6 +2988,8 @@ def run_gemini_analysis_job(
                 tracker=tracker,
                 manage_tracker_lifecycle=manage_tracker_lifecycle,
                 sleep_fn=sleep_fn,
+                video_processing_mode=effective_vproc_mode,
+                tokens_summary_out=stage2_tokens_summary,
             )
         else:
             slice_elapsed_sec = 0.0
@@ -2505,6 +3008,27 @@ def run_gemini_analysis_job(
 
         recompute_all_calculated_dd(db, game_id, update_unlocked_active=True)
 
+        stage2_tokens_total = int(stage2_tokens_summary.get("total_tokens") or 0)
+        stage2_tokens_seen = bool(stage2_tokens_summary.get("seen"))
+        combined_tokens_note = ""
+        if stage1_tokens_seen or stage2_tokens_seen:
+            combined_total = stage1_tokens_total + stage2_tokens_total
+            combined_tokens_note = (
+                f", total_tokens={combined_total} "
+                f"(Stage1={stage1_tokens_total if stage1_tokens_seen else 'n/a'}, "
+                f"Stage2={stage2_tokens_total if stage2_tokens_seen else 'n/a'})"
+            )
+            logger.info(
+                "Gemini analysis job #%d token summary (processing=%s, trial=%ss): total_tokens=%d "
+                "(stage1=%s, stage2=%s)",
+                job_id,
+                effective_vproc_mode,
+                effective_max_trial,
+                combined_total,
+                stage1_tokens_total if stage1_tokens_seen else "n/a",
+                stage2_tokens_total if stage2_tokens_seen else "n/a",
+            )
+
         if use_two_stage:
             missing_note = (
                 f" ({len(flagged_missing_play_ids)} play(s) flagged for manual review: play_id {flagged_missing_play_ids})"
@@ -2512,13 +3036,19 @@ def run_gemini_analysis_job(
                 else ""
             )
             slice_note = f", sliced in {slice_elapsed_sec:.1f}s" if target_plays else ""
+            trial_done_note = f", trial={effective_max_trial}s" if effective_max_trial > 0 else ""
             final_msg = (
                 f"Detected, sliced & analysed {len(deduped)} play(s) "
-                f"(Stage 1: {seg_model} → Stage 2: {ana_model}, batch={stage2_batch_size}{slice_note}){ctx_note}{missing_note}. "
+                f"(Stage 1: {seg_model} → Stage 2: {ana_model}, processing={effective_vproc_mode}, "
+                f"batch={stage2_batch_size}{trial_done_note}{slice_note}{combined_tokens_note}){ctx_note}{missing_note}. "
                 "Temporary proxies & batch reels cleaned up."
             )
         else:
-            final_msg = f"Detected {len(deduped)} plays via {ana_model}{ctx_note}. Temporary proxy segments cleaned up."
+            final_msg = (
+                f"Detected {len(deduped)} plays via {ana_model} "
+                f"(processing={effective_vproc_mode}{combined_tokens_note}){ctx_note}. "
+                "Temporary proxy segments cleaned up."
+            )
 
         job_succeeded = True
         cleanup_proxy_dir(proxy_dir)
@@ -2614,10 +3144,15 @@ def _run_stage2_analysis_entries(
     sleep_fn: Callable[[float], None] = time.sleep,
     batch_timeout_sec: float = STAGE2_BATCH_TIMEOUT_SEC,
     batch_max_retries: int = STAGE2_BATCH_MAX_RETRIES,
+    video_processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE,
+    tokens_summary_out: dict[str, Any] | None = None,
 ) -> list[int]:
     """Run Stage 2 analysis across sliced play clips with hard timeouts, retry/backoff, dead-ball & error flagging."""
     import inspect
 
+    mode = normalize_video_processing_mode(video_processing_mode)
+    stage2_tokens_total = 0
+    stage2_tokens_seen = False
     total_clips = len(sliced_entries)
     last_call_mono: float | None = None
     flagged_missing_play_ids: list[int] = []
@@ -2645,12 +3180,16 @@ def _run_stage2_analysis_entries(
                 _sleep_with_cancel(remaining_wait, sleep_fn, tracker=tracker)
 
     if use_single_clip_override:
+        c_params = inspect.signature(active_stage2_clip_fn).parameters
+        c_has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in c_params.values())
+        c_accepts_vproc = "video_processing_mode" in c_params or c_has_kw
+        c_accepts_usage = "usage_out" in c_params or c_has_kw
         for c_idx, (play, clip_out) in enumerate(sliced_entries, start=1):
             _wait_for_rpm_slot(f"clip {c_idx} of {total_clips}", c_idx - 1)
             a_pct = 60 + int(((c_idx - 1) / max(1, total_clips)) * 33)
             a_msg = (
                 f"Stage 2: Analysing play clip {c_idx} of {total_clips} "
-                f"via {ana_model} (thinking={ana_thinking})..."
+                f"via {ana_model} (processing={mode}, thinking={ana_thinking})..."
             )
             db.update_analysis_job(job_id, status="analyzing", progress_pct=a_pct, message=a_msg)
             if tracker:
@@ -2679,6 +3218,11 @@ def _run_stage2_analysis_entries(
                 s2_kwargs["playbook_files"] = playbook_files
             if s2_accepts_thinking:
                 s2_kwargs["thinking_level"] = ana_thinking
+            if c_accepts_vproc:
+                s2_kwargs["video_processing_mode"] = mode
+            clip_usage: dict[str, Any] = {}
+            if c_accepts_usage:
+                s2_kwargs["usage_out"] = clip_usage
             if s2_accepts_on_retry:
                 s2_kwargs["on_retry"] = _on_s2_clip_retry
             if s2_accepts_sleep:
@@ -2693,6 +3237,9 @@ def _run_stage2_analysis_entries(
                 ana_model,
                 **s2_kwargs,
             )
+            if clip_usage.get("total_tokens") is not None:
+                stage2_tokens_total += int(clip_usage["total_tokens"])
+                stage2_tokens_seen = True
             if isinstance(tagged, dict):
                 update_fields = {
                     k: v
@@ -2784,6 +3331,12 @@ def _run_stage2_analysis_entries(
                 extra_b["playbook_items"] = playbook_items
             if "game_context" in b_params or b_has_kw:
                 extra_b["game_context"] = game_context
+            if "video_processing_mode" in b_params or b_has_kw:
+                extra_b["video_processing_mode"] = mode
+
+            batch_usage: dict[str, Any] = {}
+            if "usage_out" in b_params or b_has_kw:
+                extra_b["usage_out"] = batch_usage
 
             tracked_remotes: list[str] = []
             tracked_reels: list[Path] = []
@@ -2794,7 +3347,7 @@ def _run_stage2_analysis_entries(
 
             last_call_mono = time.monotonic()
             try:
-                return _run_with_hard_timeout(
+                res_tuple = _run_with_hard_timeout(
                     lambda: active_stage2_batch_fn(
                         entries_to_run,
                         api_key=settings.gemini_api_key,
@@ -2812,6 +3365,18 @@ def _run_stage2_analysis_entries(
                     timeout_sec=batch_timeout_sec,
                     label=f"Stage 2 {batch_label}",
                 )
+                if batch_usage.get("total_tokens") is not None:
+                    nonlocal stage2_tokens_total, stage2_tokens_seen
+                    stage2_tokens_total += int(batch_usage["total_tokens"])
+                    stage2_tokens_seen = True
+                logger.info(
+                    "Stage 2 %s attempt %d token usage (processing=%s): %s",
+                    batch_label,
+                    attempt_num,
+                    mode,
+                    format_token_usage_log(batch_usage),
+                )
+                return res_tuple
             finally:
                 # Guarantee cleanup even if the batch worker thread exceeded the hard timeout
                 for rp in tracked_reels:
@@ -2957,6 +3522,9 @@ def _run_stage2_analysis_entries(
                 message=done_a_msg,
             )
 
+    if tokens_summary_out is not None:
+        tokens_summary_out["total_tokens"] = stage2_tokens_total
+        tokens_summary_out["seen"] = stage2_tokens_seen
     return flagged_missing_play_ids
 
 
@@ -2970,6 +3538,7 @@ def run_resume_stage2_job(
     tracker: Any = None,
     manage_tracker_lifecycle: bool = True,
     sleep_fn: Callable[[float], None] = time.sleep,
+    video_processing_mode: str | None = None,
 ) -> dict[str, Any]:
     """Resume Stage 2 analysis ONLY on unanalyzed / stage2_error clips without re-running Stage 1."""
     game = db.get_game(game_id)
@@ -3000,6 +3569,10 @@ def run_resume_stage2_job(
     ana_thinking: str = gcfg["analysis_thinking_level"]
     rpm_delay_sec: float = gcfg["analysis_rpm_delay_sec"]
     stage2_batch_size: int = max(1, int(gcfg["stage2_batch_size"]))
+    effective_vproc_mode: str = normalize_video_processing_mode(
+        video_processing_mode if (video_processing_mode is not None and str(video_processing_mode).strip()) else gcfg["video_processing_mode"]
+    )
+    stage2_tokens_summary: dict[str, Any] = {"total_tokens": 0, "seen": False}
 
     team_profile = db.get_team_profile()
     roster = db.list_roster()
@@ -3051,7 +3624,10 @@ def run_resume_stage2_job(
             status="analyzing",
             progress_pct=55,
             plays_detected=len(sliced_entries),
-            message=f"Resuming Stage 2 on {len(sliced_entries)} unanalyzed clip(s) via {ana_model}...",
+            message=(
+                f"Resuming Stage 2 on {len(sliced_entries)} unanalyzed clip(s) "
+                f"via {ana_model} (processing={effective_vproc_mode})..."
+            ),
         )
         if tracker:
             tracker.update(
@@ -3060,7 +3636,10 @@ def run_resume_stage2_job(
                 clips=(0, len(sliced_entries)),
                 plays_detected=len(sliced_entries),
                 progress_pct=55,
-                message=f"Resuming Stage 2 on {len(sliced_entries)} unanalyzed clip(s) via {ana_model}...",
+                message=(
+                    f"Resuming Stage 2 on {len(sliced_entries)} unanalyzed clip(s) "
+                    f"via {ana_model} (processing={effective_vproc_mode})..."
+                ),
             )
 
         flagged = _run_stage2_analysis_entries(
@@ -3091,14 +3670,25 @@ def run_resume_stage2_job(
             tracker=tracker,
             manage_tracker_lifecycle=manage_tracker_lifecycle,
             sleep_fn=sleep_fn,
+            video_processing_mode=effective_vproc_mode,
+            tokens_summary_out=stage2_tokens_summary,
         )
 
         from backend.down_distance import recompute_all_calculated_dd
 
         recompute_all_calculated_dd(db, game_id, update_unlocked_active=True)
 
+        tok_note = (
+            f", total_tokens={stage2_tokens_summary['total_tokens']}"
+            if stage2_tokens_summary.get("seen")
+            else ""
+        )
         flagged_note = f" ({len(flagged)} clip(s) flagged for review: {flagged})" if flagged else ""
-        final_msg = f"Resumed Stage 2 on {len(sliced_entries)} clip(s) via {ana_model}{flagged_note}."
+        final_msg = (
+            f"Resumed Stage 2 on {len(sliced_entries)} clip(s) via {ana_model} "
+            f"(processing={effective_vproc_mode}{tok_note}){flagged_note}."
+        )
+        logger.info("Resume Stage 2 job #%d complete: %s", job_id, final_msg)
         db.update_analysis_job(
             job_id,
             status="completed",

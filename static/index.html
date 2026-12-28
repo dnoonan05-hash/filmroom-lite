@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261228e" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261228f" />
 </head>
 <body>
   <header class="topbar">
@@ -747,6 +747,18 @@
               <option value="600">10-min segments</option>
               <option value="900">15-min segments</option>
             </select>
+            <select id="selVideoProcessingMode" class="game-select" style="max-width:210px" aria-label="Video processing mode" title="Opt-in A/B test toggle: static (default generate_content) vs agentic/auto via Interactions API">
+              <option value="static">Processing: static (default)</option>
+              <option value="agentic">Processing: agentic (A/B)</option>
+              <option value="auto">Processing: auto (A/B)</option>
+            </select>
+            <select id="selMaxTrialSeconds" class="game-select" style="max-width:210px" aria-label="Stage 1 trial cap" title="Cap Stage 1 segmentation to the first N seconds for fast A/B testing without processing the entire game">
+              <option value="0">Full game (no cap)</option>
+              <option value="120">Trial: first 2 min (120s)</option>
+              <option value="300">Trial: first 5 min (300s)</option>
+              <option value="600">Trial: first 10 min (600s)</option>
+              <option value="900">Trial: first 15 min (900s)</option>
+            </select>
             <button id="btnRunGemini" class="btn btn-primary">Analyze Active Game with Gemini</button>
             <button id="btnResumeStage2" class="btn btn-secondary">Resume Stage 2 (Unanalyzed Clips Only)</button>
           </div>
@@ -1125,7 +1137,7 @@
     </div>
   </div>
 
-  <script src="/static/charts.js?v=20261228e"></script>
-  <script src="/static/app.js?v=20261228e"></script>
+  <script src="/static/charts.js?v=20261228f"></script>
+  <script src="/static/app.js?v=20261228f"></script>
 </body>
 </html>

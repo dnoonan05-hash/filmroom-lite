@@ -183,6 +183,8 @@ class VeoLoginPayload(BaseModel):
 class AppSettingsPayload(BaseModel):
     veo_club_url: str | None = None
     auto_delete_raw_after_slice: bool | None = None
+    video_processing_mode: str | None = None
+    max_trial_seconds: int | None = None
 
 
 class VeoSyncTrigger(BaseModel):
@@ -363,6 +365,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             "gemini_analysis_thinking_level": gcfg["analysis_thinking_level"],
             "gemini_analysis_rpm_delay_sec": gcfg["analysis_rpm_delay_sec"],
             "gemini_stage2_batch_size": gcfg["stage2_batch_size"],
+            "video_processing_mode": gcfg["video_processing_mode"],
+            "max_trial_seconds": gcfg["max_trial_seconds"],
             "proxy_spec": {
                 "height": cfg.proxy_height,
                 "fps": cfg.proxy_fps,
@@ -390,6 +394,29 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 "auto_delete_raw_after_slice",
                 "true" if payload.auto_delete_raw_after_slice else "false",
             )
+        env_updates: dict[str, str] = {}
+        if payload.video_processing_mode is not None:
+            mode = payload.video_processing_mode.strip().lower()
+            if mode not in ("static", "agentic", "auto"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="video_processing_mode must be one of: static, agentic, auto",
+                )
+            env_updates["VIDEO_PROCESSING_MODE"] = mode
+        if payload.max_trial_seconds is not None:
+            if payload.max_trial_seconds < 0 or payload.max_trial_seconds > 18000:
+                raise HTTPException(
+                    status_code=400,
+                    detail="max_trial_seconds must be between 0 and 18000",
+                )
+            env_updates["MAX_TRIAL_SECONDS"] = str(int(payload.max_trial_seconds))
+        if env_updates:
+            try:
+                cfg.data_dir.resolve().relative_to(cfg.project_root.resolve())
+                env_path = cfg.project_root / ".env"
+            except ValueError:
+                env_path = cfg.data_dir.parent / ".env"
+            update_dotenv_values(env_path, env_updates)
         return health()
 
     # ---------- Live Pipeline Status ----------
@@ -1112,6 +1139,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         background_tasks: BackgroundTasks,
         replace_ai: bool = Query(default=True),
         segment_seconds: int | None = Query(default=None, ge=60, le=1800),
+        video_processing_mode: str | None = Query(default=None),
+        max_trial_seconds: int | None = Query(default=None, ge=0, le=18000),
     ) -> dict[str, Any]:
         game = db.get_game(game_id)
         if not game:
@@ -1124,12 +1153,24 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         if not game.get("video_path") or not Path(game["video_path"]).is_file():
             raise HTTPException(status_code=400, detail="Raw full-game video file is missing on disk.")
 
+        mode_override: str | None = None
+        if video_processing_mode is not None and video_processing_mode.strip():
+            cand = video_processing_mode.strip().lower()
+            if cand not in ("static", "agentic", "auto"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="video_processing_mode must be one of: static, agentic, auto",
+                )
+            mode_override = cand
+
         seg_label = (
             f"{segment_seconds // 60}-min"
             if segment_seconds and segment_seconds % 60 == 0
             else f"{cfg.proxy_segment_seconds // 60}-min"
         )
-        queue_msg = f"Queued for 720p/5fps {seg_label} proxy Gemini analysis..."
+        mode_note = f", processing={mode_override}" if mode_override else ""
+        trial_note = f", trial={max_trial_seconds}s" if (max_trial_seconds and max_trial_seconds > 0) else ""
+        queue_msg = f"Queued for 720p/5fps {seg_label} proxy Gemini analysis{mode_note}{trial_note}..."
         job = db.create_analysis_job(game_id, message=queue_msg)
         tracker.start(
             job_type="gemini_analysis",
@@ -1143,6 +1184,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 "game_id": game_id,
                 "replace_ai": replace_ai,
                 "segment_seconds": segment_seconds,
+                "video_processing_mode": mode_override,
+                "max_trial_seconds": max_trial_seconds,
             },
         )
         background_tasks.add_task(
@@ -1155,6 +1198,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             tracker=tracker,
             manage_tracker_lifecycle=True,
             segment_seconds=segment_seconds,
+            video_processing_mode=mode_override,
+            max_trial_seconds=max_trial_seconds,
         )
         return {**job, "pipeline": tracker.snapshot()}
 
@@ -1169,6 +1214,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
     def resume_stage2_analysis(
         game_id: int,
         background_tasks: BackgroundTasks,
+        video_processing_mode: str | None = Query(default=None),
     ) -> dict[str, Any]:
         game = db.get_game(game_id)
         if not game:
@@ -1178,13 +1224,23 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 status_code=400,
                 detail="GEMINI_API_KEY is not set in .env.",
             )
+        mode_override: str | None = None
+        if video_processing_mode is not None and video_processing_mode.strip():
+            cand = video_processing_mode.strip().lower()
+            if cand not in ("static", "agentic", "auto"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="video_processing_mode must be one of: static, agentic, auto",
+                )
+            mode_override = cand
         unanalyzed = db.list_unanalyzed_stage2_plays(game_id)
         if not unanalyzed:
             raise HTTPException(
                 status_code=400,
                 detail="No unanalyzed or failed Stage 2 clips found for this game.",
             )
-        queue_msg = f"Queued Resume Stage 2 for {len(unanalyzed)} unanalyzed clip(s)..."
+        mode_note = f" (processing={mode_override})" if mode_override else ""
+        queue_msg = f"Queued Resume Stage 2 for {len(unanalyzed)} unanalyzed clip(s){mode_note}..."
         job = db.create_analysis_job(game_id, message=queue_msg)
         tracker.start(
             job_type="resume_stage2",
@@ -1196,6 +1252,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             retry_payload={
                 "action": "resume_stage2",
                 "game_id": game_id,
+                "video_processing_mode": mode_override,
             },
         )
         background_tasks.add_task(
@@ -1206,6 +1263,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             job["id"],
             tracker=tracker,
             manage_tracker_lifecycle=True,
+            video_processing_mode=mode_override,
         )
         return {**job, "unanalyzed_count": len(unanalyzed), "pipeline": tracker.snapshot()}
 
