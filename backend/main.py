@@ -802,6 +802,9 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             and str(play.get("play_type") or "").strip().lower() == "unknown"
         ):
             reasons.append("Unknown play_type (verify OL/QB)")
+        phase_str = str(play.get("phase") or "").strip()
+        if play.get("status") != "confirmed" and phase_str.lower() == "unknown":
+            reasons.append("Unknown unit / phase (verify jersey colors)")
         if play.get("status") != "confirmed" and play.get("needs_review") and not reasons:
             reasons.append("Flagged for review")
         conf = play.get("ai_confidence")

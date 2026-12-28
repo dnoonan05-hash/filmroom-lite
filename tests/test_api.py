@@ -2174,6 +2174,187 @@ def test_stage2_visual_check_prompt_high_thinking_and_unknown_flag(tmp_path: Pat
         assert any("Unknown play_type" in r for r in plays[0]["needs_review_reasons"])
 
 
+def test_stage2_unit_jersey_colors_and_visual_dd_guardrails(tmp_path: Path, cached_demo_mp4: Path):
+    import json as _json
+    from backend.config import DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL
+    from backend.gemini_analyzer import (
+        CLIP_ANALYSIS_PROMPT,
+        SingleClipPlaySchema,
+        build_batch_clip_analysis_prompt,
+        build_clip_analysis_prompt,
+        normalize_play_record,
+        parse_batch_clip_analysis_json,
+        run_gemini_analysis_job,
+    )
+    from backend.pipeline_status import PipelineTracker
+
+    assert DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL == "high"
+
+    # 1. Schema places jersey_check right before phase so Gemini inspects jersey colors first
+    schema_fields = list(SingleClipPlaySchema.model_fields.keys())
+    assert schema_fields.index("jersey_check") < schema_fields.index("phase")
+
+    # 2. Both single-clip and batch prompts inject active role (Home/Away) team + opponent jersey colors at the top
+    team_profile = {
+        "team_name": "Warriors",
+        "home_jersey_color": "Royal Blue",
+        "away_jersey_color": "White",
+        "helmet_pants_notes": "Gold helmets",
+    }
+    away_ctx = {"home_away": "Away", "opponent": "Tigers", "opponent_jersey_color": "Black"}
+    home_ctx = {"home_away": "Home", "opponent": "Tigers", "opponent_jersey_color": "Red"}
+    manifest = [{"play_id": 10, "reel_start_sec": 0.0, "reel_end_sec": 7.0, "duration_sec": 7.0}]
+
+    away_batch = build_batch_clip_analysis_prompt(manifest, team_profile=team_profile, game_context=away_ctx)
+    away_single = build_clip_analysis_prompt(team_profile=team_profile, game_context=away_ctx)
+    home_batch = build_batch_clip_analysis_prompt(manifest, team_profile=team_profile, game_context=home_ctx)
+
+    for p_txt in (away_batch, away_single):
+        top = p_txt[:1500]
+        assert "Warriors jersey color (US): White" in top
+        assert "Tigers jersey color (OPPONENT): Black" in top
+        assert "Gold helmets" in top
+        assert "jersey_check" in p_txt
+        assert 'NEVER default to "Offense"' in p_txt
+        assert "down box" in p_txt.lower()
+        assert "flip-card" in p_txt.lower()
+        assert "orange chain sticks" in p_txt.lower()
+
+    assert "Warriors jersey color (US): Royal Blue" in home_batch[:1500]
+    assert "Tigers jersey color (OPPONENT): Red" in home_batch[:1500]
+    assert "flip-card" in CLIP_ANALYSIS_PROMPT.lower()
+
+    # 3. normalize_play_record accepts phase/side_of_ball/unit, defaults unclear unit to Unknown,
+    #    and clears down/distance whenever ai_dd_confidence == "none"
+    p_missing = normalize_play_record({"start_sec": 1, "end_sec": 6, "down": 3, "distance": 7, "ai_dd_confidence": "none"})
+    assert p_missing is not None
+    assert p_missing["phase"] == "Unknown"
+    assert p_missing["ai_down"] is None and p_missing["ai_distance"] is None
+    assert p_missing["down"] is None and p_missing["distance"] is None
+
+    assert normalize_play_record({"start_sec": 1, "end_sec": 6, "side_of_ball": "Defense"})["phase"] == "Defense"
+    assert normalize_play_record({"start_sec": 1, "end_sec": 6, "unit": "Special Teams"})["phase"] == "Special Teams"
+
+    batch_map = {1: {"start_sec": 0, "end_sec": 6}, 2: {"start_sec": 10, "end_sec": 16}}
+    raw = _json.dumps([
+        {
+            "play_id": 1,
+            "jersey_check": "Too dark to tell jerseys apart at snap",
+            "phase": "Unknown",
+            "ai_down": 2,
+            "ai_distance": 5,
+            "ai_dd_confidence": "none",
+            "down": 2,
+            "distance": 5,
+            "visual_check": "OL fires forward RB dives middle",
+            "play_type": "Run",
+            "confidence": 0.85,
+        },
+        {
+            "play_id": 2,
+            "jersey_check": "Black opponent jerseys lined up with center QB",
+            "phase": "Defense",
+            "ai_down": 3,
+            "ai_distance": 4,
+            "ai_dd_confidence": "high",
+            "down": 3,
+            "distance": 4,
+            "visual_check": "OL pass set QB drops and throws slant",
+            "play_type": "Pass",
+            "result": "Complete",
+            "yards_gained": 8,
+            "confidence": 0.92,
+        },
+    ])
+    mapped, missing = parse_batch_clip_analysis_json(raw, batch_map)
+    assert not missing
+    assert mapped[1]["phase"] == "Unknown" and mapped[1]["needs_review"] == 1
+    assert mapped[1]["down"] is None and mapped[1]["distance"] is None
+    assert mapped[2]["phase"] == "Defense"
+    assert mapped[2]["down"] == 3 and mapped[2]["distance"] == 4
+
+    # 4. End-to-end Stage 2 SQLite write persists phase (Defense/Unknown/Offense) and does not wipe dd_locked coach D&D
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    db = Database(settings.db_path)
+    db.save_team_profile(team_profile)
+    app = create_app(settings=settings, seed_demo=False)
+    g = db.create_game(
+        title="Unit & DD Test",
+        video_path=str(cached_demo_mp4),
+        duration_sec=60.0,
+        home_away="Away",
+        opponent="Tigers",
+        opponent_jersey_color="Black",
+    )
+
+    def stage1_mock(seg, api_key, model_name, **_kwargs):
+        return [
+            {"start_sec": 2.0, "end_sec": 8.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},
+            {"start_sec": 12.0, "end_sec": 18.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},
+            {"start_sec": 22.0, "end_sec": 28.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},
+        ]
+
+    seen_game_ctx: list[dict] = []
+
+    def stage2_mock(entries, **kwargs):
+        seen_game_ctx.append(kwargs.get("game_context") or {})
+        out = {}
+        for p, _ in entries:
+            if p["play_number"] == 1:
+                # Lock coach D&D right before Stage 2 returns null D&D to verify preservation
+                db.update_play(p["id"], {"down": 2, "distance": 7, "dd_locked": 1})
+                out[p["id"]] = {
+                    "play_id": p["id"], "phase": "Defense", "play_type": "Pass", "formation": "Shotgun",
+                    "down": None, "distance": None, "ai_down": None, "ai_distance": None, "ai_dd_confidence": "none",
+                    "hash": "L", "direction": "Right", "result": "Complete", "yards_gained": 9,
+                    "notes": "Opponent pass completion", "ai_confidence": 0.9, "stage2_status": "done",
+                }
+            elif p["play_number"] == 2:
+                out[p["id"]] = {
+                    "play_id": p["id"], "phase": "Unknown", "play_type": "Run", "formation": "Pistol",
+                    "down": None, "distance": None, "ai_down": None, "ai_distance": None, "ai_dd_confidence": "none",
+                    "hash": "M", "direction": "Middle", "result": "Gain", "yards_gained": 4,
+                    "notes": "Jersey colors unclear", "ai_confidence": 0.85,
+                }
+            else:
+                out[p["id"]] = {
+                    "play_id": p["id"], "phase": "Offense", "play_type": "Run", "formation": "Shotgun",
+                    "down": 3, "distance": 2, "ai_down": 3, "ai_distance": 2, "ai_dd_confidence": "high",
+                    "hash": "R", "direction": "Left", "result": "Gain", "yards_gained": 5,
+                    "notes": "Clear sideline 3rd down", "ai_confidence": 0.92, "stage2_status": "done",
+                }
+        return out, []
+
+    job = db.create_analysis_job(g["id"])
+    res = run_gemini_analysis_job(
+        db,
+        settings,
+        g["id"],
+        job["id"],
+        replace_ai=True,
+        segment_analyzer=stage1_mock,
+        batch_analyzer=stage2_mock,
+        tracker=PipelineTracker(),
+        sleep_fn=lambda _: None,
+    )
+    assert res["status"] == "completed"
+    assert seen_game_ctx and seen_game_ctx[0]["opponent_jersey_color"] == "Black"
+
+    with TestClient(app) as c:
+        all_plays = c.get(f"/api/games/{g['id']}/plays").json()
+        assert [p["phase"] for p in all_plays] == ["Defense", "Unknown", "Offense"]
+        # Play 1 kept coach-locked D&D (2 & 7) when Stage 2 returned null
+        assert all_plays[0]["down"] == 2 and all_plays[0]["distance"] == 7
+        assert all_plays[0]["ai_down"] is None and all_plays[0]["ai_dd_confidence"] == "none"
+        # Play 2 (Unknown phase) stayed NULL D&D and surfaced in Needs Review
+        assert all_plays[1]["down"] is None and all_plays[1]["distance"] is None
+        nr = c.get(f"/api/games/{g['id']}/plays?needs_review=true").json()
+        assert any(p["id"] == all_plays[1]["id"] and any("Unknown unit" in r for r in p["needs_review_reasons"]) for p in nr)
+        # Play 3 persisted legible sideline D&D (3 & 2)
+        assert all_plays[2]["down"] == 3 and all_plays[2]["distance"] == 2
+
+
+
 
 
 

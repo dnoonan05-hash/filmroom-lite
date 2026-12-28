@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261228d" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261228e" />
 </head>
 <body>
   <header class="topbar">
@@ -296,6 +296,7 @@
                     <button class="pill" data-val="Offense">Off</button>
                     <button class="pill" data-val="Defense">Def</button>
                     <button class="pill" data-val="Special Teams">ST</button>
+                    <button class="pill" data-val="Unknown">Unk</button>
                   </div>
                 </div>
               </div>
@@ -492,11 +493,12 @@
 
       <div class="stats-toolbar stats-subtoolbar">
         <div class="stats-filters">
-          <div class="pill-group" id="statsPhaseFilter">
+          <div class="pill-group pill-wrap" id="statsPhaseFilter">
             <button class="pill active" data-phase="All">All Phases</button>
             <button class="pill" data-phase="Offense">Offense</button>
             <button class="pill" data-phase="Defense">Defense</button>
             <button class="pill" data-phase="Special Teams">Special Teams</button>
+            <button class="pill" data-phase="Unknown">Unknown</button>
           </div>
           <div class="pill-group" id="statsFormSourceFilter" title="Filter by Playbook vs Generic formations">
             <button class="pill active" data-fsrc="All">All Formations</button>
@@ -1123,7 +1125,7 @@
     </div>
   </div>
 
-  <script src="/static/charts.js?v=20261228d"></script>
-  <script src="/static/app.js?v=20261228d"></script>
+  <script src="/static/charts.js?v=20261228e"></script>
+  <script src="/static/app.js?v=20261228e"></script>
 </body>
 </html>

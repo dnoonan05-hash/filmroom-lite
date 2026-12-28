@@ -75,7 +75,7 @@ class _JobCancelledError(Exception):
     """Internal control-flow signal when user cancels an active pipeline job."""
 
 VALID_QUARTERS = {"1", "2", "3", "4", "OT"}
-VALID_PHASES = {"Offense", "Defense", "Special Teams"}
+VALID_PHASES = {"Offense", "Defense", "Special Teams", "Unknown"}
 VALID_HASHES = {"L", "M", "R"}
 VALID_PLAY_TYPES = {
     "Run",
@@ -115,6 +115,7 @@ class SegmentationResponseSchema(BaseModel):
 
 class SingleClipPlaySchema(BaseModel):
     quarter: str
+    jersey_check: str = ""
     phase: str
     ai_down: Optional[int] = None
     ai_distance: Optional[int] = None
@@ -171,6 +172,47 @@ STAGE2_PLAY_TYPE_PROOF_RULES = (
     "rather than guessing specific generic play names like \"44 Power\" unless clearly supported by what is on screen (leave `concept` empty \"\" if unsure)."
 )
 
+STAGE2_SIDELINE_DD_RULES = (
+    "VISUAL DOWN & DISTANCE CHECK (NEAR SIDELINE MARKERS ONLY): "
+    "Inspect the near sideline for the down box (flip-card showing 1, 2, 3, or 4) and the orange chain sticks / first-down marker "
+    "(plus scoreboard/referee arm signals if visible). "
+    "ONLY populate `down`, `distance`, `ai_down`, and `ai_distance` if the down box flip-card and/or orange chain sticks are actually legible in the clip. "
+    "NEVER guess or invent numbers — if obscured, cropped out, or too far away to read clearly, set `down`: null, `distance`: null, `ai_down`: null, `ai_distance`: null, and `ai_dd_confidence`: \"none\"."
+)
+
+
+def build_stage2_unit_and_dd_rules(
+    team_profile: dict[str, Any] | None = None,
+    game_context: dict[str, Any] | None = None,
+) -> str:
+    """Inject active team & opponent jersey colors directly into Stage 2 unit-detection instructions."""
+    profile = team_profile or {}
+    g_ctx = game_context or {}
+    team_name = str(profile.get("team_name") or "").strip() or "My Team"
+    home_col = str(profile.get("home_jersey_color") or "").strip()
+    away_col = str(profile.get("away_jersey_color") or "").strip()
+    game_ha = str(g_ctx.get("home_away") or "Home").strip()
+    opp_name = str(g_ctx.get("opponent") or "").strip() or "Opponent"
+    opp_col = str(g_ctx.get("opponent_jersey_color") or "").strip()
+    our_col = (away_col if game_ha.lower() == "away" else home_col) or home_col or away_col
+    helmet_notes = str(profile.get("helmet_pants_notes") or "").strip()
+
+    our_desc = f"{our_col}" if our_col else "NOT CONFIGURED (check helmets/team context)"
+    opp_desc = f"{opp_col}" if opp_col else "NOT CONFIGURED (opposite color of our team)"
+    extra = f" Helmet/pants cue: {helmet_notes}." if helmet_notes else ""
+
+    return (
+        f"OFFENSE / DEFENSE UNIT DETECTION (REQUIRED BEFORE `phase` / `side_of_ball`):\n"
+        f"- Active game role: {game_ha}\n"
+        f"- {team_name} jersey color (US): {our_desc}.{extra}\n"
+        f"- {opp_name} jersey color (OPPONENT): {opp_desc}.\n"
+        f"- Complete `jersey_check` (8-12 words) BEFORE setting `phase` (side_of_ball/unit): visually identify WHICH jersey color is lined up with the ball/center/QB at the snap.\n"
+        f"  * {team_name} ({our_col or 'our jerseys'}) on the ball/center/QB -> phase=\"Offense\".\n"
+        f"  * {opp_name} ({opp_col or 'opponent jerseys'}) on the ball/center/QB -> phase=\"Defense\".\n"
+        f"  * Kicking/punting/kickoff/FG/PAT formation -> phase=\"Special Teams\".\n"
+        f"  * If the jersey colors genuinely CANNOT be distinguished in this clip -> phase=\"Unknown\" (Python will set needs_review=1). NEVER default to \"Offense\"."
+    )
+
 PLAYBOOK_FIRST_RULES = (
     "PLAYBOOK-FIRST + GENERIC FALLBACK RULES: "
     "When tagging our team's snaps, match the EXACT playbook formation name (and playbook concept or defensive front) "
@@ -209,10 +251,11 @@ CLIP_ANALYSIS_PROMPT = f"""
 You are an expert American football video coordinator analysing a single already-sliced snap-to-whistle play clip.
 Watch the play clip carefully and return detailed coaching tags in compact JSON:
 - quarter: "1", "2", "3", "4", or "OT"
-- phase: "Offense", "Defense", or "Special Teams"
-- ai_down: integer 1, 2, 3, or 4 ONLY if visibly confirmed from sideline down markers, chains, scoreboard, or referee signals — NEVER guess when obscured or off-screen (return null when not visible or for kickoffs/PAT/2-pt tries)
-- ai_distance: integer yards to go (e.g., 10, 4) ONLY if visibly confirmed from the chain crew/first-down marker or scoreboard — NEVER guess when obscured (return null when not visible)
-- ai_dd_confidence: "high" (clear down box/chains/scoreboard), "medium" (partially visible marker or ref signal), "low" (brief/distant visual cue), or "none" (markers/chains/scoreboard not visible — ai_down and ai_distance must be null)
+- jersey_check: REQUIRED brief check (8-12 words) BEFORE phase identifying which jersey color is lined up with the ball/center/QB at the snap
+- phase: "Offense", "Defense", "Special Teams", or "Unknown" (unit/side_of_ball — NEVER default to "Offense" if jersey colors can't be distinguished)
+- ai_down: integer 1, 2, 3, or 4 ONLY if the near-sideline down box flip-card (1-4), chains, scoreboard, or ref signal is clearly legible — NEVER guess (return null when obscured, too far away, or for kickoffs/PAT/2-pt tries)
+- ai_distance: integer yards to go ONLY if visibly confirmed from the orange chain sticks/first-down marker or scoreboard — NEVER guess (return null when not legible)
+- ai_dd_confidence: "high" (clear down box flip-card/chains/scoreboard), "medium" (partially legible marker or ref signal), "low" (brief/distant cue), or "none" (not legible — down/distance/ai_down/ai_distance must ALL be null)
 - down: same as ai_down (nullable integer 1-4)
 - distance: same as ai_distance (nullable integer)
 - hash: "L" (left hash), "M" (middle), or "R" (right hash)
@@ -230,13 +273,12 @@ Watch the play clip carefully and return detailed coaching tags in compact JSON:
 - notes: ultra-short coaching observation (max 10 words, no quotes or newlines; note kickoff, PAT, or 2-pt try)
 - confidence: float between 0.0 and 1.0
 
-IMPORTANT ON DOWN & DISTANCE: Always check the sideline down box, chain crew, scoreboard, and referee arm/down signals in the clip. If those cues are obscured, out of frame, or unreadable, DO NOT GUESS — set ai_down: null, ai_distance: null, ai_dd_confidence: "none".
-
+{STAGE2_SIDELINE_DD_RULES}
 {STAGE2_PLAY_TYPE_PROOF_RULES}
 {PLAYBOOK_FIRST_RULES}
 {COMPACT_JSON_OUTPUT_RULES}
 Return ONLY compact JSON matching:
-{{"play":{{"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91}}}}
+{{"play":{{"quarter":"1","jersey_check":"Green jerseys aligned over ball with QB","phase":"Offense","ai_down":null,"ai_distance":null,"ai_dd_confidence":"none","down":null,"distance":null,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91}}}}
 """.strip()
 
 PLAY_EXTRACTION_PROMPT = f"""
@@ -337,9 +379,11 @@ def normalize_play_record(
     if ai_dd_confidence == "none":
         ai_down = None
         ai_distance = None
-
-    down = _parse_optional_down(raw.get("down")) if raw.get("down") is not None else ai_down
-    distance = _parse_optional_distance(raw.get("distance")) if raw.get("distance") is not None else ai_distance
+        down = None
+        distance = None
+    else:
+        down = _parse_optional_down(raw.get("down")) if raw.get("down") is not None else ai_down
+        distance = _parse_optional_distance(raw.get("distance")) if raw.get("distance") is not None else ai_distance
 
     try:
         yards = int(raw.get("yards_gained") or 0)
@@ -371,11 +415,12 @@ def normalize_play_record(
             "playbook" if str(raw.get("concept_source") or "").strip().lower() == "playbook" else "generic"
         )
 
+    raw_phase = raw.get("phase") or raw.get("side_of_ball") or raw.get("unit")
     return {
         "start_sec": round(start, 2),
         "end_sec": round(end, 2),
         "quarter": _pick_valid(raw.get("quarter"), VALID_QUARTERS, "1"),
-        "phase": _pick_valid(raw.get("phase"), VALID_PHASES, "Offense"),
+        "phase": _pick_valid(raw_phase, VALID_PHASES, "Unknown"),
         "down": down,
         "distance": distance,
         "ai_down": ai_down,
@@ -695,7 +740,10 @@ def _mark_dead_ball_if_detected(fields: dict[str, Any], raw_item: dict[str, Any]
         fields["ai_confidence"] = min(float(fields.get("ai_confidence") or 0.0), 0.25)
     else:
         fields["stage2_status"] = "done"
-        if str(fields.get("play_type") or "").strip().lower() == "unknown":
+        if (
+            str(fields.get("play_type") or "").strip().lower() == "unknown"
+            or str(fields.get("phase") or "").strip().lower() == "unknown"
+        ):
             fields["needs_review"] = 1
     return fields
 
@@ -1298,8 +1346,9 @@ def build_clip_analysis_prompt(
     game_context: dict[str, Any] | None = None,
 ) -> str:
     """Return Stage 2 single-clip Gemini analysis prompt including team/playbook context."""
+    unit_rules = build_stage2_unit_and_dd_rules(team_profile, game_context)
     ctx = build_team_playbook_context(team_profile, roster, playbook_files, playbook_items, game_context)
-    return CLIP_ANALYSIS_PROMPT + ctx
+    return unit_rules + "\n\n" + CLIP_ANALYSIS_PROMPT + ctx
 
 
 def parse_clip_analysis_json(raw_text: str, start_sec: float, end_sec: float) -> dict[str, Any]:
@@ -1554,8 +1603,11 @@ def build_batch_clip_analysis_prompt(
         for item in batch_manifest
     ]
     expected_ids = [int(item["play_id"]) for item in batch_manifest]
+    unit_rules = build_stage2_unit_and_dd_rules(team_profile, game_context)
     base_prompt = f"""
 You are an expert American football video coordinator analysing a concatenated mini-reel containing {len(batch_manifest)} sequential snap-to-whistle play clips (dead time has already been removed).
+
+{unit_rules}
 
 PLAYS IN THIS MINI-REEL (exact timestamps relative to the start of this mini-reel):
 {chr(10).join(windows_lines)}
@@ -1563,10 +1615,11 @@ PLAYS IN THIS MINI-REEL (exact timestamps relative to the start of this mini-ree
 For EVERY play listed above (expected play_id list: {expected_ids}), watch its exact timestamp window and tag all coaching fields:
 - play_id: integer matching the exact play_id from the list above (REQUIRED)
 - quarter: "1", "2", "3", "4", or "OT"
-- phase: "Offense", "Defense", or "Special Teams"
-- ai_down: integer 1, 2, 3, or 4 ONLY if visibly confirmed from sideline down markers, chains, scoreboard, or referee signals — NEVER guess when obscured or off-screen (return null when not visible or for kickoffs/PAT/2-pt tries)
-- ai_distance: integer yards to go (e.g., 10, 4) ONLY if visibly confirmed from the chain crew/first-down marker or scoreboard — NEVER guess when obscured (return null when not visible)
-- ai_dd_confidence: "high" (clear down box/chains/scoreboard), "medium" (partially visible marker or ref signal), "low" (brief/distant visual cue), or "none" (markers/chains/scoreboard not visible — ai_down and ai_distance must be null)
+- jersey_check: REQUIRED brief check (8-12 words) BEFORE phase identifying which jersey color is lined up with the ball/center/QB at the snap
+- phase: "Offense", "Defense", "Special Teams", or "Unknown" (unit/side_of_ball — NEVER default to "Offense" if jersey colors can't be distinguished)
+- ai_down: integer 1, 2, 3, or 4 ONLY if the near-sideline down box flip-card (1-4), chains, scoreboard, or ref signal is clearly legible — NEVER guess (return null when obscured, too far away, or for kickoffs/PAT/2-pt tries)
+- ai_distance: integer yards to go ONLY if visibly confirmed from the orange chain sticks/first-down marker or scoreboard — NEVER guess (return null when not legible)
+- ai_dd_confidence: "high" (clear down box flip-card/chains/scoreboard), "medium" (partially legible marker or ref signal), "low" (brief/distant cue), or "none" (not legible — down/distance/ai_down/ai_distance must ALL be null)
 - down: same as ai_down (nullable integer 1-4)
 - distance: same as ai_distance (nullable integer)
 - hash: "L" (left hash), "M" (middle), or "R" (right hash)
@@ -1585,13 +1638,12 @@ For EVERY play listed above (expected play_id list: {expected_ids}), watch its e
 - confidence: float between 0.0 and 1.0
 - is_dead_ball: true if this clip has no live snap/kickoff (dead ball, huddle, timeout, ref ball spot, warmup), else false
 
-IMPORTANT ON DOWN & DISTANCE: Always check the sideline down box, chain crew, scoreboard, and referee arm/down signals in every clip. If obscured or unreadable, DO NOT GUESS — set ai_down: null, ai_distance: null, ai_dd_confidence: "none".
-
+{STAGE2_SIDELINE_DD_RULES}
 {STAGE2_PLAY_TYPE_PROOF_RULES}
 {PLAYBOOK_FIRST_RULES}
 {COMPACT_JSON_OUTPUT_RULES}
 Return ONLY a compact JSON array with EXACTLY {len(batch_manifest)} objects — one object per play_id in {expected_ids}:
-[{{"play_id":{expected_ids[0]},"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91,"is_dead_ball":false}}]
+[{{"play_id":{expected_ids[0]},"quarter":"1","jersey_check":"Green jerseys aligned over ball with QB","phase":"Offense","ai_down":null,"ai_distance":null,"ai_dd_confidence":"none","down":null,"distance":null,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91,"is_dead_ball":false}}]
 """.strip()
     ctx = build_team_playbook_context(team_profile, roster, playbook_files, playbook_items, game_context)
     return base_prompt + ctx
@@ -2649,12 +2701,24 @@ def _run_stage2_analysis_entries(
                 }
                 _mark_dead_ball_if_detected(update_fields, raw_item=tagged)
                 if update_fields:
+                    existing_row = db.get_play(play["id"])
+                    if existing_row and existing_row.get("dd_locked"):
+                        update_fields.pop("down", None)
+                        update_fields.pop("distance", None)
+                    else:
+                        if update_fields.get("down") is None and existing_row and existing_row.get("down") is not None:
+                            update_fields.pop("down", None)
+                        if update_fields.get("distance") is None and existing_row and existing_row.get("distance") is not None:
+                            update_fields.pop("distance", None)
                     db.update_play(play["id"], update_fields)
                     logger.info(
-                        "Stage 2 SQLite saved play_id=%d (stage2_status=%s, play_type=%s)",
+                        "Stage 2 SQLite saved play_id=%d (stage2_status=%s, phase=%s, play_type=%s, down=%s, distance=%s)",
                         play["id"],
                         update_fields.get("stage2_status"),
+                        update_fields.get("phase"),
                         update_fields.get("play_type"),
+                        update_fields.get("down"),
+                        update_fields.get("distance"),
                     )
         return flagged_missing_play_ids
 
@@ -2822,6 +2886,14 @@ def _run_stage2_analysis_entries(
                 _mark_dead_ball_if_detected(update_fields, raw_item=tagged)
             if update_fields:
                 existing_row = db.get_play(pid)
+                if existing_row and existing_row.get("dd_locked"):
+                    update_fields.pop("down", None)
+                    update_fields.pop("distance", None)
+                else:
+                    if update_fields.get("down") is None and existing_row and existing_row.get("down") is not None:
+                        update_fields.pop("down", None)
+                    if update_fields.get("distance") is None and existing_row and existing_row.get("distance") is not None:
+                        update_fields.pop("distance", None)
                 existing_notes = str((existing_row or {}).get("notes") or "")
                 if "long clip (>22s)" in existing_notes.lower():
                     update_fields["needs_review"] = 1
@@ -2830,11 +2902,14 @@ def _run_stage2_analysis_entries(
                         update_fields["notes"] = f"{LONG_CLIP_NOTE} | {cur_notes}".strip(" |") if cur_notes else LONG_CLIP_NOTE
                 db.update_play(pid, update_fields)
                 logger.info(
-                    "Stage 2 SQLite saved play_id=%d (stage2_status=%s, needs_review=%s, play_type=%s)",
+                    "Stage 2 SQLite saved play_id=%d (stage2_status=%s, needs_review=%s, phase=%s, play_type=%s, down=%s, distance=%s)",
                     pid,
                     update_fields.get("stage2_status"),
                     update_fields.get("needs_review"),
+                    update_fields.get("phase"),
                     update_fields.get("play_type"),
+                    update_fields.get("down"),
+                    update_fields.get("distance"),
                 )
 
         # Flag any play_ids still missing/failed as stage2_error (visible in Needs Review) and CONTINUE!
