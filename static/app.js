@@ -1727,8 +1727,8 @@
     const h = state.health;
     if (!h) return;
     const p = h.proxy_spec;
-    const segModel = h.gemini_segmentation_model || "models/gemini-3.5-flash-lite";
-    const segLvl = h.gemini_segmentation_thinking_level || "minimal";
+    const segModel = h.gemini_segmentation_model || "models/gemini-3.8-flash";
+    const segLvl = h.gemini_segmentation_thinking_level || "low";
     const anaModel = h.gemini_analysis_model || h.gemini_model || "models/gemini-3.8-flash";
     const anaLvl = h.gemini_analysis_thinking_level || h.gemini_thinking_level || "medium";
     const rpmDelay = h.gemini_analysis_rpm_delay_sec ?? 13;
@@ -1884,7 +1884,7 @@
     idle: "Idle",
     downloading: "Downloading",
     importing: "Importing / Probing",
-    proxying: "Building 5-min Proxies",
+    proxying: "Building 2-min Proxies",
     uploading: "Uploading to Gemini",
     analyzing: "Analysing with Gemini",
     slicing: "Slicing Clips",

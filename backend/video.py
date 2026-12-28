@@ -213,10 +213,10 @@ def slice_play_clip(
 
 def compute_segment_windows(
     duration_sec: float,
-    segment_seconds: int = 300,
-    overlap_seconds: int = 20,
+    segment_seconds: int = 120,
+    overlap_seconds: int = 15,
 ) -> list[tuple[float, float]]:
-    """Compute [start, end] windows of segment_seconds (default 5m) with tail overlap."""
+    """Compute [start, end] windows of segment_seconds (default 2m / 120s) with tail overlap."""
     if duration_sec <= 0:
         return [(0.0, 0.0)]
     if duration_sec <= segment_seconds:

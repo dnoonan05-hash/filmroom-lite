@@ -47,6 +47,7 @@ logger.propagate = False
 
 PLAY_PAD_BEFORE_SEC = 2.0
 PLAY_PAD_AFTER_SEC = 3.5
+MIN_RAW_PLAY_DURATION_SEC = 2.0
 STAGE2_FILE_ACTIVE_TIMEOUT_SEC = 90
 STAGE2_GENERATE_TIMEOUT_SEC = 120
 STAGE2_BATCH_TIMEOUT_SEC = 150
@@ -57,7 +58,7 @@ UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB resumable upload chunks
 INLINE_CLIP_MAX_BYTES = 15 * 1024 * 1024  # 15 MiB inline threshold for sliced play clips
 DEFAULT_MAX_OUTPUT_TOKENS = 32768
 SEGMENT_MAX_RETRIES = 2  # Up to 2 retries (3 total attempts) per segment on parse/transient failures
-FALLBACK_GEMINI_MODEL = DEFAULT_GEMINI_SEGMENTATION_MODEL
+FALLBACK_GEMINI_MODEL = "models/gemini-3.5-flash-lite"
 VALID_THINKING_LEVELS = {"minimal", "low", "medium", "high"}
 
 _DEAD_BALL_RE = re.compile(
@@ -518,8 +519,37 @@ def parse_gemini_plays_json(
     return results
 
 
+def filter_valid_stage1_plays(
+    plays: list[dict[str, Any]],
+    min_duration_sec: float = MIN_RAW_PLAY_DURATION_SEC,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split Stage 1 plays into (valid, discarded), rejecting any play with end <= start or duration < min_duration_sec."""
+    valid: list[dict[str, Any]] = []
+    discarded: list[dict[str, Any]] = []
+    for p in plays:
+        try:
+            start = float(p.get("start_sec"))  # type: ignore[arg-type]
+            end = float(p.get("end_sec"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            discarded.append(p)
+            continue
+        raw_dur = end - start
+        if end <= start or raw_dur < min_duration_sec:
+            logger.warning(
+                "Stage 1 discarding invalid/too-short clip: start_sec=%.2f end_sec=%.2f (raw duration=%.2fs < %.1fs)",
+                start,
+                end,
+                raw_dur,
+                min_duration_sec,
+            )
+            discarded.append(p)
+            continue
+        valid.append(p)
+    return valid, discarded
+
+
 def parse_stage1_segmentation_json(text: str, offset_sec: float = 0.0) -> list[dict[str, Any]]:
-    """Parse Stage 1 segmentation JSON without inserting placeholder Run/Shotgun/Middle tags."""
+    """Parse Stage 1 segmentation JSON without placeholder tags, discarding clips with raw (end - start) < 2.0s."""
     cleaned = strip_markdown_fences(text)
     if not cleaned:
         raise json.JSONDecodeError("Empty Gemini Stage 1 JSON response", cleaned, 0)
@@ -546,15 +576,36 @@ def parse_stage1_segmentation_json(text: str, offset_sec: float = 0.0) -> list[d
     for item in raw_plays or []:
         if not isinstance(item, dict):
             continue
-        try:
-            start = float(item.get("start_sec", 0.0)) + offset_sec
-            end = float(item.get("end_sec", start + 5.0)) + offset_sec
-        except (TypeError, ValueError):
+        if item.get("start_sec") is None or item.get("end_sec") is None:
+            logger.warning("Stage 1 discarding clip missing start_sec/end_sec: %s", item)
             continue
-        if start < 0:
-            start = 0.0
-        if end <= start + 0.5:
-            end = start + 4.5
+        try:
+            raw_start = float(item["start_sec"])
+            raw_end = float(item["end_sec"])
+        except (TypeError, ValueError):
+            logger.warning("Stage 1 discarding clip with non-numeric timestamps: %s", item)
+            continue
+        raw_dur = raw_end - raw_start
+        if raw_end <= raw_start or raw_dur < MIN_RAW_PLAY_DURATION_SEC:
+            logger.warning(
+                "Stage 1 discarding invalid/too-short raw clip: raw_start=%.2f raw_end=%.2f (raw duration=%.2fs < %.1fs)",
+                raw_start,
+                raw_end,
+                raw_dur,
+                MIN_RAW_PLAY_DURATION_SEC,
+            )
+            continue
+        start = max(0.0, raw_start + offset_sec)
+        end = raw_end + offset_sec
+        if end <= start or (end - start) < MIN_RAW_PLAY_DURATION_SEC:
+            logger.warning(
+                "Stage 1 discarding clamped clip: start=%.2f end=%.2f (duration=%.2fs < %.1fs)",
+                start,
+                end,
+                end - start,
+                MIN_RAW_PLAY_DURATION_SEC,
+            )
+            continue
         try:
             conf = float(item.get("confidence", 0.75))
             conf = max(0.0, min(1.0, round(conf, 2)))
@@ -2114,9 +2165,20 @@ def run_gemini_analysis_job(
                         )
                     sleep_fn(wait_s)
 
+            if use_two_stage:
+                seg_plays, dropped_plays = filter_valid_stage1_plays(seg_plays, MIN_RAW_PLAY_DURATION_SEC)
+                if dropped_plays:
+                    logger.info(
+                        "Stage 1 segment %d/%d: discarded %d invalid/short (<%.1fs) clip(s)",
+                        idx,
+                        len(segments),
+                        len(dropped_plays),
+                        MIN_RAW_PLAY_DURATION_SEC,
+                    )
+
             seg_len = float(getattr(seg, "end_offset_sec", 0) - getattr(seg, "start_offset_sec", 0))
             logger.info(
-                "Stage 1 segment %d/%d (%.0fs): %d live play(s) detected",
+                "Stage 1 segment %d/%d (%.0fs): %d valid live play(s) detected",
                 idx,
                 len(segments),
                 seg_len,
@@ -2164,7 +2226,21 @@ def run_gemini_analysis_job(
                 raise _JobCancelledError("Job cancelled by user during Stage 1.")
 
         checkpointed_ids = {p["id"] for p in checkpointed_plays}
-        target_plays = [p for p in db.list_plays(game_id) if p["id"] in checkpointed_ids]
+        target_plays = sorted(
+            (p for p in db.list_plays(game_id) if p["id"] in checkpointed_ids),
+            key=lambda p: (float(p["start_sec"]), float(p["end_sec"]), int(p["id"])),
+        )
+        # Re-verify duration >= 2.0s & end > start before numbering/padding/slicing
+        if use_two_stage and target_plays:
+            target_plays, bad_plays = filter_valid_stage1_plays(target_plays, MIN_RAW_PLAY_DURATION_SEC)
+            for bp in bad_plays:
+                db.delete_play(bp["id"])
+        db.renumber_plays(game_id)
+        valid_ids = {p["id"] for p in target_plays}
+        target_plays = sorted(
+            (p for p in db.list_plays(game_id) if p["id"] in valid_ids),
+            key=lambda p: (float(p["start_sec"]), int(p["play_number"]), int(p["id"])),
+        )
         deduped = target_plays
 
         # Stage 1c (Clip Slicing) + Stage 2 (Detailed Per-Clip Analysis via models/gemini-3.8-flash)
@@ -2172,7 +2248,7 @@ def run_gemini_analysis_job(
             total_clips = len(target_plays)
             sliced_entries: list[tuple[dict[str, Any], Path]] = []
 
-            # Pad every play window (-2.0s / +3.5s, clamped, no overlap) before ffmpeg slicing
+            # Pad every validated play window (-2.0s / +3.5s, clamped, no overlap) in chronological order
             video_duration = max((float(sg.end_offset_sec) for sg in segments), default=0.0) or None
             padded_by_id = {pp["id"]: pp for pp in pad_play_window(target_plays, video_duration)}
             for tp in target_plays:
@@ -2180,6 +2256,13 @@ def run_gemini_analysis_job(
                 if pp and (pp["start_sec"] != tp["start_sec"] or pp["end_sec"] != tp["end_sec"]):
                     db.update_play(tp["id"], {"start_sec": pp["start_sec"], "end_sec": pp["end_sec"]})
                     tp["start_sec"], tp["end_sec"] = pp["start_sec"], pp["end_sec"]
+            # Final sort + sequential play_number (1, 2, 3...) strictly by start_sec before slicing
+            db.renumber_plays(game_id)
+            target_plays = sorted(
+                (p for p in db.list_plays(game_id) if p["id"] in valid_ids),
+                key=lambda p: (int(p["play_number"]), float(p["start_sec"]), int(p["id"])),
+            )
+            deduped = target_plays
 
             # Stage 1c: Slice individual play clips sequentially via fast lossless stream copy (-c copy)
             t_slice_all = time.monotonic()

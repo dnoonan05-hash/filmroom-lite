@@ -1075,7 +1075,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         game_id: int,
         background_tasks: BackgroundTasks,
         replace_ai: bool = Query(default=True),
-        segment_seconds: int | None = Query(default=None, ge=180, le=1800),
+        segment_seconds: int | None = Query(default=None, ge=60, le=1800),
     ) -> dict[str, Any]:
         game = db.get_game(game_id)
         if not game:

@@ -1065,10 +1065,10 @@ def test_gemini_38_config_thinking_level_429_backoff_and_env_override(client, mo
         "GEMINI_ANALYSIS_RPM_DELAY_SEC",
     ):
         monkeypatch.delenv(env_key, raising=False)
-    assert DEFAULT_GEMINI_SEGMENTATION_MODEL == "models/gemini-3.5-flash-lite"
+    assert DEFAULT_GEMINI_SEGMENTATION_MODEL == "models/gemini-3.8-flash"
     assert DEFAULT_GEMINI_ANALYSIS_MODEL == "models/gemini-3.8-flash"
     h0 = c.get("/api/health").json()
-    assert h0["gemini_segmentation_model"] == "models/gemini-3.5-flash-lite"
+    assert h0["gemini_segmentation_model"] == "models/gemini-3.8-flash"
     assert h0["gemini_segmentation_thinking_level"] == "low"
     assert h0["gemini_analysis_model"] == "models/gemini-3.8-flash"
     assert h0["gemini_analysis_thinking_level"] == "medium"
@@ -1299,14 +1299,13 @@ def test_two_stage_batched_mini_reel_validation_retry_and_cleanup(tmp_path: Path
         assert res["status"] == "completed"
         assert res["plays_detected"] == 4
         assert res["proxies_cleaned"] == 1
-        assert "models/gemini-3.5-flash-lite" in res["message"]
         assert "models/gemini-3.8-flash" in res["message"]
         assert "batch=3" in res["message"]
         assert "1 play(s) flagged" in res["message"]
 
         # Stage 1 checks
         assert len(stage1_calls) == 1
-        assert stage1_calls[0]["model"] == "models/gemini-3.5-flash-lite"
+        assert stage1_calls[0]["model"] == "models/gemini-3.8-flash"
         assert stage1_calls[0]["thinking_level"] == "low"
         assert stage1_calls[0]["prompt"] == PLAY_SEGMENTATION_PROMPT
         assert not stage1_calls[0]["segment_path"].exists()
@@ -1858,4 +1857,92 @@ def test_cancel_pipeline_endpoint_and_resume_validation(client):
     gid = games[0]["id"]
     r2 = c.post(f"/api/games/{gid}/resume-stage2")
     assert r2.status_code == 400
+
+
+def test_stage1_discards_short_or_inverted_clips_and_sorts_before_numbering(tmp_path: Path, cached_demo_mp4: Path, monkeypatch):
+    import json as _json
+    from backend.config import DEFAULT_GEMINI_SEGMENTATION_MODEL, get_settings
+    from backend.gemini_analyzer import (
+        parse_stage1_segmentation_json,
+        run_gemini_analysis_job,
+    )
+    from backend.pipeline_status import PipelineTracker
+    from backend.video import compute_segment_windows
+
+    # 1. Defaults: models/gemini-3.8-flash (low), 120s chunks with 15s overlap
+    monkeypatch.delenv("GEMINI_SEGMENTATION_MODEL", raising=False)
+    monkeypatch.delenv("PROXY_SEGMENT_SECONDS", raising=False)
+    monkeypatch.delenv("PROXY_OVERLAP_SECONDS", raising=False)
+    assert DEFAULT_GEMINI_SEGMENTATION_MODEL == "models/gemini-3.8-flash"
+    assert compute_segment_windows(300) == [(0.0, 135.0), (120.0, 255.0), (240.0, 300.0)]
+
+    # 2. Strict raw duration validation: reject 0.0s, inverted, 1.9s, and missing end_sec
+    raw_json = _json.dumps({
+        "plays": [
+            {"start_sec": 10.0, "end_sec": 10.0, "confidence": 0.9},   # 0.0s -> discard
+            {"start_sec": 25.0, "end_sec": 22.0, "confidence": 0.9},   # inverted -> discard
+            {"start_sec": 30.0, "end_sec": 31.9, "confidence": 0.9},   # 1.9s < 2.0s -> discard
+            {"start_sec": 40.0, "confidence": 0.9},                    # missing end_sec -> discard
+            {"start_sec": 50.0, "end_sec": 52.0, "confidence": 0.85},  # exactly 2.0s -> keep
+            {"start_sec": 12.0, "end_sec": 20.5, "confidence": 0.95},  # 8.5s -> keep
+        ]
+    })
+    parsed = parse_stage1_segmentation_json(raw_json, offset_sec=120.0)
+    assert len(parsed) == 2
+    assert [(p["start_sec"], p["end_sec"]) for p in parsed] == [(170.0, 172.0), (132.0, 140.5)]
+
+    # 3. End-to-end Stage 1: out-of-order + short play filtered and sorted strictly by start_sec before numbering/slicing
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    db = Database(settings.db_path)
+    g = db.create_game(title="Order Test", video_path=str(cached_demo_mp4), duration_sec=60.0)
+
+    def out_of_order_stage1(seg, api_key, model_name, **_kwargs):
+        return [
+            {"start_sec": 42.0, "end_sec": 48.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},
+            {"start_sec": 20.0, "end_sec": 20.8, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},  # <2.0s -> discarded
+            {"start_sec": 10.0, "end_sec": 16.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},
+        ]
+
+    seen_order: list[int] = []
+
+    def batch_ok(entries, **_kwargs):
+        out = {}
+        for p, _ in entries:
+            seen_order.append(p["play_number"])
+            out[p["id"]] = {
+                "play_id": p["id"],
+                "play_type": "Run",
+                "formation": "Shotgun",
+                "phase": "Offense",
+                "hash": "M",
+                "direction": "Middle",
+                "result": "Gain",
+                "yards_gained": 5,
+                "notes": "Clean",
+                "ai_confidence": 0.9,
+                "stage2_status": "done",
+            }
+        return out, []
+
+    job = db.create_analysis_job(g["id"])
+    res = run_gemini_analysis_job(
+        db,
+        settings,
+        g["id"],
+        job["id"],
+        replace_ai=True,
+        segment_analyzer=out_of_order_stage1,
+        batch_analyzer=batch_ok,
+        tracker=PipelineTracker(),
+        sleep_fn=lambda _: None,
+    )
+    assert res["status"] == "completed"
+    plays = db.list_plays(g["id"])
+    assert len(plays) == 2
+    assert [p["play_number"] for p in plays] == [1, 2]
+    assert plays[0]["start_sec"] < plays[1]["start_sec"]
+    assert plays[0]["start_sec"] == 8.0 and plays[0]["end_sec"] == 19.5  # 10-2, 16+3.5
+    assert plays[1]["start_sec"] == 40.0 and plays[1]["end_sec"] == 51.5  # 42-2, 48+3.5
+    assert seen_order == [1, 2]
+
 

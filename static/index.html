@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261228a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261228b" />
 </head>
 <body>
   <header class="topbar">
@@ -704,7 +704,7 @@
           <div class="card-header">
             <div>
               <h2>Gemini AI Pre-Tagging &amp; Storage</h2>
-              <span class="muted">720p @ 5fps (~900kbps) 5-min proxy segments &middot; auto-deleted after tagging</span>
+              <span class="muted">720p @ 5fps (~900kbps) 2-min proxy segments &middot; auto-deleted after tagging</span>
             </div>
           </div>
 
@@ -729,8 +729,9 @@
           </div>
 
           <div class="action-row wrap-row">
-            <select id="selProxySegDuration" class="game-select" style="max-width:210px" aria-label="Proxy segment length" title="5-min segments with 20s overlap keep Stage 1 focused and compact; cached segments are reused on retry">
-              <option value="300">5-min segments (default)</option>
+            <select id="selProxySegDuration" class="game-select" style="max-width:210px" aria-label="Proxy segment length" title="2-min (120s) segments with 15s overlap deliver accurate Stage 1 timestamps; cached segments are reused on retry">
+              <option value="120">2-min segments (default)</option>
+              <option value="300">5-min segments</option>
               <option value="600">10-min segments</option>
               <option value="900">15-min segments</option>
             </select>
@@ -1112,7 +1113,7 @@
     </div>
   </div>
 
-  <script src="/static/charts.js?v=20261228a"></script>
-  <script src="/static/app.js?v=20261228a"></script>
+  <script src="/static/charts.js?v=20261228b"></script>
+  <script src="/static/app.js?v=20261228b"></script>
 </body>
 </html>
