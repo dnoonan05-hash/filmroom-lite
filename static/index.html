@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261228b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261228c" />
 </head>
 <body>
   <header class="topbar">
@@ -155,6 +155,7 @@
           <div id="mobilePlayStrip" class="mobile-play-strip" aria-label="Quick play switcher"></div>
           <div class="mobile-recalc-row">
             <button id="btnNeedsReviewFilterMobile" class="btn btn-ghost btn-xs">Needs Review (0)</button>
+            <button id="btnDeleteAllDeadBallMobile" class="btn btn-danger-ghost btn-xs hidden" title="Delete all non-confirmed DEAD BALL clips">Delete All DEAD BALL (0)</button>
             <button id="btnRecalcGameDDMobile" class="btn btn-secondary btn-xs">Recalculate D&amp;D &amp; Score Flags</button>
           </div>
 
@@ -176,6 +177,7 @@
               </div>
               <div class="queue-actions">
                 <button id="btnNeedsReviewFilter" class="btn btn-ghost btn-xs" title="Show only flagged plays (low AI confidence, D&amp;D conflict, score/2-pt flag, or missing phase)">Needs Review (0)</button>
+                <button id="btnDeleteAllDeadBall" class="btn btn-danger-ghost btn-xs hidden" title="Delete all non-confirmed clips flagged DEAD BALL in one click">Delete All DEAD BALL Clips (0)</button>
                 <button id="btnRecalcGameDD" class="btn btn-secondary btn-xs" title="Retroactively run D&amp;D chaining and sequence-based TD/2-Pt detection without re-running Gemini">Recalculate D&amp;D &amp; Score Flags</button>
                 <button id="btnAnalyzeFromQueue" class="btn btn-secondary btn-xs">AI Pre-Tag (Gemini)</button>
                 <button id="btnAddPlayQueue" class="btn btn-ghost btn-xs">+ Add Play</button>
@@ -1113,7 +1115,7 @@
     </div>
   </div>
 
-  <script src="/static/charts.js?v=20261228b"></script>
-  <script src="/static/app.js?v=20261228b"></script>
+  <script src="/static/charts.js?v=20261228c"></script>
+  <script src="/static/app.js?v=20261228c"></script>
 </body>
 </html>

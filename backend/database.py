@@ -605,6 +605,31 @@ class Database:
         self.renumber_plays(game_id)
         return True
 
+    def delete_dead_ball_plays(self, game_id: int) -> list[dict[str, Any]]:
+        """Delete all non-confirmed plays flagged DEAD BALL (stage2_status='dead_ball' or notes containing DEAD BALL)."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM plays
+                WHERE game_id = ?
+                  AND status != 'confirmed'
+                  AND (
+                    LOWER(COALESCE(stage2_status, '')) = 'dead_ball'
+                    OR UPPER(COALESCE(notes, '')) LIKE '%DEAD BALL%'
+                  )
+                ORDER BY play_number ASC, id ASC
+                """,
+                (game_id,),
+            ).fetchall()
+            deleted = [dict(r) for r in rows]
+            if deleted:
+                ids = [int(r["id"]) for r in deleted]
+                placeholders = ",".join("?" for _ in ids)
+                conn.execute(f"DELETE FROM plays WHERE id IN ({placeholders})", ids)
+        if deleted:
+            self.renumber_plays(game_id)
+        return deleted
+
     def renumber_plays(self, game_id: int) -> None:
         with self.connect() as conn:
             rows = conn.execute(

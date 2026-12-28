@@ -1069,7 +1069,7 @@ def test_gemini_38_config_thinking_level_429_backoff_and_env_override(client, mo
     assert DEFAULT_GEMINI_ANALYSIS_MODEL == "models/gemini-3.8-flash"
     h0 = c.get("/api/health").json()
     assert h0["gemini_segmentation_model"] == "models/gemini-3.8-flash"
-    assert h0["gemini_segmentation_thinking_level"] == "low"
+    assert h0["gemini_segmentation_thinking_level"] == "medium"
     assert h0["gemini_analysis_model"] == "models/gemini-3.8-flash"
     assert h0["gemini_analysis_thinking_level"] == "medium"
     assert h0["gemini_analysis_rpm_delay_sec"] == 13.0
@@ -1306,7 +1306,7 @@ def test_two_stage_batched_mini_reel_validation_retry_and_cleanup(tmp_path: Path
         # Stage 1 checks
         assert len(stage1_calls) == 1
         assert stage1_calls[0]["model"] == "models/gemini-3.8-flash"
-        assert stage1_calls[0]["thinking_level"] == "low"
+        assert stage1_calls[0]["thinking_level"] == "medium"
         assert stage1_calls[0]["prompt"] == PLAY_SEGMENTATION_PROMPT
         assert not stage1_calls[0]["segment_path"].exists()
 
@@ -1675,8 +1675,9 @@ def test_stage1_defaults_5min_20s_overlap_low(monkeypatch):
 
     monkeypatch.delenv("PROXY_SEGMENT_SECONDS", raising=False)
     monkeypatch.delenv("PROXY_OVERLAP_SECONDS", raising=False)
-    assert DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL == "low"
+    assert DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL == "medium"
     assert "EVERY live snap" in PLAY_SEGMENTATION_PROMPT
+    assert "25-45" in PLAY_SEGMENTATION_PROMPT
     # No target play-count quota in prompt; explicitly includes opening kickoff & special teams
     assert "6-15" not in PLAY_SEGMENTATION_PROMPT
     assert "opening kickoff" in PLAY_SEGMENTATION_PROMPT.lower()
@@ -2028,6 +2029,88 @@ def test_demo_game_does_not_reappear_after_delete_and_restart(tmp_path: Path):
         games3 = c3.get("/api/games").json()
         assert len(games3) == 1
         assert games3[0]["title"] == "Warriors Varsity"
+
+
+def test_long_clip_guard_and_bulk_delete_dead_ball(tmp_path: Path, cached_demo_mp4: Path):
+    import json as _json
+    from backend.gemini_analyzer import (
+        LONG_CLIP_NOTE,
+        parse_stage1_segmentation_json,
+        run_gemini_analysis_job,
+    )
+    from backend.pipeline_status import PipelineTracker
+
+    # 1. Raw clip > 22s gets flagged needs_review=1 with merged-plays warning; <= 22s does not
+    raw = _json.dumps({
+        "plays": [
+            {"start_sec": 10.0, "end_sec": 32.0, "confidence": 0.9},   # 22.0s exact -> ok
+            {"start_sec": 40.0, "end_sec": 91.5, "confidence": 0.85},  # 51.5s > 22s -> flagged
+        ]
+    })
+    parsed = parse_stage1_segmentation_json(raw, offset_sec=0.0)
+    assert len(parsed) == 2
+    assert parsed[0]["needs_review"] == 0 and parsed[0]["notes"] == ""
+    assert parsed[1]["needs_review"] == 1 and parsed[1]["notes"] == LONG_CLIP_NOTE
+
+    # 2. Long-clip flag survives Stage 2 tagging overwrite, and Stage 2 dead-ball tags get bulk-deleted cleanly
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    db = Database(settings.db_path)
+    app = create_app(settings=settings, seed_demo=False)
+    g = db.create_game(title="Long & DeadBall Test", video_path=str(cached_demo_mp4), duration_sec=60.0)
+
+    def stage1_mock(seg, api_key, model_name, **_kwargs):
+        return [
+            {"start_sec": 2.0, "end_sec": 8.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},
+            {"start_sec": 10.0, "end_sec": 36.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},  # 26s raw > 22s
+            {"start_sec": 40.0, "end_sec": 46.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},
+        ]
+
+    def stage2_mock(entries, **_kwargs):
+        out = {}
+        for p, _ in entries:
+            if p["play_number"] == 1:
+                out[p["id"]] = {"play_id": p["id"], "play_type": "Run", "formation": "Shotgun", "phase": "Offense", "hash": "L", "direction": "Left", "result": "Gain", "yards_gained": 0, "notes": "DEAD BALL no snap", "ai_confidence": 0.2, "stage2_status": "dead_ball", "needs_review": 1}
+            elif p["play_number"] == 2:
+                out[p["id"]] = {"play_id": p["id"], "play_type": "Pass", "formation": "Trips", "phase": "Offense", "hash": "M", "direction": "Right", "result": "Complete", "yards_gained": 14, "notes": "Slant completion", "ai_confidence": 0.92, "stage2_status": "done"}
+            else:
+                out[p["id"]] = {"play_id": p["id"], "play_type": "Run", "formation": "Pistol", "phase": "Offense", "hash": "R", "direction": "Middle", "result": "Gain", "yards_gained": 5, "notes": "Inside zone", "ai_confidence": 0.91, "stage2_status": "done"}
+        return out, []
+
+    job = db.create_analysis_job(g["id"])
+    res = run_gemini_analysis_job(
+        db,
+        settings,
+        g["id"],
+        job["id"],
+        replace_ai=True,
+        segment_analyzer=stage1_mock,
+        batch_analyzer=stage2_mock,
+        tracker=PipelineTracker(),
+        sleep_fn=lambda _: None,
+    )
+    assert res["status"] == "completed"
+
+    with TestClient(app) as c:
+        plays = c.get(f"/api/games/{g['id']}/plays").json()
+        assert len(plays) == 3
+        # Play #2 kept its >22s merged-play flag even after Stage 2 wrote "Slant completion"
+        assert plays[1]["needs_review"] is True
+        assert LONG_CLIP_NOTE in plays[1]["notes"]
+        assert any("22s" in r for r in plays[1]["needs_review_reasons"])
+
+        # Add a confirmed play that happens to mention DEAD BALL — bulk delete must keep it!
+        c.post(f"/api/games/{g['id']}/plays", json={"start_sec": 50.0, "end_sec": 55.0, "status": "confirmed", "notes": "DEAD BALL confirmed keep"})
+
+        del_res = c.delete(f"/api/games/{g['id']}/plays/dead-ball")
+        assert del_res.status_code == 200
+        body = del_res.json()
+        assert body["deleted_count"] == 1
+        assert body["deleted_ids"] == [plays[0]["id"]]
+        remaining = body["plays"]
+        assert len(remaining) == 3
+        assert [p["play_number"] for p in remaining] == [1, 2, 3]
+        assert not Path(plays[0]["clip_path"]).exists()
+
 
 
 

@@ -48,6 +48,8 @@ logger.propagate = False
 PLAY_PAD_BEFORE_SEC = 2.0
 PLAY_PAD_AFTER_SEC = 3.5
 MIN_RAW_PLAY_DURATION_SEC = 2.0
+MAX_RAW_PLAY_DURATION_SEC = 22.0
+LONG_CLIP_NOTE = "Long clip (>22s) - possible merged plays"
 STAGE1_FILE_ACTIVE_TIMEOUT_SEC = 90
 STAGE1_GENERATE_TIMEOUT_SEC = 90
 STAGE2_FILE_ACTIVE_TIMEOUT_SEC = 90
@@ -157,18 +159,17 @@ PLAYBOOK_FIRST_RULES = (
 
 PLAY_SEGMENTATION_PROMPT = f"""
 You are an American football film segmentation assistant processing a raw Veo sideline/endzone game video segment.
-Your ONLY task in Stage 1 is to detect EVERY live snap-to-whistle football play and return accurate clip timestamps RELATIVE TO THE START OF THIS VIDEO SEGMENT (in seconds).
+Your ONLY task in Stage 1 is to detect EVERY live snap-to-whistle football play in sequence and return accurate clip timestamps RELATIVE TO THE START OF THIS VIDEO SEGMENT (in seconds).
 
 INCLUDE (REQUIRED):
-- Every live offensive and defensive scrimmage play (and penalties/flags during live plays).
+- Every live offensive and defensive scrimmage play (including penalties/flags during live plays).
 - ALL special teams live plays: kickoffs (especially the opening kickoff), punts, field goals, PAT extra-point kicks, and 2-point conversion tries.
 
-STRICT LIVE-PLAY CRITERIA (avoid false positives):
-- For scrimmage plays, strictly require BOTH offensive and defensive line alignment pre-snap AND visible live snap movement through the tackle/whistle.
-- For kickoffs, punts, field goals, and PATs, require visible kicking formation/alignment AND live kick execution through the return/downing/whistle.
-- Do NOT apply any target play count — return only the plays you genuinely see (even 0 if this segment is dead time).
-- Do NOT clip huddles, referee ball spots, dead-ball intervals, walking between plays, pre-game warmups, halftime, or timeouts.
-- Do not merge back-to-back plays into one clip.
+HOW TO AVOID MISSED PLAYS & MERGED CLIPS:
+- During active live drives, snaps typically happen every ~25-45 seconds. If you notice a long gap (roughly 60+ seconds) inside an active 2-minute chunk, double-check that gap carefully for any missed snap, kickoff, punt, field goal, or PAT — without forcing or hallucinating plays during genuine dead time.
+- Each live play should be its own separate clip from snap/kickoff to whistle/tackle/dead ball (do NOT merge back-to-back plays into one long clip).
+- Include clips where offense and defense line up and execute a live snap/kick, even if the whistle is quick or the angle is wide/distant.
+- Skip obvious non-play intervals: pre-game warmups, halftime, timeouts, huddles, walking between plays, and referee ball spots.
 
 For each live play, return:
 - start_sec: float (the moment of the snap or kickoff approach; Python adds lead-in padding afterwards)
@@ -613,6 +614,16 @@ def parse_stage1_segmentation_json(text: str, offset_sec: float = 0.0) -> list[d
             conf = max(0.0, min(1.0, round(conf, 2)))
         except (TypeError, ValueError):
             conf = 0.75
+        is_long_clip = (end - start) > MAX_RAW_PLAY_DURATION_SEC
+        if is_long_clip:
+            logger.warning(
+                "Stage 1 long clip flagged: start=%.2f end=%.2f (raw duration=%.2fs > %.1fs) — %s",
+                start,
+                end,
+                end - start,
+                MAX_RAW_PLAY_DURATION_SEC,
+                LONG_CLIP_NOTE,
+            )
         results.append(
             {
                 "start_sec": round(start, 2),
@@ -635,10 +646,10 @@ def parse_stage1_segmentation_json(text: str, offset_sec: float = 0.0) -> list[d
                 "result": "",
                 "yards_gained": 0,
                 "jersey_number": "",
-                "notes": "",
+                "notes": LONG_CLIP_NOTE if is_long_clip else "",
                 "status": "ai_suggested",
                 "stage2_status": "pending",
-                "needs_review": 0,
+                "needs_review": 1 if is_long_clip else 0,
                 "ai_confidence": conf,
             }
         )
@@ -1953,7 +1964,7 @@ def run_gemini_analysis_job(
     """Two-stage Gemini 3.x pipeline with per-segment checkpointing, retry, and disk proxy reuse.
 
     Stage 1: Build (or reuse cached) 720p/5fps proxies -> detect snap-to-whistle play timestamps
-             via GEMINI_SEGMENTATION_MODEL (default models/gemini-3.5-flash-lite, thinking_level=low)
+             via GEMINI_SEGMENTATION_MODEL (default models/gemini-3.8-flash, thinking_level=medium)
              with per-segment SQLite checkpointing + up to 2 retries -> slice individual play clips via ffmpeg.
     Stage 2: Run detailed play/stat + playbook analysis ONLY on sliced play clips
              via GEMINI_ANALYSIS_MODEL (default models/gemini-3.8-flash, thinking_level=medium)
@@ -2288,6 +2299,25 @@ def run_gemini_analysis_job(
             target_plays, bad_plays = filter_valid_stage1_plays(target_plays, MIN_RAW_PLAY_DURATION_SEC)
             for bp in bad_plays:
                 db.delete_play(bp["id"])
+            for tp in target_plays:
+                raw_dur = float(tp["end_sec"]) - float(tp["start_sec"])
+                if raw_dur > MAX_RAW_PLAY_DURATION_SEC:
+                    prev_notes = str(tp.get("notes") or "").strip()
+                    new_notes = (
+                        prev_notes
+                        if "long clip (>22s)" in prev_notes.lower()
+                        else f"{prev_notes} {LONG_CLIP_NOTE}".strip()
+                    )
+                    logger.warning(
+                        "Stage 1 long clip flagged pre-pad (play_id=%d, raw=%.2fs > %.1fs): %s",
+                        tp["id"],
+                        raw_dur,
+                        MAX_RAW_PLAY_DURATION_SEC,
+                        LONG_CLIP_NOTE,
+                    )
+                    db.update_play(tp["id"], {"needs_review": 1, "notes": new_notes})
+                    tp["needs_review"] = 1
+                    tp["notes"] = new_notes
         db.renumber_plays(game_id)
         valid_ids = {p["id"] for p in target_plays}
         target_plays = sorted(
@@ -2762,6 +2792,13 @@ def _run_stage2_analysis_entries(
             if update_fields.get("stage2_status") not in ("dead_ball", "done"):
                 _mark_dead_ball_if_detected(update_fields, raw_item=tagged)
             if update_fields:
+                existing_row = db.get_play(pid)
+                existing_notes = str((existing_row or {}).get("notes") or "")
+                if "long clip (>22s)" in existing_notes.lower():
+                    update_fields["needs_review"] = 1
+                    cur_notes = str(update_fields.get("notes") or "").strip()
+                    if "long clip (>22s)" not in cur_notes.lower():
+                        update_fields["notes"] = f"{LONG_CLIP_NOTE} | {cur_notes}".strip(" |") if cur_notes else LONG_CLIP_NOTE
                 db.update_play(pid, update_fields)
                 logger.info(
                     "Stage 2 SQLite saved play_id=%d (stage2_status=%s, needs_review=%s, play_type=%s)",

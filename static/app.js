@@ -875,6 +875,11 @@
     const confirmedCount = state.plays.filter((p) => p.status === "confirmed").length;
     const conflictCount = state.plays.filter((p) => p.dd_status === "conflict").length;
     const needsReviewCount = state.plays.filter((p) => p.needs_review).length;
+    const deadBallCount = state.plays.filter(
+      (p) =>
+        p.status !== "confirmed" &&
+        (p.stage2_status === "dead_ball" || (p.notes || "").toUpperCase().includes("DEAD BALL"))
+    ).length;
     const visiblePlays = getVisiblePlays();
 
     // Update Needs Review filter buttons (desktop + mobile)
@@ -884,6 +889,16 @@
       btn.textContent = nrLabel;
       btn.classList.toggle("needs-review-active", state.needsReviewOnly);
     });
+    const dbBtn = $("btnDeleteAllDeadBall");
+    if (dbBtn) {
+      dbBtn.classList.toggle("hidden", deadBallCount === 0);
+      dbBtn.textContent = `Delete All DEAD BALL Clips (${deadBallCount})`;
+    }
+    const dbBtnM = $("btnDeleteAllDeadBallMobile");
+    if (dbBtnM) {
+      dbBtnM.classList.toggle("hidden", deadBallCount === 0);
+      dbBtnM.textContent = `Delete All DEAD BALL (${deadBallCount})`;
+    }
 
     // Update active Cut-Up Playlist banner
     const plBanner = $("playlistActiveBanner");
@@ -1728,7 +1743,7 @@
     if (!h) return;
     const p = h.proxy_spec;
     const segModel = h.gemini_segmentation_model || "models/gemini-3.8-flash";
-    const segLvl = h.gemini_segmentation_thinking_level || "low";
+    const segLvl = h.gemini_segmentation_thinking_level || "medium";
     const anaModel = h.gemini_analysis_model || h.gemini_model || "models/gemini-3.8-flash";
     const anaLvl = h.gemini_analysis_thinking_level || h.gemini_thinking_level || "medium";
     const rpmDelay = h.gemini_analysis_rpm_delay_sec ?? 13;
@@ -2569,6 +2584,46 @@
     };
     if ($("btnNeedsReviewFilter")) $("btnNeedsReviewFilter").addEventListener("click", toggleNeedsReview);
     if ($("btnNeedsReviewFilterMobile")) $("btnNeedsReviewFilterMobile").addEventListener("click", toggleNeedsReview);
+
+    const deleteAllDeadBallClips = async () => {
+      if (!state.activeGameId) return;
+      const targets = state.plays.filter(
+        (p) =>
+          p.status !== "confirmed" &&
+          (p.stage2_status === "dead_ball" || (p.notes || "").toUpperCase().includes("DEAD BALL"))
+      );
+      if (!targets.length) return;
+      const ok = await confirmDialog({
+        title: "Delete All DEAD BALL Clips?",
+        message: `Remove ${targets.length} non-confirmed clip(s) tagged DEAD BALL from this game and delete their sliced clip files? Confirmed plays are kept.`,
+        confirmLabel: `Delete ${targets.length} DEAD BALL Clip(s)`,
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const res = await api(`/api/games/${state.activeGameId}/plays/dead-ball`, { method: "DELETE" });
+        state.plays = res.plays || [];
+        const vis = getVisiblePlays();
+        if (vis.length) {
+          if (!vis.some((p) => p.id === state.selectedPlayId)) {
+            selectPlay(vis[0].id, false);
+          } else {
+            renderPlayQueue();
+            renderTagger();
+          }
+        } else {
+          state.selectedPlayId = null;
+          renderPlayQueue();
+          renderTagger();
+        }
+        showToast(`Deleted ${res.deleted_count} DEAD BALL clip(s)`);
+        loadStats().catch(() => {});
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+    if ($("btnDeleteAllDeadBall")) $("btnDeleteAllDeadBall").addEventListener("click", deleteAllDeadBallClips);
+    if ($("btnDeleteAllDeadBallMobile")) $("btnDeleteAllDeadBallMobile").addEventListener("click", deleteAllDeadBallClips);
 
     // Queue filters & Cut-Up Playlists
     const onQueueFilterChange = () => {

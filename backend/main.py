@@ -795,6 +795,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             reasons.append("stage2_error")
         if "[Stage 2 AI incomplete" in notes:
             reasons.append("Stage 2 AI incomplete")
+        if "long clip (>22s)" in notes.lower():
+            reasons.append("Long clip (>22s) - possible merged plays")
         if play.get("status") != "confirmed" and play.get("needs_review") and not reasons:
             reasons.append("Flagged for review")
         conf = play.get("ai_confidence")
@@ -933,6 +935,26 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
 
         updated = db.get_play(play_id)
         return _enrich_play_response(updated)  # type: ignore[arg-type]
+
+    @app.delete("/api/games/{game_id}/plays/dead-ball")
+    def delete_dead_ball_plays_route(game_id: int) -> dict[str, Any]:
+        """Bulk-delete all non-confirmed plays tagged DEAD BALL and remove their sliced clip files."""
+        if not db.get_game(game_id):
+            raise HTTPException(status_code=404, detail="Game not found")
+        deleted_rows = db.delete_dead_ball_plays(game_id)
+        for row in deleted_rows:
+            clip_path = cfg.clips_dir / f"game_{game_id}" / f"play_{row['id']}.mp4"
+            clip_path.unlink(missing_ok=True)
+            if row.get("clip_path"):
+                Path(row["clip_path"]).unlink(missing_ok=True)
+        if deleted_rows:
+            recompute_all_calculated_dd(db, game_id, update_unlocked_active=False)
+        plays_out = [_enrich_play_response(p) for p in db.list_plays(game_id)]
+        return {
+            "deleted_count": len(deleted_rows),
+            "deleted_ids": [int(r["id"]) for r in deleted_rows],
+            "plays": plays_out,
+        }
 
     @app.delete("/api/plays/{play_id}")
     def delete_play(play_id: int) -> dict[str, Any]:
