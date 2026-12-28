@@ -236,14 +236,15 @@ DEMO_PLAYS: list[dict[str, Any]] = [
 ]
 
 
-def ensure_demo_seed(db: Database, settings: Settings) -> dict[str, Any]:
-    """Ensure the seeded demo game & playable 60s MP4 exist (idempotent)."""
+def ensure_demo_seed(db: Database, settings: Settings) -> dict[str, Any] | None:
+    """Seed the demo game & 60s MP4 only once when DB is empty and demo_seeded flag is unset."""
     from backend.down_distance import recompute_all_calculated_dd
 
     existing = db.get_game_by_external_id(DEMO_EXTERNAL_ID)
     demo_video_path = settings.videos_dir / "demo_westlake_oakridge.mp4"
 
     if existing:
+        db.set_setting("demo_seeded", "1")
         # Regenerate demo video only if not intentionally deleted and file missing
         if not existing.get("raw_video_deleted") and not Path(existing["video_path"]).is_file():
             meta = generate_demo_video(demo_video_path, duration_sec=60)
@@ -274,6 +275,13 @@ def ensure_demo_seed(db: Database, settings: Settings) -> dict[str, Any]:
         ensure_demo_team_profile(db)
         return db.get_game(existing["id"])  # type: ignore[return-value]
 
+    # Never re-seed if demo was already seeded once OR if the user already has games in SQLite
+    if db.get_setting("demo_seeded", "") == "1":
+        return None
+    if db.list_games():
+        db.set_setting("demo_seeded", "1")
+        return None
+
     if demo_video_path.is_file():
         meta = probe_video(demo_video_path)
     else:
@@ -296,6 +304,7 @@ def ensure_demo_seed(db: Database, settings: Settings) -> dict[str, Any]:
 
     recompute_all_calculated_dd(db, game["id"], update_unlocked_active=False)
     ensure_demo_team_profile(db)
+    db.set_setting("demo_seeded", "1")
     return db.get_game(game["id"])  # type: ignore[return-value]
 
 

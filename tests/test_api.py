@@ -1946,3 +1946,88 @@ def test_stage1_discards_short_or_inverted_clips_and_sorts_before_numbering(tmp_
     assert seen_order == [1, 2]
 
 
+def test_startup_cancels_stale_jobs_and_cancel_persists_to_sqlite(tmp_path: Path, cached_demo_mp4: Path):
+    from backend.gemini_analyzer import run_gemini_analysis_job
+    from backend.pipeline_status import PipelineTracker
+
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    db = Database(settings.db_path)
+    g = db.create_game(title="Stale Job Test", video_path=str(cached_demo_mp4), duration_sec=60.0)
+    stale = db.create_analysis_job(g["id"], message="Running before restart")
+    db.update_analysis_job(stale["id"], status="analyzing", progress_pct=42)
+
+    # 1. Restarting app MUST mark leftover active/queued job as cancelled (never auto-resume)
+    app = create_app(settings=settings, seed_demo=False)
+    with TestClient(app) as c:
+        after = c.get(f"/api/games/{g['id']}/analysis-job").json()
+        assert after["status"] == "cancelled"
+        assert after["pipeline"]["active"] is False
+
+        # 2. POST /api/pipeline/cancel persists cancelled unconditionally even when tracker is idle
+        stale2 = db.create_analysis_job(g["id"], message="Orphaned chunking job")
+        db.update_analysis_job(stale2["id"], status="chunking", progress_pct=15)
+        r = c.post("/api/pipeline/cancel")
+        assert r.status_code == 200
+        assert r.json()["state"] == "cancelled"
+        assert r.json()["cancelled_db_jobs"] == 1
+        assert db.get_analysis_job(stale2["id"])["status"] == "cancelled"
+
+    # 3. Stage 1 honors cancel_check mid-run and exits cleanly as cancelled
+    tracker = PipelineTracker()
+    tracker.start("gemini_analysis", "Cancel Test", game_id=g["id"], stage="proxying")
+    job3 = db.create_analysis_job(g["id"])
+    seg_calls = 0
+
+    def cancelling_stage1(seg, api_key, model_name, **_kwargs):
+        nonlocal seg_calls
+        seg_calls += 1
+        tracker.request_cancel()
+        return [{"start_sec": 5.0, "end_sec": 11.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9}]
+
+    res = run_gemini_analysis_job(
+        db,
+        settings,
+        g["id"],
+        job3["id"],
+        replace_ai=True,
+        segment_analyzer=cancelling_stage1,
+        batch_analyzer=lambda *a, **k: (_ for _ in ()).throw(AssertionError("Stage 2 must not run after cancel")),
+        tracker=tracker,
+        sleep_fn=lambda _: None,
+    )
+    assert seg_calls == 1
+    assert res["status"] == "cancelled"
+    assert tracker.snapshot()["state"] == "cancelled"
+
+
+def test_demo_game_does_not_reappear_after_delete_and_restart(tmp_path: Path):
+    settings = make_test_settings(tmp_path)
+
+    # First boot on empty DB seeds the demo game once and sets demo_seeded=1
+    app1 = create_app(settings=settings, seed_demo=True)
+    with TestClient(app1) as c1:
+        games = c1.get("/api/games").json()
+        assert len(games) == 1
+        demo_id = games[0]["id"]
+        assert "Demo Film" in games[0]["title"]
+        del_r = c1.delete(f"/api/games/{demo_id}")
+        assert del_r.status_code == 200
+        assert c1.get("/api/games").json() == []
+
+    # Second boot with 0 games left MUST NOT re-seed the demo game
+    app2 = create_app(settings=settings, seed_demo=True)
+    with TestClient(app2) as c2:
+        assert c2.get("/api/games").json() == []
+
+    # Also: existing DB with a real game (no demo_seeded flag yet) MUST NOT seed the demo game
+    settings2 = make_test_settings(tmp_path / "existing")
+    db2 = Database(settings2.db_path)
+    db2.create_game(title="Warriors Varsity", video_path="")
+    app3 = create_app(settings=settings2, seed_demo=True)
+    with TestClient(app3) as c3:
+        games3 = c3.get("/api/games").json()
+        assert len(games3) == 1
+        assert games3[0]["title"] == "Warriors Varsity"
+
+
+

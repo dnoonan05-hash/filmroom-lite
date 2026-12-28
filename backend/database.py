@@ -679,6 +679,23 @@ class Database:
             conn.execute(f"UPDATE analysis_jobs SET {clause} WHERE id = ?", values)
         return self.get_analysis_job(job_id)
 
+    def cancel_stale_active_jobs(
+        self,
+        message: str = "Job interrupted by server restart and marked cancelled.",
+    ) -> int:
+        """Mark any queued/running analysis_jobs rows as cancelled; never auto-resume on startup."""
+        now = utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE analysis_jobs
+                SET status = 'cancelled', error = '', message = ?, updated_at = ?
+                WHERE status IN ('queued', 'chunking', 'uploading', 'analyzing', 'slicing')
+                """,
+                (message, now),
+            )
+            return int(cur.rowcount or 0)
+
     # ---------- Team Profile & Playbook ----------
 
     def get_team_profile(self) -> dict[str, Any]:

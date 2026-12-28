@@ -256,6 +256,16 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        stale_count = db.cancel_stale_active_jobs(
+            "Job interrupted by server restart and marked cancelled."
+        )
+        if stale_count:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Startup: marked %d leftover active/queued analysis job(s) as cancelled (no auto-resume).",
+                stale_count,
+            )
         if seed_demo:
             ensure_demo_seed(db, cfg)
         yield
@@ -396,16 +406,10 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
     @app.post("/api/pipeline/cancel")
     def cancel_pipeline_job() -> dict[str, Any]:
         snap = tracker.request_cancel()
-        gid = snap.get("game_id")
-        if gid:
-            latest = db.get_latest_analysis_job(int(gid))
-            if latest and latest.get("status") in ("queued", "chunking", "uploading", "analyzing", "slicing"):
-                db.update_analysis_job(
-                    int(latest["id"]),
-                    status="cancelled",
-                    message="Cancelling job — finishing current step & cleaning up...",
-                )
-        return snap
+        cancelled_db_count = db.cancel_stale_active_jobs("Job cancelled by user.")
+        if not snap.get("active"):
+            snap = tracker.cancel("Job cancelled by user.")
+        return {**snap, "cancelled_db_jobs": cancelled_db_count}
 
     # ---------- Games ----------
 
@@ -618,6 +622,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                         shutil.rmtree(proxy_subdir, ignore_errors=True)
                         proxies_removed += 1
 
+        if game.get("video_source") == "demo" or game.get("external_id") == "demo-westlake-vs-oakridge-2026":
+            db.set_setting("demo_seeded", "1")
         # Foreign keys (ON DELETE CASCADE) automatically delete associated plays and analysis_jobs
         db.delete_game(game_id)
         return {

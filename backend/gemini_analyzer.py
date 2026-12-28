@@ -48,6 +48,8 @@ logger.propagate = False
 PLAY_PAD_BEFORE_SEC = 2.0
 PLAY_PAD_AFTER_SEC = 3.5
 MIN_RAW_PLAY_DURATION_SEC = 2.0
+STAGE1_FILE_ACTIVE_TIMEOUT_SEC = 90
+STAGE1_GENERATE_TIMEOUT_SEC = 90
 STAGE2_FILE_ACTIVE_TIMEOUT_SEC = 90
 STAGE2_GENERATE_TIMEOUT_SEC = 120
 STAGE2_BATCH_TIMEOUT_SEC = 150
@@ -723,7 +725,7 @@ def resumable_upload_to_gemini_files(
     path = Path(file_path)
     total_bytes = path.stat().st_size
     owns_client = client is None
-    http = client or httpx.Client(timeout=httpx.Timeout(180.0, connect=30.0))
+    http = client or httpx.Client(timeout=httpx.Timeout(60.0, connect=15.0))
 
     try:
         # 1. Start resumable upload session
@@ -806,10 +808,11 @@ def wait_for_gemini_file_active(
     timeout_sec: int = STAGE2_FILE_ACTIVE_TIMEOUT_SEC,
     poll_interval: float = 3.0,
     client: httpx.Client | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Poll Gemini Files API until the uploaded video reaches ACTIVE state (hard timeout default 90s)."""
     owns_client = client is None
-    http = client or httpx.Client(timeout=30.0)
+    http = client or httpx.Client(timeout=httpx.Timeout(30.0, connect=10.0))
     t0 = time.monotonic()
     deadline = t0 + timeout_sec
     url = f"{GEMINI_FILES_BASE}/{file_name}"
@@ -817,6 +820,8 @@ def wait_for_gemini_file_active(
     logger.info("Polling Gemini file %s for ACTIVE state (timeout=%ds)", file_name, timeout_sec)
     try:
         while time.monotonic() < deadline:
+            if cancel_check and cancel_check():
+                raise _JobCancelledError("Job cancelled by user while waiting for Gemini file ACTIVE.")
             poll_num += 1
             resp = http.get(url, headers={"x-goog-api-key": api_key})
             resp.raise_for_status()
@@ -828,7 +833,13 @@ def wait_for_gemini_file_active(
                 return meta
             if state == "FAILED":
                 raise RuntimeError(f"Gemini video processing failed for {file_name}: {meta.get('error')}")
-            time.sleep(poll_interval)
+            remaining = max(0.0, float(poll_interval))
+            while remaining > 0 and time.monotonic() < deadline:
+                if cancel_check and cancel_check():
+                    raise _JobCancelledError("Job cancelled by user while waiting for Gemini file ACTIVE.")
+                chunk = min(0.5, remaining)
+                time.sleep(chunk)
+                remaining -= chunk
         raise TimeoutError(
             f"Timed out after {timeout_sec}s waiting for Gemini file {file_name} to become ACTIVE."
         )
@@ -1306,8 +1317,14 @@ def segment_video_with_gemini(
     generator: Callable[..., str] | None = None,
     on_retry: Callable[[int, int, float, Exception], None] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Stage 1: Upload one proxy segment and detect play start/end timestamps with compact structured JSON."""
+    import inspect
+
+    if cancel_check and cancel_check():
+        raise _JobCancelledError("Job cancelled by user before Stage 1 upload.")
+
     active_prompt = prompt or PLAY_SEGMENTATION_PROMPT
     uploaded = call_with_rate_limit_backoff(
         lambda: uploader(
@@ -1322,9 +1339,22 @@ def segment_video_with_gemini(
     file_name = uploaded["name"]
     file_uri = uploaded.get("uri", "")
 
+    waiter_params = inspect.signature(waiter).parameters
+    waiter_has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in waiter_params.values())
+    w_kwargs: dict[str, Any] = {}
+    if "timeout_sec" in waiter_params or waiter_has_kw:
+        w_kwargs["timeout_sec"] = STAGE1_FILE_ACTIVE_TIMEOUT_SEC
+    if cancel_check is not None and ("cancel_check" in waiter_params or waiter_has_kw):
+        w_kwargs["cancel_check"] = cancel_check
+
     try:
-        active_meta = waiter(file_name, api_key=api_key)
+        if cancel_check and cancel_check():
+            raise _JobCancelledError("Job cancelled by user before Stage 1 ACTIVE polling.")
+        active_meta = waiter(file_name, api_key=api_key, **w_kwargs)
         file_uri = active_meta.get("uri") or file_uri
+
+        if cancel_check and cancel_check():
+            raise _JobCancelledError("Job cancelled by user before Stage 1 generate_content.")
 
         if generator is not None:
             raw_text = call_with_rate_limit_backoff(
@@ -1340,16 +1370,21 @@ def segment_video_with_gemini(
                 types.Part.from_uri(file_uri=file_uri, mime_type="video/mp4"),
                 active_prompt,
             ]
-            genai_client = genai.Client(api_key=api_key)
+            http_opts = types.HttpOptions(timeout=STAGE1_GENERATE_TIMEOUT_SEC * 1000)
+            genai_client = genai.Client(api_key=api_key, http_options=http_opts)
             gen_config = build_gemini_generation_config(
                 thinking_level=thinking_level,
                 response_schema=SegmentationResponseSchema,
             )
             response = call_with_rate_limit_backoff(
-                lambda: genai_client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=gen_config,
+                lambda: _run_with_hard_timeout(
+                    lambda: genai_client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=gen_config,
+                    ),
+                    timeout_sec=STAGE1_GENERATE_TIMEOUT_SEC,
+                    label=f"Stage 1 segment #{segment.index} generate_content",
                 ),
                 sleep_fn=sleep_fn,
                 on_retry=on_retry,
@@ -1995,6 +2030,14 @@ def run_gemini_analysis_job(
     s1_accepts_thinking = "thinking_level" in s1_params or s1_has_var_kw
     s1_accepts_on_retry = "on_retry" in s1_params or s1_has_var_kw
     s1_accepts_sleep = "sleep_fn" in s1_params or s1_has_var_kw
+    s1_accepts_cancel = "cancel_check" in s1_params or s1_has_var_kw
+
+    def _is_job_cancelled() -> bool:
+        return bool(tracker and hasattr(tracker, "is_cancelled") and tracker.is_cancelled())
+
+    def _raise_if_cancelled(where: str) -> None:
+        if _is_job_cancelled():
+            raise _JobCancelledError(f"Job cancelled by user ({where}).")
 
     s2_params = inspect.signature(active_stage2_clip_fn).parameters
     s2_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in s2_params.values())
@@ -2032,6 +2075,7 @@ def run_gemini_analysis_job(
             )
 
         def _on_proxy_progress(seg_num: int, seg_total: int, win_s: float, win_e: float, done: bool) -> None:
+            _raise_if_cancelled("during proxy segment creation")
             frac = (seg_num if done else (seg_num - 0.5)) / max(1, seg_total)
             job_pct = 5 + int(frac * 15)
             msg = (
@@ -2066,6 +2110,7 @@ def run_gemini_analysis_job(
             progress_cb=_on_proxy_progress,
             reuse_existing=True,
         )
+        _raise_if_cancelled("after proxy creation")
         total_segs = max(1, len(segments))
         stage1_model_used = seg_model if use_two_stage else ana_model
         up_msg = (
@@ -2096,6 +2141,7 @@ def run_gemini_analysis_job(
         max_seg_attempts = 1 + max(0, int(segment_max_retries))
 
         for idx, seg in enumerate(segments, start=1):
+            _raise_if_cancelled(f"before Stage 1 segment {idx}/{len(segments)}")
             base_pct = 20 + int(((idx - 1) / total_segs) * (25 if use_two_stage else 70))
             seg_msg = (
                 f"Stage 1: Detecting plays on segment {idx} of {len(segments)} "
@@ -2113,6 +2159,7 @@ def run_gemini_analysis_job(
                 )
 
             def _on_s1_retry(attempt: int, max_attempts: int, wait_sec: float, _exc: Exception) -> None:
+                _raise_if_cancelled(f"during Stage 1 segment {idx} retry")
                 retry_msg = (
                     f"Stage 1 rate-limited (429) on segment {idx}/{len(segments)} — "
                     f"retrying in {wait_sec:.0f}s (attempt {attempt + 1}/{max_attempts})..."
@@ -2138,13 +2185,18 @@ def run_gemini_analysis_job(
                 s1_kwargs["on_retry"] = _on_s1_retry
             if s1_accepts_sleep:
                 s1_kwargs["sleep_fn"] = sleep_fn
+            if s1_accepts_cancel:
+                s1_kwargs["cancel_check"] = _is_job_cancelled
 
             # Retry a failed segment (JSON parse/truncation/transient error) up to segment_max_retries times
             seg_plays: list[dict[str, Any]] = []
             for seg_attempt in range(1, max_seg_attempts + 1):
+                _raise_if_cancelled(f"before Stage 1 segment {idx} attempt {seg_attempt}")
                 try:
                     seg_plays = active_stage1_fn(seg, settings.gemini_api_key, stage1_model_used, **s1_kwargs)
                     break
+                except _JobCancelledError:
+                    raise
                 except Exception as seg_exc:
                     if seg_attempt >= max_seg_attempts:
                         raise RuntimeError(
@@ -2163,7 +2215,9 @@ def run_gemini_analysis_job(
                             plays_detected=len(checkpointed_plays),
                             message=err_retry_msg,
                         )
-                    sleep_fn(wait_s)
+                    _sleep_with_cancel(wait_s, sleep_fn, tracker=tracker)
+
+            _raise_if_cancelled(f"after Stage 1 segment {idx}/{len(segments)}")
 
             if use_two_stage:
                 seg_plays, dropped_plays = filter_valid_stage1_plays(seg_plays, MIN_RAW_PLAY_DURATION_SEC)
@@ -2222,8 +2276,7 @@ def run_gemini_analysis_job(
                     message=done_msg,
                 )
 
-            if tracker and hasattr(tracker, "is_cancelled") and tracker.is_cancelled():
-                raise _JobCancelledError("Job cancelled by user during Stage 1.")
+            _raise_if_cancelled(f"end of Stage 1 segment {idx}/{len(segments)}")
 
         checkpointed_ids = {p["id"] for p in checkpointed_plays}
         target_plays = sorted(
@@ -2268,8 +2321,7 @@ def run_gemini_analysis_job(
             t_slice_all = time.monotonic()
             logger.info("Stage 1c: starting sequential lossless (-c copy) slicing for %d play(s)", total_clips)
             for c_idx, play in enumerate(target_plays, start=1):
-                if tracker and hasattr(tracker, "is_cancelled") and tracker.is_cancelled():
-                    raise _JobCancelledError("Job cancelled by user during clip slicing.")
+                _raise_if_cancelled(f"before clip slice {c_idx}/{total_clips}")
                 s_pct = 45 + int((c_idx / max(1, total_clips)) * 15)
                 s_msg = f"Stage 1: Slicing play clip {c_idx} of {total_clips} ({play['start_sec']:.1f}s–{play['end_sec']:.1f}s)..."
                 db.update_analysis_job(job_id, status="analyzing", progress_pct=s_pct, message=s_msg)
@@ -2286,6 +2338,7 @@ def run_gemini_analysis_job(
                 slice_play_clip(video_path, play["start_sec"], play["end_sec"], clip_out, accurate=False)
                 db.update_play(play["id"], {"clip_path": str(clip_out)})
                 sliced_entries.append((play, clip_out))
+                _raise_if_cancelled(f"after clip slice {c_idx}/{total_clips}")
 
             slice_elapsed_sec = time.monotonic() - t_slice_all
             logger.info(
@@ -2744,6 +2797,8 @@ def _run_stage2_analysis_entries(
             logger.warning("Stage 2 SQLite flagged play_id=%d as stage2_error (needs_review=1)", missing_pid)
 
         clips_done += len(batch)
+        if tracker and hasattr(tracker, "is_cancelled") and tracker.is_cancelled():
+            raise _JobCancelledError(f"Job cancelled by user after Stage 2 batch {b_idx}/{total_batches}.")
         done_a_pct = 60 + int((b_idx / max(1, total_batches)) * 33)
         done_a_msg = (
             f"Stage 2: Completed batch {b_idx} of {total_batches} "
