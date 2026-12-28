@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261227f" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261228a" />
 </head>
 <body>
   <header class="topbar">
@@ -61,6 +61,7 @@
         <div class="pipeline-bar-right">
           <span id="globalPipelineCounters" class="pipeline-counters mono"></span>
           <span id="globalPipelinePct" class="pipeline-pct mono">0%</span>
+          <button id="btnGlobalPipelineCancel" class="btn btn-danger-ghost btn-xs hidden">Cancel / Stop Job</button>
           <button id="btnGlobalPipelineRetry" class="btn btn-amber btn-xs hidden">Retry</button>
           <button id="btnGlobalPipelineExpand" class="btn btn-ghost btn-xs" aria-expanded="false">Details</button>
           <button id="btnGlobalPipelineDismiss" class="btn btn-ghost btn-xs hidden" title="Dismiss status bar">Dismiss</button>
@@ -617,6 +618,7 @@
             <div class="pipeline-card-actions">
               <span id="cardPipelineStateBadge" class="status-pill status-manual">Idle</span>
               <span id="cardPipelineElapsed" class="muted mono">0s</span>
+              <button id="btnCardPipelineCancel" class="btn btn-danger-ghost btn-xs hidden">Cancel / Stop Job</button>
               <button id="btnCardPipelineRetry" class="btn btn-amber btn-xs hidden">Retry</button>
               <button id="btnCardPipelineDismiss" class="btn btn-ghost btn-xs hidden">Dismiss</button>
             </div>
@@ -727,12 +729,13 @@
           </div>
 
           <div class="action-row wrap-row">
-            <select id="selProxySegDuration" class="game-select" style="max-width:210px" aria-label="Proxy segment length" title="Shorter segments (7-10 min) keep JSON compact on high-tempo games; cached segments are reused on retry">
+            <select id="selProxySegDuration" class="game-select" style="max-width:210px" aria-label="Proxy segment length" title="5-min segments with 20s overlap keep Stage 1 focused and compact; cached segments are reused on retry">
               <option value="300">5-min segments (default)</option>
               <option value="600">10-min segments</option>
               <option value="900">15-min segments</option>
             </select>
             <button id="btnRunGemini" class="btn btn-primary">Analyze Active Game with Gemini</button>
+            <button id="btnResumeStage2" class="btn btn-secondary">Resume Stage 2 (Unanalyzed Clips Only)</button>
           </div>
           <div id="importJobStatus" class="muted mono small-gap"></div>
 
@@ -1109,7 +1112,7 @@
     </div>
   </div>
 
-  <script src="/static/charts.js?v=20261227f"></script>
-  <script src="/static/app.js?v=20261227f"></script>
+  <script src="/static/charts.js?v=20261228a"></script>
+  <script src="/static/app.js?v=20261228a"></script>
 </body>
 </html>

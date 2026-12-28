@@ -75,7 +75,18 @@ def compute_coaching_stats(
 ) -> dict[str, Any]:
     """Compute coaching stats, tendencies, and per-player summary from saved plays."""
     r_map = roster_map or {}
-    filtered = list(plays)
+    # Exclude unanalyzed Stage 1 clips (placeholder/empty tags before Stage 2 runs)
+    filtered = [
+        p
+        for p in plays
+        if not (
+            str(p.get("stage2_status") or "").strip().lower() == "pending"
+            or (
+                str(p.get("status") or "") == "ai_suggested"
+                and not str(p.get("play_type") or "").strip()
+            )
+        )
+    ]
     if phase and phase != "All":
         filtered = [p for p in filtered if p.get("phase") == phase]
     if confirmed_only:
@@ -160,7 +171,7 @@ def compute_coaching_stats(
     run_direction_by_hash: list[dict[str, Any]] = []
     hash_labels = [("L", "Left Hash"), ("M", "Middle"), ("R", "Right Hash")]
     for h_code, h_label in hash_labels:
-        h_runs = [p for p in run_plays if (p.get("hash") or "M") == h_code]
+        h_runs = [p for p in run_plays if (p.get("hash") or "") == h_code]
         left_c = sum(1 for p in h_runs if p.get("direction") == "Left")
         mid_c = sum(1 for p in h_runs if p.get("direction") == "Middle")
         right_c = sum(1 for p in h_runs if p.get("direction") == "Right")

@@ -30,17 +30,18 @@ class PipelineTracker:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._cancel_event = threading.Event()
         self._state: dict[str, Any] = self._blank_state()
 
     @staticmethod
     def _blank_state() -> dict[str, Any]:
         return {
             "active": False,
-            "state": "idle",  # idle | running | completed | failed
+            "state": "idle",  # idle | running | completed | failed | cancelled
             "job_type": "",  # veo_selective | veo_auto | gemini_analysis | slice_clips
             "title": "",
             "game_id": None,
-            "stage": "idle",  # idle | downloading | importing | proxying | analyzing | slicing | cleanup | completed | failed
+            "stage": "idle",  # idle | downloading | importing | proxying | analyzing | slicing | cleanup | completed | failed | cancelled
             "progress_pct": 0,
             "message": "Idle — ready for film processing.",
             "download": {
@@ -62,6 +63,7 @@ class PipelineTracker:
             "enabled_pills": ["download", "proxy_clip", "analyze", "cleanup"],
             "completed_pills": [],
             "failed_pill": "",
+            "cancel_requested": False,
         }
 
     def start(
@@ -75,6 +77,7 @@ class PipelineTracker:
         retry_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            self._cancel_event.clear()
             st = self._blank_state()
             st["active"] = True
             st["state"] = "running"
@@ -90,6 +93,31 @@ class PipelineTracker:
             if enabled_pills is not None:
                 st["enabled_pills"] = list(enabled_pills)
             self._state = st
+            return self._snapshot_unlocked()
+
+    def request_cancel(self) -> dict[str, Any]:
+        """Signal the currently running background job to stop cleanly."""
+        with self._lock:
+            self._cancel_event.set()
+            st = self._state
+            if st["active"]:
+                st["cancel_requested"] = True
+                st["message"] = "Cancelling job — finishing current step & cleaning up..."
+            return self._snapshot_unlocked()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def cancel(self, message: str = "Job cancelled by user.") -> dict[str, Any]:
+        with self._lock:
+            st = self._state
+            st["active"] = False
+            st["cancel_requested"] = False
+            st["state"] = "cancelled"
+            st["stage"] = "cancelled"
+            st["message"] = message
+            st["finished_at"] = time.time()
+            st["dismissed"] = False
             return self._snapshot_unlocked()
 
     def update(
@@ -242,6 +270,7 @@ class PipelineTracker:
             "error": st["error"],
             "elapsed_sec": elapsed,
             "dismissed": st["dismissed"],
+            "cancel_requested": st.get("cancel_requested", False),
             "retry_payload": st["retry_payload"],
             "steps": steps,
         }

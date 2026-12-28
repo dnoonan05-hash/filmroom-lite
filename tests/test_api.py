@@ -1655,18 +1655,18 @@ def test_pad_play_window_math_and_clamps():
     from backend.gemini_analyzer import pad_play_window
 
     plays = [
-        {"start_sec": 2.0, "end_sec": 8.0},
+        {"start_sec": 1.0, "end_sec": 8.0},
         {"start_sec": 30.0, "end_sec": 36.0},
         {"start_sec": 37.0, "end_sec": 99.0},
     ]
     out = pad_play_window(plays, duration_sec=100.0)
     assert out[0]["start_sec"] == 0.0  # clamped at 0
-    assert out[0]["end_sec"] == 10.5  # +2.5
-    assert out[1]["start_sec"] == 26.5  # -3.5
+    assert out[0]["end_sec"] == 11.5  # +3.5
+    assert out[1]["start_sec"] == 28.0  # -2.0
     assert out[1]["end_sec"] == 37.0  # capped at next play's snap
     assert out[2]["start_sec"] == 37.0  # does not reach back into previous end
     assert out[2]["end_sec"] == 100.0  # clamped to duration
-    assert plays[0]["start_sec"] == 2.0  # inputs untouched
+    assert plays[0]["start_sec"] == 1.0  # inputs untouched
 
 
 def test_stage1_defaults_5min_20s_overlap_low(monkeypatch):
@@ -1678,6 +1678,12 @@ def test_stage1_defaults_5min_20s_overlap_low(monkeypatch):
     monkeypatch.delenv("PROXY_OVERLAP_SECONDS", raising=False)
     assert DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL == "low"
     assert "EVERY live snap" in PLAY_SEGMENTATION_PROMPT
+    # No target play-count quota in prompt; explicitly includes opening kickoff & special teams
+    assert "6-15" not in PLAY_SEGMENTATION_PROMPT
+    assert "opening kickoff" in PLAY_SEGMENTATION_PROMPT.lower()
+    assert "punt" in PLAY_SEGMENTATION_PROMPT.lower()
+    assert "field goal" in PLAY_SEGMENTATION_PROMPT.lower()
+    assert "pat" in PLAY_SEGMENTATION_PROMPT.lower()
     wins = compute_segment_windows(700, 300, 20)
     assert wins == [(0.0, 320.0), (300.0, 620.0), (600.0, 700.0)]
 
@@ -1692,3 +1698,164 @@ def test_overlap_dedup_across_segments():
     ]
     out = deduplicate_plays(plays)
     assert len(out) == 2 and out[0]["ai_confidence"] == 0.9
+
+
+# ---- Warriors LXC 101 fixes: stream copy, blank Stage 1 defaults, dead-ball, retry/continue, resume, cancel ----
+def test_fast_lossless_slice_uses_stream_copy_and_ss_before_i(tmp_path: Path, monkeypatch):
+    import subprocess
+    from backend import video
+
+    src = tmp_path / "raw.mp4"
+    src.write_bytes(b"fake")
+    out = tmp_path / "clip.mp4"
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        seen_cmds.append(cmd)
+        out.write_bytes(b"sliced-bytes")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(video, "ensure_ffmpeg_installed", lambda: None)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    video.slice_play_clip(src, 12.5, 20.0, out)
+    assert len(seen_cmds) == 1
+    cmd = seen_cmds[0]
+    assert cmd.index("-ss") < cmd.index("-i")
+    assert "-c" in cmd and cmd[cmd.index("-c") + 1] == "copy"
+    assert "-avoid_negative_ts" in cmd and cmd[cmd.index("-avoid_negative_ts") + 1] == "make_zero"
+    assert "-movflags" in cmd and cmd[cmd.index("-movflags") + 1] == "+faststart"
+
+
+def test_stage1_blank_defaults_excluded_from_stats(tmp_path: Path):
+    from backend.gemini_analyzer import parse_stage1_segmentation_json
+    from backend.stats import compute_coaching_stats
+
+    raw = '{"plays":[{"start_sec":10.0,"end_sec":16.0,"confidence":0.9}]}'
+    parsed = parse_stage1_segmentation_json(raw, offset_sec=300.0)
+    assert len(parsed) == 1
+    p = parsed[0]
+    assert p["start_sec"] == 310.0
+    assert p["play_type"] == ""
+    assert p["formation"] == ""
+    assert p["hash"] == ""
+    assert p["phase"] == ""
+    assert p["stage2_status"] == "pending"
+
+    db = Database(tmp_path / "s1.db")
+    g = db.create_game(title="Warriors Test", video_path="")
+    created = db.create_play(g["id"], p)
+    assert created["play_type"] == ""
+    assert created["formation"] == ""
+    assert created["hash"] == ""
+    assert created["stage2_status"] == "pending"
+
+    # Unanalyzed Stage 1 clip must be excluded so stats don't show 100% Run mid-run
+    st = compute_coaching_stats([created])
+    assert st["summary"]["total_plays"] == 0
+    assert st["run_pass_overall"]["run_count"] == 0
+    assert st["run_pass_overall"]["pass_count"] == 0
+
+
+def test_stage2_dead_ball_flag_retry_continue_and_resume(tmp_path: Path, cached_demo_mp4: Path):
+    import json as _json
+    from backend.gemini_analyzer import (
+        parse_batch_clip_analysis_json,
+        run_gemini_analysis_job,
+        run_resume_stage2_job,
+    )
+    from backend.pipeline_status import PipelineTracker
+
+    # 1. Dead-ball auto-flagging in parser
+    batch_map = {1: {"start_sec": 0.0, "end_sec": 5.0}, 2: {"start_sec": 10.0, "end_sec": 15.0}}
+    mapped, missing = parse_batch_clip_analysis_json(
+        _json.dumps([
+            {"play_id": 1, "quarter": "1", "phase": "Offense", "play_type": "Run", "formation": "Shotgun", "direction": "Left", "result": "Gain", "yards_gained": 0, "notes": "No snap ref moving ball", "confidence": 0.8},
+            {"play_id": 2, "quarter": "1", "phase": "Offense", "play_type": "Pass", "formation": "Empty", "direction": "Right", "result": "Complete", "yards_gained": 12, "notes": "Quick out", "confidence": 0.9, "is_dead_ball": False},
+        ]),
+        batch_map,
+    )
+    assert not missing
+    assert mapped[1]["needs_review"] == 1
+    assert mapped[1]["stage2_status"] == "dead_ball"
+    assert "DEAD BALL" in mapped[1]["notes"]
+    assert mapped[2]["stage2_status"] == "done"
+
+    # 2. Batch 1 fails with transient 503 x3 -> marked stage2_error, continues to Batch 2!
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    db = Database(settings.db_path)
+    g = db.create_game(title="Resume Test", video_path=str(cached_demo_mp4), duration_sec=60.0)
+    db.create_play(g["id"], {"start_sec": 2.0, "end_sec": 7.0, "play_type": "", "formation": "", "hash": "", "stage2_status": "pending", "status": "ai_suggested"})
+    db.create_play(g["id"], {"start_sec": 12.0, "end_sec": 17.0, "play_type": "", "formation": "", "hash": "", "stage2_status": "pending", "status": "ai_suggested"})
+    db.create_play(g["id"], {"start_sec": 22.0, "end_sec": 27.0, "play_type": "", "formation": "", "hash": "", "stage2_status": "pending", "status": "ai_suggested"})
+    db.create_play(g["id"], {"start_sec": 32.0, "end_sec": 37.0, "play_type": "", "formation": "", "hash": "", "stage2_status": "pending", "status": "ai_suggested"})
+
+    batch_calls: list[int] = []
+    sleeps: list[float] = []
+
+    def flaky_batch_analyzer(entries, batch_index=0, **_kwargs):
+        batch_calls.append(batch_index)
+        if batch_index == 1:
+            raise RuntimeError("503 UNAVAILABLE overloaded")
+        out = {}
+        for p, _ in entries:
+            out[p["id"]] = {
+                "play_id": p["id"],
+                "play_type": "Pass",
+                "formation": "Trips",
+                "phase": "Offense",
+                "hash": "R",
+                "direction": "Right",
+                "result": "Complete",
+                "yards_gained": 9,
+                "notes": "Batch 2 ok",
+                "ai_confidence": 0.91,
+                "stage2_status": "done",
+            }
+        return out, []
+
+    tracker = PipelineTracker()
+    tracker.start("resume_stage2", "Test", game_id=g["id"], stage="analyzing")
+    job1 = db.create_analysis_job(g["id"])
+    res1 = run_resume_stage2_job(db, settings, g["id"], job1["id"], batch_analyzer=flaky_batch_analyzer, tracker=tracker, sleep_fn=sleeps.append)
+    assert res1["status"] == "completed"
+    # Batch 1 tried 3 times (initial + 2 retries), then continued to Batch 2 (1 attempt)!
+    assert batch_calls == [1, 1, 1, 2]
+    assert len(sleeps) >= 2
+
+    all_after = db.list_plays(g["id"])
+    assert all_after[0]["stage2_status"] == "stage2_error"
+    assert all_after[0]["needs_review"] == 1
+    assert all_after[2]["stage2_status"] == "stage2_error"
+    assert all_after[3]["stage2_status"] == "done"
+    assert all_after[3]["play_type"] == "Pass"
+
+    # 3. Resume Stage 2 picks up ONLY the 3 stage2_error clips, skipping completed play #4!
+    resumed_ids: list[int] = []
+
+    def fix_batch_analyzer(entries, **_kwargs):
+        out = {}
+        for p, _ in entries:
+            resumed_ids.append(p["id"])
+            out[p["id"]] = {"play_id": p["id"], "play_type": "Run", "formation": "Pistol", "phase": "Offense", "hash": "L", "direction": "Left", "result": "Gain", "yards_gained": 4, "notes": "Recovered", "ai_confidence": 0.88, "stage2_status": "done"}
+        return out, []
+
+    job2 = db.create_analysis_job(g["id"])
+    res2 = run_resume_stage2_job(db, settings, g["id"], job2["id"], batch_analyzer=fix_batch_analyzer, tracker=PipelineTracker(), sleep_fn=lambda _: None)
+    assert res2["status"] == "completed"
+    assert all_after[3]["id"] not in resumed_ids
+    assert len(resumed_ids) == 3
+    assert db.list_unanalyzed_stage2_plays(g["id"]) == []
+
+
+def test_cancel_pipeline_endpoint_and_resume_validation(client):
+    c, _, _ = client
+    r = c.post("/api/pipeline/cancel")
+    assert r.status_code == 200
+    assert "cancel_requested" in r.json()
+    # Demo game plays are all analyzed -> resume-stage2 returns 400 cleanly
+    games = c.get("/api/games").json()
+    gid = games[0]["id"]
+    r2 = c.post(f"/api/games/{gid}/resume-stage2")
+    assert r2.status_code == 400
+

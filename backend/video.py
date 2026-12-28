@@ -1,4 +1,4 @@
-"""FFmpeg / FFprobe video utilities, HTTP Range streaming, and 15-minute proxy builder."""
+"""FFmpeg / FFprobe video utilities, HTTP Range streaming, and 5-minute proxy builder."""
 
 from __future__ import annotations
 
@@ -90,41 +90,69 @@ def slice_play_clip(
     start_sec: float,
     end_sec: float,
     output_path: Path,
-    accurate: bool = True,
+    accurate: bool = False,
 ) -> Path:
-    """Slice a single snap-to-whistle clip using ffmpeg."""
+    """Slice a single snap-to-whistle clip sequentially using fast lossless stream copy.
+
+    Places `-ss` before `-i` for fast input seeking on large Veo MP4s and uses
+    `-c copy -avoid_negative_ts make_zero -movflags +faststart` to preserve full
+    original resolution/quality with near-zero CPU load. Falls back to re-encoding
+    (`-c:v libx264 -preset veryfast -crf 20 -c:a copy`, preserving original resolution)
+    only if stream copy fails or `accurate=True` is explicitly requested.
+    """
+    import logging
+    import time
+
+    log = logging.getLogger(__name__)
     ensure_ffmpeg_installed()
     src = Path(source_video)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     duration = max(0.5, float(end_sec) - float(start_sec))
+    seek_start = max(0.0, float(start_sec))
+    t0 = time.monotonic()
 
     if not accurate:
         cmd = [
             "ffmpeg",
             "-y",
             "-ss",
-            f"{max(0.0, start_sec):.2f}",
+            f"{seek_start:.2f}",
             "-i",
             str(src),
             "-t",
             f"{duration:.2f}",
             "-c",
             "copy",
+            "-avoid_negative_ts",
+            "make_zero",
             "-movflags",
             "+faststart",
             str(out),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode == 0 and out.is_file() and out.stat().st_size > 0:
+            log.info(
+                "Sliced clip %s via stream copy (-c copy) in %.2fs (%.2fs–%.2fs)",
+                out.name,
+                time.monotonic() - t0,
+                seek_start,
+                seek_start + duration,
+            )
             return out
+        log.warning(
+            "Stream copy failed for %s (rc=%s), falling back to libx264 veryfast crf 20: %s",
+            out.name,
+            res.returncode,
+            (res.stderr or "")[-200:],
+        )
 
-    # Accurate re-encode ensures frame-exact snap-to-whistle start/end
+    # Fallback re-encode preserving original resolution with veryfast crf 20 and audio copy
     cmd = [
         "ffmpeg",
         "-y",
         "-ss",
-        f"{max(0.0, start_sec):.2f}",
+        f"{seek_start:.2f}",
         "-i",
         str(src),
         "-t",
@@ -134,29 +162,61 @@ def slice_play_clip(
         "-preset",
         "veryfast",
         "-crf",
-        "23",
-        "-pix_fmt",
-        "yuv420p",
+        "20",
         "-c:a",
-        "aac",
-        "-b:a",
-        "96k",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
         "-movflags",
         "+faststart",
         str(out),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"ffmpeg clip slice failed: {res.stderr[-400:]}")
+    if res.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+        cmd_aac = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{seek_start:.2f}",
+            "-i",
+            str(src),
+            "-t",
+            f"{duration:.2f}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-avoid_negative_ts",
+            "make_zero",
+            "-movflags",
+            "+faststart",
+            str(out),
+        ]
+        res2 = subprocess.run(cmd_aac, capture_output=True, text=True)
+        if res2.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+            raise RuntimeError(f"ffmpeg clip slice failed: {(res2.stderr or res.stderr)[-400:]}")
+    log.info(
+        "Sliced clip %s via fallback re-encode (crf 20) in %.2fs (%.2fs–%.2fs)",
+        out.name,
+        time.monotonic() - t0,
+        seek_start,
+        seek_start + duration,
+    )
     return out
 
 
 def compute_segment_windows(
     duration_sec: float,
-    segment_seconds: int = 900,
-    overlap_seconds: int = 15,
+    segment_seconds: int = 300,
+    overlap_seconds: int = 20,
 ) -> list[tuple[float, float]]:
-    """Compute [start, end] windows of segment_seconds (default 15m) with tail overlap."""
+    """Compute [start, end] windows of segment_seconds (default 5m) with tail overlap."""
     if duration_sec <= 0:
         return [(0.0, 0.0)]
     if duration_sec <= segment_seconds:
@@ -306,19 +366,27 @@ def cleanup_proxy_dir(proxy_dir: Path) -> int:
 def concatenate_clips_to_reel(
     clip_entries: list[tuple[int, Path]],
     output_path: Path,
+    *,
+    allow_reencode: bool = False,
+    timeout_sec: int = 45,
 ) -> list[dict[str, Any]]:
     """Concatenate a batch of sliced play clips into a temporary mini-reel with ffmpeg.
 
-    Tries stream-copy (`-c copy`) first for speed, and automatically falls back to
-    re-encoding if codecs/timebases differ. Returns each play's exact start/end offset
-    within the concatenated mini-reel.
+    Uses fast lossless stream copy (`-c copy -avoid_negative_ts make_zero -movflags +faststart`)
+    with NO re-encoding by default so mini-reel creation finishes in <1 second without
+    stalling low-CPU hosts.
     """
+    import logging
+    import time
+
+    log = logging.getLogger(__name__)
     ensure_ffmpeg_installed()
     if not clip_entries:
         raise ValueError("clip_entries must contain at least one play clip.")
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
 
     manifest: list[dict[str, Any]] = []
     cursor = 0.0
@@ -346,6 +414,12 @@ def concatenate_clips_to_reel(
     # Single-clip batch: direct copy without unnecessary re-muxing
     if len(clip_entries) == 1:
         shutil.copy2(manifest[0]["clip_path"], out)
+        log.info(
+            "Mini-reel %s ready (single clip copy) in %.2fs (%.2f MB)",
+            out.name,
+            time.monotonic() - t0,
+            out.stat().st_size / (1024 * 1024),
+        )
         return manifest
 
     concat_list_path = out.with_suffix(".concat.txt")
@@ -363,12 +437,18 @@ def concatenate_clips_to_reel(
             str(concat_list_path),
             "-c",
             "copy",
+            "-avoid_negative_ts",
+            "make_zero",
             "-movflags",
             "+faststart",
             str(out),
         ]
-        res = subprocess.run(copy_cmd, capture_output=True, text=True)
+        res = subprocess.run(copy_cmd, capture_output=True, text=True, timeout=timeout_sec)
         if res.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+            if not allow_reencode:
+                raise RuntimeError(
+                    f"ffmpeg stream-copy mini-reel concat failed (rc={res.returncode}): {(res.stderr or '')[-400:]}"
+                )
             reencode_cmd = [
                 "ffmpeg",
                 "-y",
@@ -383,20 +463,26 @@ def concatenate_clips_to_reel(
                 "-preset",
                 "veryfast",
                 "-crf",
-                "23",
-                "-pix_fmt",
-                "yuv420p",
+                "20",
                 "-c:a",
-                "aac",
-                "-b:a",
-                "96k",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
                 "-movflags",
                 "+faststart",
                 str(out),
             ]
-            res2 = subprocess.run(reencode_cmd, capture_output=True, text=True)
+            res2 = subprocess.run(reencode_cmd, capture_output=True, text=True, timeout=max(90, timeout_sec))
             if res2.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
-                raise RuntimeError(f"ffmpeg batch concat failed: {res2.stderr[-400:]}")
+                raise RuntimeError(f"ffmpeg batch concat failed: {(res2.stderr or '')[-400:]}")
+        log.info(
+            "Mini-reel %s concatenated (%d clips, -c copy) in %.2fs (%.2f MB, total %.2fs video)",
+            out.name,
+            len(clip_entries),
+            time.monotonic() - t0,
+            out.stat().st_size / (1024 * 1024),
+            cursor,
+        )
     finally:
         concat_list_path.unlink(missing_ok=True)
 

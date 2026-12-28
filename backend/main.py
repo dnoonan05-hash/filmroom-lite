@@ -28,6 +28,7 @@ from backend.gemini_analyzer import (
     build_team_playbook_context,
     resolve_active_gemini_config,
     run_gemini_analysis_job,
+    run_resume_stage2_job,
 )
 from backend.pipeline_status import PipelineTracker
 from backend.playbook_extractor import (
@@ -288,12 +289,14 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         game_clips_dir = cfg.clips_dir / f"game_{game['id']}"
         sliced_count = len(list(game_clips_dir.glob("play_*.mp4"))) if game_clips_dir.is_dir() else 0
         latest_job = db.get_latest_analysis_job(game["id"])
+        unanalyzed_stage2_count = len(db.list_unanalyzed_stage2_plays(game["id"]))
         return {
             **game,
             "raw_video_exists": exists,
             "raw_video_size_bytes": size_bytes,
             "raw_video_managed": managed,
             "sliced_clip_count": sliced_count,
+            "unanalyzed_stage2_count": unanalyzed_stage2_count,
             "latest_job": latest_job,
         }
 
@@ -389,6 +392,20 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
     @app.post("/api/pipeline/dismiss")
     def dismiss_pipeline_status() -> dict[str, Any]:
         return tracker.dismiss()
+
+    @app.post("/api/pipeline/cancel")
+    def cancel_pipeline_job() -> dict[str, Any]:
+        snap = tracker.request_cancel()
+        gid = snap.get("game_id")
+        if gid:
+            latest = db.get_latest_analysis_job(int(gid))
+            if latest and latest.get("status") in ("queued", "chunking", "uploading", "analyzing", "slicing"):
+                db.update_analysis_job(
+                    int(latest["id"]),
+                    status="cancelled",
+                    message="Cancelling job — finishing current step & cleaning up...",
+                )
+        return snap
 
     # ---------- Games ----------
 
@@ -654,7 +671,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                     message=f"Slicing play clip {idx} of {total_clips} ({p['start_sec']:.1f}s–{p['end_sec']:.1f}s)...",
                 )
                 out_path = cfg.clips_dir / f"game_{game_id}" / f"play_{p['id']}.mp4"
-                slice_play_clip(vp, p["start_sec"], p["end_sec"], out_path, accurate=True)
+                slice_play_clip(vp, p["start_sec"], p["end_sec"], out_path, accurate=False)
                 db.update_play(p["id"], {"clip_path": str(out_path)})
                 sliced += 1
 
@@ -733,7 +750,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                         message=f"Slicing play clip {idx} of {total_clips}...",
                     )
                     out_path = cfg.clips_dir / f"game_{game_id}" / f"play_{p['id']}.mp4"
-                    slice_play_clip(vp, p["start_sec"], p["end_sec"], out_path, accurate=True)
+                    slice_play_clip(vp, p["start_sec"], p["end_sec"], out_path, accurate=False)
                     db.update_play(p["id"], {"clip_path": str(out_path)})
                     sliced_count += 1
                 tracker.update(
@@ -764,6 +781,16 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
 
     def _compute_needs_review(play: dict[str, Any]) -> tuple[bool, list[str]]:
         reasons: list[str] = []
+        s2_status = str(play.get("stage2_status") or "").strip().lower()
+        notes = str(play.get("notes") or "")
+        if s2_status == "dead_ball" or "DEAD BALL" in notes.upper():
+            reasons.append("DEAD BALL (no live snap)")
+        if s2_status == "stage2_error" or "[stage2_error" in notes.lower():
+            reasons.append("stage2_error")
+        if "[Stage 2 AI incomplete" in notes:
+            reasons.append("Stage 2 AI incomplete")
+        if play.get("status") != "confirmed" and play.get("needs_review") and not reasons:
+            reasons.append("Flagged for review")
         conf = play.get("ai_confidence")
         if play.get("status") != "confirmed" and conf is not None and float(conf) < 0.7:
             reasons.append(f"Low AI confidence ({int(round(float(conf) * 100))}%)")
@@ -779,8 +806,6 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             reasons.append(labels[sf])
         if not str(play.get("phase") or "").strip():
             reasons.append("Missing phase")
-        if "[Stage 2 AI incomplete" in str(play.get("notes") or ""):
-            reasons.append("Stage 2 AI incomplete")
         return bool(reasons), reasons
 
     def _enrich_play_response(play: dict[str, Any]) -> dict[str, Any]:
@@ -1034,7 +1059,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                     status_code=404,
                     detail="No sliced clip exists and raw full-game video was deleted.",
                 )
-            slice_play_clip(vp, play["start_sec"], play["end_sec"], clip_out, accurate=True)
+            slice_play_clip(vp, play["start_sec"], play["end_sec"], clip_out, accurate=False)
             db.update_play(play_id, {"clip_path": str(clip_out)})
 
         if download:
@@ -1103,6 +1128,50 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         job = db.get_latest_analysis_job(game_id)
         base = job or {"status": "idle", "progress_pct": 0, "message": "No AI analysis run yet.", "error": ""}
         return {**base, "pipeline": tracker.snapshot()}
+
+    @app.post("/api/games/{game_id}/resume-stage2")
+    def resume_stage2_analysis(
+        game_id: int,
+        background_tasks: BackgroundTasks,
+    ) -> dict[str, Any]:
+        game = db.get_game(game_id)
+        if not game:
+            raise HTTPException(status_code=404, detail="Game not found")
+        if not cfg.gemini_api_key:
+            raise HTTPException(
+                status_code=400,
+                detail="GEMINI_API_KEY is not set in .env.",
+            )
+        unanalyzed = db.list_unanalyzed_stage2_plays(game_id)
+        if not unanalyzed:
+            raise HTTPException(
+                status_code=400,
+                detail="No unanalyzed or failed Stage 2 clips found for this game.",
+            )
+        queue_msg = f"Queued Resume Stage 2 for {len(unanalyzed)} unanalyzed clip(s)..."
+        job = db.create_analysis_job(game_id, message=queue_msg)
+        tracker.start(
+            job_type="resume_stage2",
+            title=f"{game['title']} (Resume Stage 2)",
+            game_id=game_id,
+            stage="analyzing",
+            message=queue_msg,
+            enabled_pills=["analyze", "cleanup"],
+            retry_payload={
+                "action": "resume_stage2",
+                "game_id": game_id,
+            },
+        )
+        background_tasks.add_task(
+            run_resume_stage2_job,
+            db,
+            cfg,
+            game_id,
+            job["id"],
+            tracker=tracker,
+            manage_tracker_lifecycle=True,
+        )
+        return {**job, "unanalyzed_count": len(unanalyzed), "pipeline": tracker.snapshot()}
 
     # ---------- Stats (Single Game / All Season / By Opponent) & Exports ----------
 

@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS plays (
     status TEXT NOT NULL DEFAULT 'ai_suggested',
     ai_confidence REAL,
     clip_path TEXT DEFAULT '',
+    needs_review INTEGER NOT NULL DEFAULT 0,
+    stage2_status TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -165,6 +167,8 @@ PLAY_MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("formation_source", "TEXT NOT NULL DEFAULT 'generic'"),
     ("concept", "TEXT NOT NULL DEFAULT ''"),
     ("concept_source", "TEXT NOT NULL DEFAULT 'generic'"),
+    ("needs_review", "INTEGER NOT NULL DEFAULT 0"),
+    ("stage2_status", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 PLAY_EDITABLE_FIELDS = {
@@ -200,6 +204,8 @@ PLAY_EDITABLE_FIELDS = {
     "status",
     "ai_confidence",
     "clip_path",
+    "needs_review",
+    "stage2_status",
 }
 
 
@@ -460,6 +466,12 @@ class Database:
         form_src = "playbook" if str(data.get("formation_source") or "").strip().lower() == "playbook" else "generic"
         conc_src = "playbook" if str(data.get("concept_source") or "").strip().lower() == "playbook" else "generic"
 
+        def _opt_str(key: str, default: str) -> str:
+            if key not in data:
+                return default
+            val = data.get(key)
+            return "" if val is None else str(val).strip()
+
         with self.connect() as conn:
             cur = conn.execute(
                 """
@@ -471,16 +483,16 @@ class Database:
                     hash, field_zone, play_type, formation, formation_source,
                     concept, concept_source, direction,
                     result, yards_gained, jersey_number, notes, status,
-                    ai_confidence, clip_path, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ai_confidence, clip_path, needs_review, stage2_status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     game_id,
                     int(play_num),
                     round(start_sec, 2),
                     round(end_sec, 2),
-                    str(data.get("quarter") or "1"),
-                    str(data.get("phase") or "Offense"),
+                    _opt_str("quarter", "1"),
+                    _opt_str("phase", "Offense"),
                     int(data["down"]) if data.get("down") not in (None, "") else None,
                     int(data["distance"]) if data.get("distance") not in (None, "") else None,
                     int(data["calculated_down"]) if data.get("calculated_down") not in (None, "") else None,
@@ -493,27 +505,49 @@ class Database:
                     1 if data.get("is_two_pt") else 0,
                     str(data.get("two_pt_result") or "").strip(),
                     str(data.get("score_flag") or "").strip().lower(),
-                    str(data.get("hash") or "M"),
+                    _opt_str("hash", "M"),
                     str(data.get("field_zone") or "").strip(),
-                    str(data.get("play_type") or "Run"),
-                    str(data.get("formation") or "Shotgun"),
+                    _opt_str("play_type", "Run"),
+                    _opt_str("formation", "Shotgun"),
                     form_src,
                     str(data.get("concept") or "").strip(),
                     conc_src,
-                    str(data.get("direction") or "Middle"),
-                    str(data.get("result") or "Gain"),
+                    _opt_str("direction", "Middle"),
+                    _opt_str("result", "Gain"),
                     int(data.get("yards_gained") or 0),
                     str(data.get("jersey_number") or "").strip(),
                     str(data.get("notes") or "").strip(),
                     str(data.get("status") or "manual"),
                     float(data["ai_confidence"]) if data.get("ai_confidence") is not None else None,
                     str(data.get("clip_path") or ""),
+                    1 if data.get("needs_review") else 0,
+                    str(data.get("stage2_status") or "").strip().lower(),
                     now,
                     now,
                 ),
             )
             play_id = cur.lastrowid
         return self.get_play(int(play_id))  # type: ignore[return-value]
+
+    def list_unanalyzed_stage2_plays(self, game_id: int) -> list[dict[str, Any]]:
+        """Return non-confirmed plays that still need Stage 2 analysis (pending, blank play_type, or stage2_error)."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM plays
+                WHERE game_id = ?
+                  AND status != 'confirmed'
+                  AND (
+                    LOWER(COALESCE(stage2_status, '')) IN ('pending', 'stage2_error')
+                    OR TRIM(COALESCE(play_type, '')) = ''
+                    OR notes LIKE '%[stage2_error%'
+                    OR notes LIKE '%[Stage 2 AI incomplete%'
+                  )
+                ORDER BY play_number ASC, start_sec ASC, id ASC
+                """,
+                (game_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def update_play(self, play_id: int, data: dict[str, Any]) -> dict[str, Any] | None:
         existing = self.get_play(play_id)
@@ -528,9 +562,9 @@ class Database:
                 updates[k] = round(float(v), 2)
             elif k in ("down", "distance", "calculated_down", "calculated_distance", "ai_down", "ai_distance"):
                 updates[k] = int(v) if v not in (None, "") else None
-            elif k in ("dd_locked", "is_two_pt"):
+            elif k in ("dd_locked", "is_two_pt", "needs_review"):
                 updates[k] = 1 if v else 0
-            elif k in ("ai_dd_confidence", "penalty_effect", "score_flag"):
+            elif k in ("ai_dd_confidence", "penalty_effect", "score_flag", "stage2_status"):
                 updates[k] = str(v or "").strip().lower()
             elif k in ("formation_source", "concept_source"):
                 updates[k] = "playbook" if str(v or "").strip().lower() == "playbook" else "generic"
@@ -543,7 +577,7 @@ class Database:
             elif k in ("jersey_number", "notes"):
                 updates[k] = str(v or "").strip()
             else:
-                updates[k] = v
+                updates[k] = "" if v is None else v
 
         # Ensure end_sec > start_sec
         new_start = updates.get("start_sec", existing["start_sec"])

@@ -1891,6 +1891,7 @@
     cleanup: "Cleanup",
     completed: "Completed",
     failed: "Failed",
+    cancelled: "Cancelled",
   };
 
   function renderStepPillsHtml(steps) {
@@ -2024,6 +2025,7 @@
     const exactError = (normalized.errors && normalized.errors.length ? normalized.errors.join("\n") : normalized.error) || "";
     const canRetry = !isActive && effectiveState === "failed" && Boolean(normalized.retry_payload);
     const canDismiss = !isActive && effectiveState !== "idle";
+    const cancelRequested = Boolean(normalized.cancel_requested);
 
     // Build compact counters summary
     const counterParts = [];
@@ -2058,6 +2060,11 @@
         fill.style.width = `${pct}%`;
         fill.className = `pipeline-progress-fill ${effectiveState}`;
 
+        if ($("btnGlobalPipelineCancel")) {
+          $("btnGlobalPipelineCancel").classList.toggle("hidden", !isActive);
+          $("btnGlobalPipelineCancel").disabled = cancelRequested;
+          $("btnGlobalPipelineCancel").textContent = cancelRequested ? "Stopping..." : "Cancel / Stop Job";
+        }
         $("btnGlobalPipelineRetry").classList.toggle("hidden", !canRetry);
         $("btnGlobalPipelineDismiss").classList.toggle("hidden", !canDismiss);
 
@@ -2106,6 +2113,11 @@
         effectiveState === "completed" ? "status-confirmed" : effectiveState === "failed" ? "status-ai" : "status-manual"
       }`;
       $("cardPipelineElapsed").textContent = elapsedText;
+      if ($("btnCardPipelineCancel")) {
+        $("btnCardPipelineCancel").classList.toggle("hidden", !isActive);
+        $("btnCardPipelineCancel").disabled = cancelRequested;
+        $("btnCardPipelineCancel").textContent = cancelRequested ? "Stopping..." : "Cancel / Stop Job";
+      }
       $("btnCardPipelineRetry").classList.toggle("hidden", !canRetry);
       $("btnCardPipelineDismiss").classList.toggle("hidden", !canDismiss);
 
@@ -2218,6 +2230,32 @@
     }
   }
 
+  async function cancelPipelineJob() {
+    try {
+      const p = await api("/api/pipeline/cancel", { method: "POST" });
+      renderPipelineTracker(p);
+      showToast("Cancellation requested — stopping active job cleanly...");
+      startPipelinePolling();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function resumeStage2Analysis() {
+    if (!state.activeGameId) return;
+    try {
+      const job = await api(`/api/games/${state.activeGameId}/resume-stage2`, { method: "POST" });
+      showToast(`Resuming Stage 2 on ${job.unanalyzed_count || "unanalyzed"} clip(s)...`);
+      state.wasPipelineActive = true;
+      updateAnalysisBanner(job);
+      startPipelinePolling();
+      startJobPolling();
+      await pollPipelineStatusOnce();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   async function retryPipelineJob() {
     const rp = state.pipeline?.retry_payload;
     if (!rp || !rp.action) {
@@ -2251,6 +2289,11 @@
         });
         showToast("Retrying Veo auto-sync...");
         startVeoSyncPolling();
+      } else if (rp.action === "resume_stage2" && rp.game_id) {
+        const job = await api(`/api/games/${rp.game_id}/resume-stage2`, { method: "POST" });
+        updateAnalysisBanner(job);
+        showToast("Retrying Resume Stage 2...");
+        startJobPolling();
       } else if (rp.action === "gemini_analysis" && rp.game_id) {
         const segQs = rp.segment_seconds ? `&segment_seconds=${encodeURIComponent(rp.segment_seconds)}` : "";
         const job = await api(`/api/games/${rp.game_id}/analyze?replace_ai=${rp.replace_ai !== false}${segQs}`, { method: "POST" });
@@ -2799,6 +2842,9 @@
 
     // Gemini & Storage buttons
     $("btnRunGemini").addEventListener("click", startGeminiAnalysis);
+    if ($("btnResumeStage2")) {
+      $("btnResumeStage2").addEventListener("click", resumeStage2Analysis);
+    }
     if ($("selProxySegDuration")) {
       $("selProxySegDuration").addEventListener("change", (e) => {
         e.target.dataset.userEdited = "1";

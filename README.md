@@ -5,7 +5,7 @@ A lightweight, mobile-friendly, self-hostable American football film breakdown a
 ## Features
 
 - **Video Import & Instant Seeking**: Import raw Veo MP4s via browser upload or local path on disk. Serves full-game MP4s over HTTP `206 Partial Content` for instant snap-to-whistle seeking, plus `ffmpeg` clip slicing.
-- **Gemini Video API Pre-Tagging (No Heavy Local CV)**: Builds lightweight **720p @ 5fps (~900kbps) 15-minute proxy segments** via `ffmpeg`, uploads via the Gemini Files API resumable protocol, pre-tags all 14 coaching fields, and automatically deletes temporary proxy segments after tagging completes.
+- **Gemini Video API Pre-Tagging (No Heavy Local CV)**: Builds lightweight **720p @ 5fps (~900kbps) 5-minute proxy segments** via `ffmpeg`, uploads via the Gemini Files API resumable protocol, pre-tags all 14 coaching fields, and automatically deletes temporary proxy segments after tagging completes.
 - **Fast Review Screen (Mobile + Desktop)**: Auto-loop or auto-advance clips, one-tap editable tag buttons, numeric steppers, manual add/trim/delete plays, and desktop keyboard shortcuts (`?` for cheat sheet).
 - **Coaching Stats & Tendencies**: Run/Pass % overall, by down, and by distance; Run direction tendencies by hash (`L`/`M`/`R`); Formation frequency & success rate; Explosive play rate; Turnovers & Penalties; Per-player summary filtered by confirmed jersey `#`.
 - **Disk Space Controls**: Slice individual play clips and delete raw full-game MP4s from `data/videos/` directly in the UI (or enable auto-delete after slicing).
