@@ -1745,7 +1745,7 @@
     const segModel = h.gemini_segmentation_model || "models/gemini-3.8-flash";
     const segLvl = h.gemini_segmentation_thinking_level || "medium";
     const anaModel = h.gemini_analysis_model || h.gemini_model || "models/gemini-3.8-flash";
-    const anaLvl = h.gemini_analysis_thinking_level || h.gemini_thinking_level || "medium";
+    const anaLvl = h.gemini_analysis_thinking_level || h.gemini_thinking_level || "high";
     const rpmDelay = h.gemini_analysis_rpm_delay_sec ?? 13;
     const batchSize = h.gemini_stage2_batch_size ?? 3;
     const stageSummary = `Stage 1 (Play Segmentation): <code>${escapeHtml(segModel)}</code> (thinking: ${escapeHtml(segLvl)}) on <strong>${p.height}p @ ${p.fps}fps</strong> ${Math.round(p.segment_seconds / 60)}-min proxies &rarr; ffmpeg clip slicing.<br/>Stage 2 (Batched Clip Analysis): <code>${escapeHtml(anaModel)}</code> (thinking: ${escapeHtml(anaLvl)}, batches of ${batchSize}, ${rpmDelay}s pacing &le;5 RPM) on concatenated play mini-reels.`;

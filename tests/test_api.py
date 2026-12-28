@@ -1071,7 +1071,7 @@ def test_gemini_38_config_thinking_level_429_backoff_and_env_override(client, mo
     assert h0["gemini_segmentation_model"] == "models/gemini-3.8-flash"
     assert h0["gemini_segmentation_thinking_level"] == "medium"
     assert h0["gemini_analysis_model"] == "models/gemini-3.8-flash"
-    assert h0["gemini_analysis_thinking_level"] == "medium"
+    assert h0["gemini_analysis_thinking_level"] == "high"
     assert h0["gemini_analysis_rpm_delay_sec"] == 13.0
     assert h0["gemini_stage2_batch_size"] == 3
 
@@ -1315,7 +1315,7 @@ def test_two_stage_batched_mini_reel_validation_retry_and_cleanup(tmp_path: Path
         assert batch2_attempts["n"] == 2
         assert len(batch_gen_calls) == 4
         assert all(c["model"] == "models/gemini-3.8-flash" for c in batch_gen_calls)
-        assert all(c["thinking_level"] == "medium" for c in batch_gen_calls)
+        assert all(c["thinking_level"] == "high" for c in batch_gen_calls)
 
         # Every temporary batch mini-reel file was deleted after analysis
         assert len(observed_reel_paths) == 4
@@ -2110,6 +2110,69 @@ def test_long_clip_guard_and_bulk_delete_dead_ball(tmp_path: Path, cached_demo_m
         assert len(remaining) == 3
         assert [p["play_number"] for p in remaining] == [1, 2, 3]
         assert not Path(plays[0]["clip_path"]).exists()
+
+
+def test_stage2_visual_check_prompt_high_thinking_and_unknown_flag(tmp_path: Path):
+    import json as _json
+    from backend.config import DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL
+    from backend.gemini_analyzer import (
+        CLIP_ANALYSIS_PROMPT,
+        SingleClipPlaySchema,
+        build_batch_clip_analysis_prompt,
+        parse_batch_clip_analysis_json,
+    )
+
+    assert DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL == "high"
+
+    # Schema orders visual_check BEFORE play_type so Gemini records OL/QB proof first
+    schema_fields = list(SingleClipPlaySchema.model_fields.keys())
+    assert schema_fields.index("visual_check") < schema_fields.index("play_type")
+
+    batch_prompt = build_batch_clip_analysis_prompt(
+        [{"play_id": 10, "reel_start_sec": 0.0, "reel_end_sec": 7.0, "duration_sec": 7.0}]
+    )
+    for p_txt in (CLIP_ANALYSIS_PROMPT, batch_prompt):
+        assert "visual_check" in p_txt
+        assert "OL first step" in p_txt
+        assert "Unknown" in p_txt
+        assert "RPO" in p_txt
+        assert "Screen" in p_txt
+        assert "Special Teams" in p_txt
+        assert 'NEVER default to "Run"' in p_txt
+        assert "44 Power" in p_txt
+
+    # Parser accepts RPO, Screen, Special Teams, Unknown (never coerces to Run) and flags Unknown for review
+    batch_map = {
+        1: {"start_sec": 0.0, "end_sec": 6.0},
+        2: {"start_sec": 10.0, "end_sec": 16.0},
+        3: {"start_sec": 20.0, "end_sec": 26.0},
+        4: {"start_sec": 30.0, "end_sec": 36.0},
+    }
+    raw = _json.dumps([
+        {"play_id": 1, "visual_check": "OL pass set QB blurred no view of ball", "play_type": "Unknown", "formation": "Shotgun", "phase": "Offense", "hash": "M", "direction": "Middle", "result": "Gain", "yards_gained": 2, "notes": "Unclear action", "confidence": 0.4},
+        {"play_id": 2, "visual_check": "OL pulls QB meshes then throws slant", "play_type": "RPO", "formation": "Shotgun", "phase": "Offense", "hash": "L", "direction": "Right", "result": "Complete", "yards_gained": 7, "notes": "Quick RPO", "confidence": 0.85},
+        {"play_id": 3, "visual_check": "RB catches behind LOS OL releases", "play_type": "Screen", "formation": "Shotgun", "phase": "Offense", "hash": "R", "direction": "Left", "result": "Gain", "yards_gained": 9, "notes": "RB screen left", "confidence": 0.88},
+        {"play_id": 4, "visual_check": "Kicking formation live kick return", "play_type": "Special Teams", "formation": "Special", "phase": "Special Teams", "hash": "M", "direction": "Middle", "result": "Gain", "yards_gained": 15, "notes": "Live return", "confidence": 0.9},
+    ])
+    mapped, missing = parse_batch_clip_analysis_json(raw, batch_map)
+    assert not missing
+    assert mapped[1]["play_type"] == "Unknown"
+    assert mapped[1]["needs_review"] == 1
+    assert mapped[2]["play_type"] == "RPO"
+    assert mapped[3]["play_type"] == "Screen"
+    assert mapped[4]["play_type"] == "Special Teams"
+
+    # API _compute_needs_review surfaces Unknown play_type cleanly
+    settings = make_test_settings(tmp_path)
+    db = Database(settings.db_path)
+    app = create_app(settings=settings, seed_demo=False)
+    g = db.create_game(title="Unknown Test", video_path="")
+    db.create_play(g["id"], {"start_sec": 1.0, "end_sec": 7.0, "play_type": "Unknown", "status": "ai_suggested", "needs_review": 1, "ai_confidence": 0.9})
+    with TestClient(app) as c:
+        plays = c.get(f"/api/games/{g['id']}/plays?needs_review=true").json()
+        assert len(plays) == 1
+        assert any("Unknown play_type" in r for r in plays[0]["needs_review_reasons"])
+
 
 
 

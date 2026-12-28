@@ -77,7 +77,18 @@ class _JobCancelledError(Exception):
 VALID_QUARTERS = {"1", "2", "3", "4", "OT"}
 VALID_PHASES = {"Offense", "Defense", "Special Teams"}
 VALID_HASHES = {"L", "M", "R"}
-VALID_PLAY_TYPES = {"Run", "Pass", "Kick", "Punt", "Kickoff", "PAT"}
+VALID_PLAY_TYPES = {
+    "Run",
+    "Pass",
+    "RPO",
+    "Screen",
+    "Special Teams",
+    "Unknown",
+    "Kick",
+    "Punt",
+    "Kickoff",
+    "PAT",
+}
 VALID_DIRECTIONS = {"Left", "Middle", "Right"}
 VALID_RESULTS = {
     "Gain",
@@ -112,6 +123,7 @@ class SingleClipPlaySchema(BaseModel):
     distance: Optional[int] = None
     hash: str
     field_zone: str = ""
+    visual_check: str = ""
     play_type: str
     formation: str
     formation_source: str = "generic"  # "playbook" | "generic"
@@ -146,6 +158,17 @@ class PlayExtractionResponseSchema(BaseModel):
 COMPACT_JSON_OUTPUT_RULES = (
     "OUTPUT FORMAT RULES (STRICT): Emit ONLY compact minified JSON on a single line with NO pretty-printing whitespace, "
     "NO indentation, and NO markdown fences. Keep every `notes` string ultra-short (max 10 words, plain text, no quotes or newlines)."
+)
+
+STAGE2_PLAY_TYPE_PROOF_RULES = (
+    "VISUAL PROOF REQUIRED BEFORE `play_type` (WIDE-ANGLE VEO FOOTAGE): "
+    "Because the ball is small and hard to see in wide-angle 1 FPS frames, complete `visual_check` (10-15 words) BEFORE assigning `play_type`: "
+    "1) OL first step: firing forward / down-blocking / pulling = Run; vertical pass-set / retreating / holding pocket = Pass. "
+    "2) QB action & routes: mesh / handoff / QB keeper = Run; dropback / rollout / throw / receivers running routes downfield = Pass; "
+    "mesh followed by throw = RPO; RB/WR catching behind LOS with OL releasing = Screen; punt/kickoff/FG/PAT = Special Teams. "
+    "NEVER default to \"Run\" when the ball or action isn't clearly visible — output \"Unknown\" (and Python will flag needs_review=1) if OL/QB movement is unclear. "
+    "Stick to high-level categories (`Run`, `Pass`, `RPO`, `Screen`, `Special Teams`, `Unknown` — or `Punt`/`Kickoff`/`PAT` only when unmistakable) "
+    "rather than guessing specific generic play names like \"44 Power\" unless clearly supported by what is on screen (leave `concept` empty \"\" if unsure)."
 )
 
 PLAYBOOK_FIRST_RULES = (
@@ -194,10 +217,11 @@ Watch the play clip carefully and return detailed coaching tags in compact JSON:
 - distance: same as ai_distance (nullable integer)
 - hash: "L" (left hash), "M" (middle), or "R" (right hash)
 - field_zone: "Backed Up", "Own Half", "Midfield", "Red Zone", "Goal Line", or "" if yard line unclear
-- play_type: "Run", "Pass", "Kick", "Punt", "Kickoff", or "PAT" (use "Kickoff" for kickoffs and "PAT" for extra-point kicks)
+- visual_check: REQUIRED brief step-by-step check (10-15 words) BEFORE play_type describing OL first step (forward/pull vs pass-set/retreat) and QB action (mesh/handoff vs dropback/rollout/throw/routes)
+- play_type: "Run", "Pass", "RPO", "Screen", "Special Teams", "Unknown" (or "Punt"/"Kickoff"/"PAT" only when unmistakable). NEVER default to "Run" if unclear — use "Unknown".
 - formation: exact playbook formation name if matched on our team's snap, else standard generic formation ("Shotgun", "Under Center", "Pistol", "Empty", "I-Form", "Trips", "Bunch", "Goal Line", "Special")
 - formation_source: "playbook" if formation matched our Team Playbook list, else "generic"
-- concept: exact playbook run/pass concept or defensive front if matched, else generic concept/front ("" if unclear)
+- concept: exact playbook run/pass concept or defensive front if clearly matched, else "" if unsure (do NOT guess specific play names like "44 Power")
 - concept_source: "playbook" if concept/front matched our Team Playbook list, else "generic"
 - direction: "Left", "Middle", or "Right"
 - result: one of "Gain", "Loss", "Complete", "Incomplete", "TD", "Sack", "INT", "Fumble", "Penalty"
@@ -208,10 +232,11 @@ Watch the play clip carefully and return detailed coaching tags in compact JSON:
 
 IMPORTANT ON DOWN & DISTANCE: Always check the sideline down box, chain crew, scoreboard, and referee arm/down signals in the clip. If those cues are obscured, out of frame, or unreadable, DO NOT GUESS — set ai_down: null, ai_distance: null, ai_dd_confidence: "none".
 
+{STAGE2_PLAY_TYPE_PROOF_RULES}
 {PLAYBOOK_FIRST_RULES}
 {COMPACT_JSON_OUTPUT_RULES}
 Return ONLY compact JSON matching:
-{{"play":{{"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","field_zone":"Own Half","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"Inside Zone","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"Inside zone bounce right","confidence":0.91}}}}
+{{"play":{{"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91}}}}
 """.strip()
 
 PLAY_EXTRACTION_PROMPT = f"""
@@ -358,7 +383,7 @@ def normalize_play_record(
         "ai_dd_confidence": ai_dd_confidence,
         "hash": _pick_valid(raw.get("hash"), VALID_HASHES, "M"),
         "field_zone": normalize_field_zone(raw.get("field_zone")),
-        "play_type": _pick_valid(raw.get("play_type"), VALID_PLAY_TYPES, "Run"),
+        "play_type": _pick_valid(raw.get("play_type"), VALID_PLAY_TYPES, "Unknown"),
         "formation": formation,
         "formation_source": formation_source,
         "concept": concept,
@@ -670,6 +695,8 @@ def _mark_dead_ball_if_detected(fields: dict[str, Any], raw_item: dict[str, Any]
         fields["ai_confidence"] = min(float(fields.get("ai_confidence") or 0.0), 0.25)
     else:
         fields["stage2_status"] = "done"
+        if str(fields.get("play_type") or "").strip().lower() == "unknown":
+            fields["needs_review"] = 1
     return fields
 
 
@@ -1544,10 +1571,11 @@ For EVERY play listed above (expected play_id list: {expected_ids}), watch its e
 - distance: same as ai_distance (nullable integer)
 - hash: "L" (left hash), "M" (middle), or "R" (right hash)
 - field_zone: "Backed Up", "Own Half", "Midfield", "Red Zone", "Goal Line", or "" if yard line unclear
-- play_type: "Run", "Pass", "Kick", "Punt", "Kickoff", or "PAT" (use "Kickoff" for kickoffs and "PAT" for extra-point kicks)
+- visual_check: REQUIRED brief step-by-step check (10-15 words) BEFORE play_type describing OL first step (forward/pull vs pass-set/retreat) and QB action (mesh/handoff vs dropback/rollout/throw/routes)
+- play_type: "Run", "Pass", "RPO", "Screen", "Special Teams", "Unknown" (or "Punt"/"Kickoff"/"PAT" only when unmistakable). NEVER default to "Run" if unclear — use "Unknown".
 - formation: exact playbook formation name if matched on our team's snap, else standard generic formation ("Shotgun", "Under Center", "Pistol", "Empty", "I-Form", "Trips", "Bunch", "Goal Line", "Special")
 - formation_source: "playbook" if formation matched our Team Playbook list, else "generic"
-- concept: exact playbook run/pass concept or defensive front if matched, else generic concept/front ("" if unclear)
+- concept: exact playbook run/pass concept or defensive front if clearly matched, else "" if unsure (do NOT guess specific play names like "44 Power")
 - concept_source: "playbook" if concept/front matched our Team Playbook list, else "generic"
 - direction: "Left", "Middle", or "Right"
 - result: one of "Gain", "Loss", "Complete", "Incomplete", "TD", "Sack", "INT", "Fumble", "Penalty"
@@ -1559,10 +1587,11 @@ For EVERY play listed above (expected play_id list: {expected_ids}), watch its e
 
 IMPORTANT ON DOWN & DISTANCE: Always check the sideline down box, chain crew, scoreboard, and referee arm/down signals in every clip. If obscured or unreadable, DO NOT GUESS — set ai_down: null, ai_distance: null, ai_dd_confidence: "none".
 
+{STAGE2_PLAY_TYPE_PROOF_RULES}
 {PLAYBOOK_FIRST_RULES}
 {COMPACT_JSON_OUTPUT_RULES}
 Return ONLY a compact JSON array with EXACTLY {len(batch_manifest)} objects — one object per play_id in {expected_ids}:
-[{{"play_id":{expected_ids[0]},"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","field_zone":"Own Half","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"Inside Zone","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"Inside zone bounce right","confidence":0.91,"is_dead_ball":false}}]
+[{{"play_id":{expected_ids[0]},"quarter":"1","phase":"Offense","ai_down":1,"ai_distance":10,"ai_dd_confidence":"high","down":1,"distance":10,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91,"is_dead_ball":false}}]
 """.strip()
     ctx = build_team_playbook_context(team_profile, roster, playbook_files, playbook_items, game_context)
     return base_prompt + ctx
@@ -1967,7 +1996,7 @@ def run_gemini_analysis_job(
              via GEMINI_SEGMENTATION_MODEL (default models/gemini-3.8-flash, thinking_level=medium)
              with per-segment SQLite checkpointing + up to 2 retries -> slice individual play clips via ffmpeg.
     Stage 2: Run detailed play/stat + playbook analysis ONLY on sliced play clips
-             via GEMINI_ANALYSIS_MODEL (default models/gemini-3.8-flash, thinking_level=medium)
+             via GEMINI_ANALYSIS_MODEL (default models/gemini-3.8-flash, thinking_level=high)
              with <= 5 RPM rate-limit pacing + 429 exponential backoff -> run D&D + 2-pt detection.
     """
     import inspect

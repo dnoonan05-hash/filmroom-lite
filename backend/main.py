@@ -797,6 +797,11 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             reasons.append("Stage 2 AI incomplete")
         if "long clip (>22s)" in notes.lower():
             reasons.append("Long clip (>22s) - possible merged plays")
+        if (
+            play.get("status") != "confirmed"
+            and str(play.get("play_type") or "").strip().lower() == "unknown"
+        ):
+            reasons.append("Unknown play_type (verify OL/QB)")
         if play.get("status") != "confirmed" and play.get("needs_review") and not reasons:
             reasons.append("Flagged for review")
         conf = play.get("ai_confidence")
