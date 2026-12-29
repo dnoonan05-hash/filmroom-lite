@@ -218,12 +218,15 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
     assert "SPECIAL TEAMS FIRST" in v_prompt and "kickoff line" in v_prompt.lower()
     assert "pre-snap penalty" in v_prompt.lower()
     assert "7-15 yds" in v_prompt
+    assert "WATCH THE ENTIRE CLIP" in v_prompt
     t_prompt = sr.build_tag_prompt({}, {}, "Defense")
     assert "Kickoff" in t_prompt and "NEVER tag a kick return as `Run`" in t_prompt
     assert "WHO HAS THE BALL" in t_prompt and "MULTIPLE DEFENDERS converge" in t_prompt
+    assert "UNIT / PHASE CHECK" in t_prompt and 'phase MUST be "Defense"' in t_prompt
     assert "Decoy motion vs. Jet Sweep" in t_prompt
     assert "started WIDE near the numbers/sideline" in t_prompt
-    assert "rugby/rollout punter" in t_prompt and "Leg swinging up to kick" in t_prompt
+    assert "rugby/rollout punter" in t_prompt and "8-15 yds deep" in t_prompt
+    assert "NOBODY is physically tackled" in t_prompt and "BEHIND the original line of scrimmage" in t_prompt
     assert "RELATIVE TO OFFENSE" in t_prompt
     assert "Unit on the ball (offense):" not in t_prompt
 
@@ -655,3 +658,60 @@ def test_budget_cap_and_long_clip_fps_cap(tmp_path: Path):
     assert db.get_play(entries[0][0]["id"])["play_type"] == "Run"
     assert tok["est_cost_usd"] == 0.06
     assert round(sr.estimate_call_cost_usd("models/gemini-3.5-flash-lite", {"input_tokens": 10000, "output_tokens": 1000}), 6) == 0.0055
+
+
+def test_pass3_phase_override_incomplete_zero_yards_and_tail_rescue(tmp_path: Path):
+    sr.clear_model_quota_cooldowns()
+
+    # 1) Pass 3 overrides Pass 2's wrong Offense -> Defense when opponent snaps the ball
+    fixed_def = sr.apply_tag_result(
+        {"phase": "Offense", "review_stages": "2", "notes": ""},
+        {"phase": "Defense", "play_type": "Run", "result": "Gain", "direction": "Left", "yards_gained": 4, "confidence": 0.9},
+    )
+    assert fixed_def["phase"] == "Defense"
+
+    # 2) Incomplete forces yards_gained=0; Sack forces negative yards if positive was returned
+    inc = sr.apply_tag_result(
+        {"phase": "Offense", "review_stages": "2", "notes": ""},
+        {"phase": "Offense", "play_type": "Pass", "result": "Incomplete", "direction": "Right", "yards_gained": 7, "confidence": 0.8},
+    )
+    assert inc["yards_gained"] == 0
+    sack = sr.apply_tag_result(
+        {"phase": "Offense", "review_stages": "2", "notes": ""},
+        {"phase": "Defense", "play_type": "Pass", "result": "Sack", "direction": "Middle", "yards_gained": 6, "confidence": 0.9},
+    )
+    assert sack["yards_gained"] == -6 and sack["phase"] == "Defense"
+
+    # 3) Pass 2 tail rescue recovers a late snap hiding at the end of a 35s clip
+    db = Database(tmp_path / "tail.db")
+    settings, g, entries = _mk(db, tmp_path, n=1)
+    p0, clip0 = entries[0]
+    db.update_play(p0["id"], {"start_sec": 485.0, "end_sec": 520.0})  # 35s clip like #9
+    job = db.create_analysis_job(g["id"])
+    call_offsets: list[tuple[float | None, float | None]] = []
+
+    def tail_stub(**kw):
+        so = kw.get("start_offset_sec")
+        eo = kw.get("end_offset_sec")
+        call_offsets.append((so, eo))
+        if so is None:
+            return {"is_real_play": False, "phase": "Unknown", "confidence": 0.25, "notes": "huddle walkup"}
+        # Late snap at 6.0s into the 15s tail (i.e. 26.0s into the 35s clip)
+        return {"is_real_play": True, "phase": "Offense", "snap_in_sec": 6.0, "whistle_out_sec": 13.0, "confidence": 0.9}
+
+    failed = sr.run_staged_review(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=[(db.get_play(p0["id"]), clip0)],
+        stages=[2], model_name="m", rpm_delay_sec=0, team_profile={}, game_context={},
+        stage_call_fn=tail_stub, sleep_fn=lambda _: None,
+    )
+    assert failed == []
+    assert call_offsets == [(None, None), (20.0, 35.0)]
+    rescued = db.get_play(p0["id"])
+    assert rescued["stage2_status"] == "pending" and rescued["phase"] == "Offense"
+    # 485.0 + (20.0 + 6.0 - 3.5) = 507.5 .. 485.0 + (20.0 + 13.0) = 518.0
+    assert rescued["start_sec"] == 507.5 and rescued["end_sec"] == 518.0
+
+    # 4) Frontend exposes gap warning rows and long dead-ball bulk-delete warning
+    app_js = (Path(__file__).resolve().parents[1] / "static" / "app.js").read_text(encoding="utf-8")
+    assert "gap-warning-row" in app_js and "Possible missed play" in app_js
+    assert "hide a late snap" in app_js

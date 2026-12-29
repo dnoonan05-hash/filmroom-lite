@@ -928,6 +928,41 @@
       }
     }
 
+    // Detect suspicious time gaps (>= 90s and <= 8 min) between consecutive live plays
+    const GAP_MIN_SEC = 90;
+    const GAP_MAX_SEC = 480;
+    const showGaps =
+      !state.activePlaylist &&
+      !state.needsReviewOnly &&
+      !state.queueFilters.down &&
+      !state.queueFilters.play_type &&
+      !state.queueFilters.field_zone &&
+      !state.queueFilters.min_yards;
+    const gapBeforePlayId = new Map();
+    if (showGaps && visiblePlays.length > 1) {
+      let prevLive = null;
+      for (const p of visiblePlays) {
+        const isDead =
+          p.status !== "confirmed" &&
+          (p.stage2_status === "dead_ball" || (p.notes || "").toUpperCase().includes("DEAD BALL"));
+        if (isDead) continue;
+        if (prevLive) {
+          const gapSec = (Number(p.start_sec) || 0) - (Number(prevLive.end_sec) || 0);
+          if (gapSec >= GAP_MIN_SEC && gapSec <= GAP_MAX_SEC) {
+            gapBeforePlayId.set(p.id, {
+              prevNum: prevLive.play_number,
+              nextNum: p.play_number,
+              startSec: Number(prevLive.end_sec) || 0,
+              endSec: Number(p.start_sec) || 0,
+              gapSec,
+            });
+          }
+        }
+        prevLive = p;
+      }
+    }
+    const gapCount = gapBeforePlayId.size;
+
     const filterNote =
       !state.activePlaylist && visiblePlays.length !== state.plays.length
         ? ` · showing ${visiblePlays.length}`
@@ -935,6 +970,7 @@
     $("queueProgressText").textContent =
       `${confirmedCount} / ${state.plays.length} confirmed` +
       (conflictCount ? ` · ${conflictCount} D&D check` : "") +
+      (gapCount ? ` · ${gapCount} gap(s) >90s` : "") +
       filterNote;
 
     // Desktop table
@@ -979,7 +1015,18 @@
 
           const ydsCls = p.yards_gained > 0 ? "yds-pos" : p.yards_gained < 0 ? "yds-neg" : "";
           const sm = statusMeta(p.status);
-          return `
+          const gapInfo = gapBeforePlayId.get(p.id);
+          const gapRow = gapInfo
+            ? `<tr class="gap-warning-row" data-gap-seek="${Math.round(gapInfo.startSec + 10)}">
+                <td colspan="13">
+                  <div class="gap-warning-inner">
+                    <span>&#9888; Possible missed play &mdash; <strong>${fmtTime(gapInfo.gapSec)}</strong> gap between #${gapInfo.prevNum} and #${gapInfo.nextNum} (${fmtTime(gapInfo.startSec)} &rarr; ${fmtTime(gapInfo.endSec)})</span>
+                    <button type="button" class="btn btn-ghost btn-xs" data-gap-seek-btn="${Math.round(gapInfo.startSec + 10)}">Jump to Gap</button>
+                  </div>
+                </td>
+              </tr>`
+            : "";
+          return `${gapRow}
             <tr data-play-id="${p.id}" class="${active}">
               <td class="mono"><strong>${p.play_number}</strong></td>
               <td class="mono">${fmtTime(p.start_sec)}</td>
@@ -2776,9 +2823,13 @@
           (p.stage2_status === "dead_ball" || (p.notes || "").toUpperCase().includes("DEAD BALL"))
       );
       if (!targets.length) return;
+      const longCount = targets.filter((p) => (Number(p.end_sec) || 0) - (Number(p.start_sec) || 0) >= 18).length;
+      const longWarn = longCount
+        ? `\n\nWarning: ${longCount} of these are long clips (≥18s) that could hide a late snap — consider checking them before deleting.`
+        : "";
       const ok = await confirmDialog({
         title: "Delete All DEAD BALL Clips?",
-        message: `Remove ${targets.length} non-confirmed clip(s) tagged DEAD BALL from this game and delete their sliced clip files? Confirmed plays are kept.`,
+        message: `Remove ${targets.length} non-confirmed clip(s) tagged DEAD BALL from this game and delete their sliced clip files? Confirmed plays are kept.${longWarn}`,
         confirmLabel: `Delete ${targets.length} DEAD BALL Clip(s)`,
         danger: true,
       });
@@ -2845,6 +2896,26 @@
 
     // Queue table & mobile play strip clicks
     $("playQueueBody").addEventListener("click", (e) => {
+      const gapEl = e.target.closest("[data-gap-seek-btn], tr[data-gap-seek]");
+      if (gapEl) {
+        const seekSec = Number(gapEl.dataset.gapSeekBtn ?? gapEl.dataset.gapSeek ?? 0);
+        const game = getActiveGame();
+        if (game && game.raw_video_exists !== false) {
+          state.playingIndividualClip = false;
+          const targetSrc = `/api/games/${game.id}/video`;
+          if (!video.getAttribute("data-src") || video.getAttribute("data-src") !== targetSrc) {
+            video.setAttribute("data-src", targetSrc);
+            video.src = targetSrc;
+            video.load();
+            scrubber.max = String(Math.max(1, game.duration_sec || 60));
+          }
+          jumpToTime(seekSec, true);
+          showToast(`Jumped to gap (${fmtTime(seekSec)}) — click "+ Add Play" if a play was missed`);
+        } else {
+          showToast("Full game video unavailable to inspect gap", true);
+        }
+        return;
+      }
       const tr = e.target.closest("tr[data-play-id]");
       if (tr) selectPlay(Number(tr.dataset.playId), true);
     });

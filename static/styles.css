@@ -2507,3 +2507,19 @@ kbd {
   }
 }
 
+.gap-warning-row td {
+  background: rgba(245, 158, 11, 0.1) !important;
+  border-top: 1px dashed rgba(245, 158, 11, 0.45);
+  border-bottom: 1px dashed rgba(245, 158, 11, 0.45);
+  padding: 5px 10px !important;
+}
+
+.gap-warning-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: #fbbf24;
+}
+

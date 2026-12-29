@@ -36,6 +36,8 @@ STAGED_MAX_RETRIES = 2
 STAGED_MAX_OUTPUT_TOKENS = 4096
 STAGE4_WINDOW_SEC = 8.0
 STAGE2_START_LEAD_BUFFER_SEC = 3.5
+STAGE2_LATE_SNAP_RESCUE_MIN_SEC = 18.0
+STAGE2_LATE_SNAP_TAIL_SEC = 15.0
 STAGE3_LONG_CLIP_FPS_CAP_SEC = 18.0
 STAGE3_LONG_CLIP_MAX_FPS = 4
 STAGE_LABELS = {2: "Verify", 3: "Tag", 4: "Down & Distance"}
@@ -81,6 +83,7 @@ class VerifySchema(BaseModel):
 class TagSchema(BaseModel):
     visual_check: str = ""
     is_dead_ball: bool = False
+    phase: str = ""
     play_type: str
     result: str
     direction: str = "Middle"
@@ -123,7 +126,9 @@ def build_verify_prompt(
         f"Clip length: {clip_sec:.1f}s. Wide-angle footage; ignore tiny details, judge team alignment and movement.\n"
         f"Jersey colors: {team} (US) = {ours}; {opp} (OPPONENT) = {theirs}.\n\n"
         "Answer ONLY these questions:\n"
-        "1. is_real_play: true ONLY if both units line up and a live snap, kickoff, punt, field goal or PAT actually happens "
+        f"1. is_real_play: WATCH THE ENTIRE CLIP FROM 0.0s ALL THE WAY TO {clip_sec:.1f}s before deciding! "
+        "Stage 1 often includes 15-25s of huddle/walk-up BEFORE a real snap occurs near the end of a long clip. "
+        "Set true if both units line up and a live snap, kickoff, punt, field goal or PAT actually happens ANYWHERE "
         "in this clip (followed by live play action). Otherwise false. Players merely lining up with no snap, jogging on/off "
         "field during a break/timeout, or a referee whistle/flag stopping a pre-snap penalty (false start, offsides, delay of "
         "game) MUST be is_real_play=false (write \"pre-snap penalty\" or \"no snap\" in notes).\n"
@@ -149,44 +154,58 @@ def build_tag_prompt(team_profile: dict[str, Any] | None, game_context: dict[str
     team, ours, opp, theirs = _colors(team_profile, game_context)
     return (
         "You tag ONE already-verified live football play clip (wide-angle footage, shown at high frame rate).\n"
-        f"Prior unit guess (may be wrong on kicks): {phase or 'Unknown'}. {team} = {ours}; {opp} = {theirs}.\n\n"
+        f"Jersey colors (CRITICAL for Offense vs Defense): {team} (US) = {ours}; {opp} (OPPONENT) = {theirs}.\n"
+        f"Prior low-fps unit guess (often wrong — verify visually from jerseys!): {phase or 'Unknown'}.\n\n"
         "WHO HAS THE BALL (when the football is tiny/blurry): follow where MULTIPLE DEFENDERS converge, pursue, "
         "and make the tackle (or chase out of bounds). Ignore decoy/eye-candy motion — only treat a player as the "
         "ball carrier if defenders actually rally to tackle or chase THAT player.\n\n"
-        "Work through this visual check in order and write it in `visual_check` (max 28 words):\n"
+        "Work through this visual check in order and write it in `visual_check` (max 30 words):\n"
         "0. DEAD BALL CHECK: if NO live snap or kick actually occurs in this clip (pre-snap footage only, pre-snap penalty/"
         "whistle before the snap, timeout/huddle/players jogging between plays), set is_dead_ball=true, play_type=\"Unknown\", "
         "and explain briefly in notes.\n"
-        "1. SPECIAL TEAMS FIRST (override prior unit guess on kicks):\n"
+        "1. UNIT / PHASE CHECK (jersey color over the ball at snap):\n"
+        f"   - If {ours} ({team}) is on the ball snapping/driving -> phase=\"Offense\".\n"
+        f"   - If {theirs} ({opp}) is on the ball snapping/driving -> phase=\"Defense\".\n"
+        "   - On Kickoff, Punt, PAT, or Field Goal -> phase=\"Special Teams\".\n"
+        "   Do NOT blindly keep the prior guess: if the opponent's jersey color snaps the ball, phase MUST be \"Defense\".\n"
+        "2. SPECIAL TEAMS FIRST (check BEFORE Pass/Run!):\n"
         "   - `Kickoff`: players spread across the full width of the field sprinting 20+ yds downfield in coverage "
         "lanes toward deep returners (NO compact 5-man OL / no LOS, often fast wide camera pan). NEVER tag a kick return as `Run`.\n"
-        "   - `Punt`: watch the deep player's LEGS vs ARM (7-15 yds behind center, standing — including a rugby/rollout "
-        "punter moving left/right under pressure). Leg swinging up to kick downfield + tight shield blockers / no WRs "
-        "running routes / lone deep returner / linemen sprinting straight downfield in coverage = `Punt` (do NOT confuse "
-        "with a QB scramble throwaway; only tag Pass/Incomplete if you clearly see an overhand arm throw and WRs running routes).\n"
+        "   - `Punt`: check PRE-SNAP DEPTH & KICK FIRST! A lone player standing 8-15 yds deep behind the center "
+        "(much deeper than a 4-5 yd shotgun QB — including a rugby/rollout punter moving laterally under pressure) who "
+        "swings their LEG to kick a high-arcing ball 25-50+ yds downfield while linemen sprint straight downfield in "
+        "coverage lanes toward a lone deep returner (and NO WRs run normal pass routes) = `Punt`, NEVER `Pass / Incomplete` "
+        "(even if the kick bounces out of bounds or goes untouched downfield!).\n"
         "   - `PAT` / `Special Teams`: tight line + kneeling holder ~7 yds behind center + kicker aiming at uprights.\n"
-        "2. PERIMETER & SCREEN vs. RUN (check WHERE the tackled/chased ball carrier started):\n"
+        "3. TACKLE & OUTCOME CHECK (prevents labelling Incomplete Passes or Sacks as Runs!):\n"
+        "   - `Sack`: OL retreats to pass-block + QB drops back looking downfield to throw, and defenders tackle the QB "
+        "BEHIND the original line of scrimmage before any throw -> `play_type=\"Pass\"`, `result=\"Sack\"`, negative yards (NEVER `Run`).\n"
+        "   - `Incomplete Pass`: if OL pass-sets/retreats (or QB drops/rolls to throw) and NOBODY is physically tackled "
+        "downfield — players simply slow down, stop running, peel back toward the huddle/LOS, or an official waves arms "
+        "horizontally -> `play_type=\"Pass\"`, `result=\"Incomplete\"`, `yards_gained=0`. NEVER invent a 3-8 yd `Run / Gain` "
+        "when no ball carrier was actually tackled!\n"
+        "4. PERIMETER & SCREEN vs. RUN (check WHERE the tackled/chased ball carrier started):\n"
         "   - `Screen` (WR Screen): ball carrier started WIDE near the numbers/sideline (10-20 yds laterally from QB) "
         "and defenders rally to tackle THAT wide receiver upfield (other WRs stalk-block; OL may block forward/release) -> `Screen`, NEVER `Run`.\n"
         "   - `Screen` (RB Screen): OL pass-sets 1-2s then 2-3 OL visibly release laterally ahead of an RB catching short.\n"
         "   - Decoy motion vs. Jet Sweep: if a WR motions across in front of the QB, ONLY tag `Run` (sweep) if defenders "
         "actually chase & tackle THAT motion WR on the edge; if defenders converge on an RB inside or a downfield WR, the motion was a fake.\n"
-        "3. PASS vs. RPO vs. RUN:\n"
-        "   - `Pass`: OL pass-sets vertically (retreating) + WRs run routes downfield; includes play-action (quick fake "
-        "then QB drops/rolls with eyes downfield) and `Sack` (QB tackled behind LOS while retreating/looking to throw — NOT `Run / Loss`).\n"
+        "5. PASS vs. RPO vs. RUN:\n"
+        "   - `Pass`: OL pass-sets vertically (retreating) + WRs run routes downfield (includes play-action).\n"
         "   - `RPO`: OL fires forward (run-blocking) + belly mesh, then QB pulls and throws quick (if RB keeps it = `Run`).\n"
-        "   - `Run`: RB starts in the backfield next to the QB and takes handoff/toss (or QB keeps, or confirmed jet "
-        "sweep tackled on edge) with NO pass thrown.\n"
+        "   - `Run`: RB starts in the backfield next to the QB and takes handoff/toss (or QB scrambles/keeps past LOS, "
+        "or confirmed jet sweep) and is physically tackled/pushed OOB with NO pass thrown.\n"
         "NEVER default to Run when unclear: use play_type=\"Unknown\".\n\n"
         "Then output:\n"
+        "- phase: Offense | Defense | Special Teams | Unknown\n"
         "- play_type: Run | Pass | RPO | Screen | Kickoff | Punt | PAT | Special Teams | Unknown\n"
         "- result: Gain | Loss | Complete | Incomplete | TD | Sack | INT | Fumble | Penalty\n"
-        "  (Use ref signals & convergence: horizontal arm-wave or everyone stopping/returning to LOS without a tackle = "
-        "Incomplete; receiver tackled/pushed OOB downfield = Complete; opposite-jersey defender catches & reverses field "
-        "= INT; ref both arms straight up / endzone celebration = TD; yellow flag = Penalty.)\n"
+        "  (Use ref signals & convergence: no tackle / horizontal arm-wave / players peeling back to LOS = Incomplete & yards_gained=0; "
+        "receiver tackled/pushed OOB downfield = Complete; opposite-jersey defender catches & reverses field = INT; "
+        "QB tackled behind LOS = Sack; ref both arms straight up / endzone celebration = TD; yellow flag = Penalty.)\n"
         "- direction: Left | Middle | Right RELATIVE TO OFFENSE (check driving direction on screen first: if offense "
         "drives left-to-right, Left=top/far sideline & Right=bottom/near sideline; if right-to-left, Left=bottom/near & Right=top/far).\n"
-        "- yards_gained: integer estimated from yard lines (0 if incomplete/unsure); jersey_number: ONLY if legible, else \"\"\n"
+        "- yards_gained: integer estimated from yard lines (MUST be 0 if Incomplete; negative if Sack/Loss); jersey_number: ONLY if legible, else \"\"\n"
         "- confidence 0-1, notes max 8 words. Do not name specific plays (e.g. \"44 Power\"). Return compact JSON only."
     )
 
@@ -411,13 +430,18 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
         }
 
     play_type = ga._pick_valid(res.get("play_type"), ga.VALID_PLAY_TYPES, "Unknown")
+    result = ga._pick_valid(res.get("result"), ga.VALID_RESULTS, "Gain")
     try:
         yards = int(res.get("yards_gained") or 0)
     except (TypeError, ValueError):
         yards = 0
+    if result == "Incomplete":
+        yards = 0
+    elif result == "Sack" and yards > 0:
+        yards = -yards
     fields: dict[str, Any] = {
         "play_type": play_type,
-        "result": ga._pick_valid(res.get("result"), ga.VALID_RESULTS, "Gain"),
+        "result": result,
         "direction": ga._pick_valid(res.get("direction"), ga.VALID_DIRECTIONS, "Middle"),
         "yards_gained": yards,
         "jersey_number": str(res.get("jersey_number") or "").replace("#", "").strip()[:8],
@@ -425,6 +449,11 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
         "review_stages": _add_stage(play.get("review_stages", ""), 3),
         "stage2_status": "done",
     }
+    raw_phase = str(res.get("phase") or "").strip()
+    if raw_phase:
+        parsed_phase = ga._pick_valid(raw_phase, ga.VALID_PHASES, "Unknown")
+        if parsed_phase != "Unknown":
+            fields["phase"] = parsed_phase
     if _has(play, 3):
         # On Force re-run, keep Stage 1 / system bracket tags and long-clip notice, replacing the stale Pass 3 text.
         prefixes = re.findall(r"\[[^\]]+\]", existing_notes)
@@ -437,9 +466,8 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
         fields["notes"] = _append_note(existing_notes, note)
     if play_type in SPECIAL_TEAMS_PLAY_TYPES:
         fields["phase"] = "Special Teams"
-    if play_type == "Unknown" or (
-        fields.get("phase") != "Special Teams" and str(play.get("phase") or "").strip().lower() == "unknown"
-    ):
+    effective_phase = str(fields.get("phase") or play.get("phase") or "").strip().lower()
+    if play_type == "Unknown" or effective_phase in ("", "unknown"):
         fields["needs_review"] = 1
     return fields
 
@@ -833,6 +861,66 @@ def run_staged_review(
                     total_tokens += int(usage["total_tokens"])
                     tokens_seen = True
                 est_cost_usd += estimate_call_cost_usd(stage_model, usage)
+
+                # Late-snap rescue: long (>=18s) Stage 1 clips often start with 15-25s of huddle walk-up
+                # before a real snap near the end. If Pass 2 called it dead_ball, do one cheap tail check
+                # on the final 15s so late snaps (like #9) aren't accidentally dropped.
+                if (
+                    stage == 2
+                    and not res.get("is_real_play")
+                    and clip_sec >= STAGE2_LATE_SNAP_RESCUE_MIN_SEC
+                    and not cancelled()
+                    and (max_job_cost_usd <= 0.0 or est_cost_usd < max_job_cost_usd)
+                ):
+                    tail_start = round(max(0.0, clip_sec - STAGE2_LATE_SNAP_TAIL_SEC), 2)
+                    tail_dur = max(1.0, clip_sec - tail_start)
+                    tail_prompt = build_verify_prompt(team_profile, game_context, tail_dur)
+                    tail_usage: dict[str, Any] = {}
+                    try:
+                        tail_kwargs: dict[str, Any] = {
+                            "start_offset_sec": tail_start,
+                            "end_offset_sec": round(clip_sec, 2),
+                        }
+                        if call_fn_accepts_cancel:
+                            tail_kwargs["cancel_check"] = cancelled
+                        tail_res = call_fn(
+                            api_key=settings.gemini_api_key,
+                            model_name=stage_model,
+                            clip_path=clip,
+                            prompt=tail_prompt,
+                            schema=VerifySchema,
+                            thinking_level=thinking,
+                            fps=clip_fps,
+                            usage_out=tail_usage,
+                            sleep_fn=cancellable_sleep if tracker is not None else sleep_fn,
+                            **tail_kwargs,
+                        )
+                        if tail_usage.get("total_tokens") is not None:
+                            total_tokens += int(tail_usage["total_tokens"])
+                            tokens_seen = True
+                        est_cost_usd += estimate_call_cost_usd(stage_model, tail_usage)
+                        if tail_res and tail_res.get("is_real_play"):
+                            rescued = dict(tail_res)
+                            if rescued.get("snap_in_sec") is not None:
+                                rescued["snap_in_sec"] = round(float(rescued["snap_in_sec"]) + tail_start, 2)
+                            if rescued.get("whistle_out_sec") is not None:
+                                rescued["whistle_out_sec"] = round(float(rescued["whistle_out_sec"]) + tail_start, 2)
+                            logger.info(
+                                "Staged pass 2 tail rescue found late snap on play_id=%s (tail %.1fs–%.1fs -> snap=%.1fs)",
+                                play["id"],
+                                tail_start,
+                                clip_sec,
+                                float(rescued.get("snap_in_sec") or tail_start),
+                            )
+                            res = rescued
+                    except ga._JobCancelledError:
+                        raise
+                    except Exception as tail_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Staged pass 2 tail rescue skipped on play_id=%s: %s",
+                            play["id"],
+                            str(tail_exc)[:100],
+                        )
                 fresh = db.get_play(play["id"]) or play
                 if stage == 2:
                     fields = apply_verify_result(fresh, res)
