@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -36,6 +38,7 @@ STAGED_MAX_RETRIES = 2
 STAGED_MAX_OUTPUT_TOKENS = 4096
 STAGE4_WINDOW_SEC = 8.0
 STAGE2_START_LEAD_BUFFER_SEC = 3.5
+STAGE2_END_TRAIL_BUFFER_SEC = 2.0
 STAGE2_LATE_SNAP_RESCUE_MIN_SEC = 18.0
 STAGE2_LATE_SNAP_TAIL_SEC = 15.0
 STAGE3_LONG_CLIP_FPS_CAP_SEC = 18.0
@@ -140,9 +143,11 @@ def build_verify_prompt(
         f"1. is_real_play: WATCH THE ENTIRE CLIP FROM 0.0s ALL THE WAY TO {clip_sec:.1f}s before deciding! "
         f"{late_snap_hint}"
         "Set true if both units line up and a live snap, kickoff, punt, field goal or PAT actually happens ANYWHERE "
-        "in this clip (followed by live play action). Otherwise false. Players merely lining up with no snap, jogging on/off "
-        "field during a break/timeout, or a referee whistle/flag stopping a pre-snap penalty (false start, offsides, delay of "
-        "game) MUST be is_real_play=false (write \"pre-snap penalty\" or \"no snap\" in notes).\n"
+        "in this clip (followed by live play action), OR if both teams line up and a referee whistle/flag stops a "
+        "pre-snap penalty (false start, offsides, neutral zone infraction, delay of game) — for pre-snap penalties set "
+        "is_real_play=true and write \"pre-snap penalty\" in notes so down & distance stays accurate. "
+        "Otherwise set is_real_play=false (huddles, walk-ups, timeouts, warmups, players jogging on/off field between plays, "
+        "or camera pans with no snap and no penalty whistle; write \"no snap\" in notes).\n"
         "2. jersey_check (max 12 words) then phase:\n"
         "   - Check SPECIAL TEAMS FIRST: if players are spread across the full width of the field in a kickoff line "
         "running downfield toward deep returners (NO scrimmage line / NO OL set, often with a fast wide camera pan "
@@ -153,8 +158,9 @@ def build_verify_prompt(
         f"{ours} on the ball -> \"Offense\"; {theirs} on the ball -> \"Defense\". "
         "If the colors cannot be told apart, phase=\"Unknown\" (never default to Offense).\n"
         "3. snap_in_sec and whistle_out_sec: exact seconds from the START of this clip when the ball is snapped or kicked "
-        "(do NOT subtract lead-in yourself; the system adds pre-snap formation lead-in automatically), and whistle/tackle "
-        "plus ~1.5s. Use null if not a real play or unsure.\n"
+        "(do NOT subtract lead-in yourself; the system adds pre-snap formation lead-in automatically), and the exact "
+        "whistle/tackle moment (do NOT add post-play trail yourself; the system adds trail automatically). "
+        "Use null if not a real play or unsure.\n"
         "4. confidence 0-1 and notes (max 8 words).\n"
         "Do not invent plays. If unsure whether a snap occurred, say is_real_play=false with low confidence.\n"
         "Return compact JSON only."
@@ -182,9 +188,10 @@ def build_tag_prompt(
         "and make the tackle (or chase out of bounds). Ignore decoy/eye-candy motion — only treat a player as the "
         "ball carrier if defenders actually rally to tackle or chase THAT player.\n\n"
         "Work through this visual check in order and write it in `visual_check` (max 30 words):\n"
-        "0. DEAD BALL CHECK: if NO live snap or kick actually occurs in this clip (pre-snap footage only, pre-snap penalty/"
-        "whistle before the snap, timeout/huddle/players jogging between plays), set is_dead_ball=true, play_type=\"Unknown\", "
-        "and explain briefly in notes.\n"
+        "0. DEAD BALL CHECK: if NO live snap, kick, or pre-snap penalty whistle occurs in this clip (just huddle, walk-up, "
+        "timeout, or players jogging between plays), set is_dead_ball=true, play_type=\"Unknown\", and explain briefly in notes. "
+        "A PRE-SNAP PENALTY (false start, offsides, neutral zone infraction, delay of game with referee whistle/flag) is NOT "
+        "a dead ball: keep is_dead_ball=false, set play_type=\"Unknown\", result=\"Penalty\", yards_gained=0, and write \"Pre-snap penalty\" in notes.\n"
         "1. PRE-SNAP ALIGNMENT FIRST (`pre_snap_set`, look at seconds 0–3.5s BEFORE the snap!):\n"
         "   - `kickoff_line`: players spread across the full width of the field (NO compact 5-man OL / no LOS).\n"
         "   - `punt_deep`: a lone player standing 8-15 yds deep behind the center (much deeper than a 4-5 yd shotgun QB), "
@@ -193,12 +200,13 @@ def build_tag_prompt(
         "   - `shotgun`: QB standing 4-6 yds behind center with standard offensive formation.\n"
         "   - `under_center`: QB directly behind center with hands under center.\n"
         "   - `unknown`: snap already underway or alignment obscured.\n"
-        "2. UNIT / PHASE CHECK (read `ol_jersey_color` directly from the offensive line/center over the ball at the snap):\n"
-        f"   - First write `ol_jersey_color` (e.g. \"{ours}\" or \"{theirs}\"), then set `phase`:\n"
+        "2. UNIT / PHASE CHECK (read `ol_jersey_color` from the isolated QB, running back, or punter standing alone in open green grass behind the line of scrimmage — do NOT squint at the tangled OL/DL trench!):\n"
+        f"   - First write `ol_jersey_color` (e.g. \"{ours}\" or \"{theirs}\") from the isolated QB/RB/Punter in open grass, then set `phase`:\n"
         f"   - If {ours} ({team}) is on the ball snapping/driving -> phase=\"Offense\".\n"
         f"   - If {theirs} ({opp}) is on the ball snapping/driving -> phase=\"Defense\".\n"
         "   - On Kickoff, Punt, PAT, or Field Goal -> phase=\"Special Teams\".\n"
         "   - If jerseys are truly unreadable -> phase=\"Unknown\". If the opponent's jersey color snaps the ball, phase MUST be \"Defense\".\n"
+        "   - Use the crisp full-resolution PRE-SNAP still (when attached) to verify jersey color of the isolated QB/RB/Punter and punter depth (8-15 yds vs 4-6 yd shotgun), and the END-OF-PLAY still to verify tackle pile / ball location / referee signal.\n"
         "3. SPECIAL TEAMS FIRST (check BEFORE Pass/Run!):\n"
         "   - `Kickoff`: `kickoff_line` sprinting 20+ yds downfield in coverage lanes toward deep returners. NEVER tag a kick return as `Run`.\n"
         "   - `Punt`: if `pre_snap_set=\"punt_deep\"` OR you see a long snap 12-15 yds straight back, leg swing (including "
@@ -257,6 +265,55 @@ def build_dd_prompt() -> str:
 # ---------------------------------------------------------------- model call
 
 
+def extract_clip_keyframes_jpeg(clip_path: Path, clip_dur_sec: float) -> list[tuple[str, bytes]]:
+    """Extract crisp full-res pre-snap and end-of-play JPEG stills locally via ffmpeg.
+
+    Returns a list of (label, jpeg_bytes). Gracefully returns [] if ffmpeg is missing
+    or the clip cannot be decoded (e.g. in unit test environments without ffmpeg).
+    """
+    if not shutil.which("ffmpeg"):
+        return []
+    path = Path(clip_path)
+    if not path.is_file() or path.stat().st_size < 1024 or clip_dur_sec <= 0.5:
+        return []
+    t_pre = round(min(1.8, max(0.2, clip_dur_sec * 0.25)), 2)
+    t_end = round(max(t_pre + 0.8, min(clip_dur_sec - 1.5, clip_dur_sec * 0.78)), 2)
+    if t_end >= clip_dur_sec:
+        t_end = round(max(t_pre + 0.2, clip_dur_sec - 0.3), 2)
+    targets = [
+        ("[PRE-SNAP FULL-RES STILL]", t_pre),
+        ("[END-OF-PLAY FULL-RES STILL]", t_end),
+    ]
+    stills: list[tuple[str, bytes]] = []
+    for label, ts in targets:
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{ts:.2f}",
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-q:v",
+            "3",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+        ]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10.0)
+        except Exception:  # noqa: BLE001
+            continue
+        if proc.returncode == 0 and proc.stdout.startswith(b"\xff\xd8"):
+            stills.append((label, proc.stdout))
+    return stills
+
+
 def call_stage_model(
     *,
     api_key: str,
@@ -268,6 +325,8 @@ def call_stage_model(
     fps: float,
     start_offset_sec: float | None = None,
     end_offset_sec: float | None = None,
+    attach_keyframes: bool = False,
+    clip_dur_sec: float | None = None,
     timeout_sec: float = STAGED_GENERATE_TIMEOUT_SEC,
     usage_out: dict[str, Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -326,11 +385,20 @@ def call_stage_model(
             response_schema=schema,
             max_output_tokens=STAGED_MAX_OUTPUT_TOKENS,
         )
+        contents: list[Any] = []
+        if attach_keyframes and clip_dur_sec and clip_dur_sec > 0.5:
+            stills = extract_clip_keyframes_jpeg(path, float(clip_dur_sec))
+            for lbl, jpg_bytes in stills:
+                contents.append(lbl)
+                contents.append(types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"))
+            if stills:
+                logger.info("Staged review: attached %d full-res JPEG keyframe(s) for %s", len(stills), path.name)
+        contents.extend([video_part, prompt])
         t0 = time.monotonic()
         response = ga.call_with_rate_limit_backoff(
             lambda: ga._run_with_hard_timeout(
                 lambda: client.models.generate_content(
-                    model=model_name, contents=[video_part, prompt], config=config
+                    model=model_name, contents=contents, config=config
                 ),
                 timeout_sec=timeout_sec + 15.0,
                 label=f"staged review {schema.__name__}",
@@ -412,7 +480,12 @@ def _clamp_conf(val: Any, default: float = 0.5) -> float:
         return default
 
 
-def apply_verify_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any]:
+def apply_verify_result(
+    play: dict[str, Any],
+    res: dict[str, Any],
+    *,
+    max_end_sec: float | None = None,
+) -> dict[str, Any]:
     """Map a verify-pass result onto DB fields (dead-ball, unit/phase, tightened bounds)."""
     from backend import gemini_analyzer as ga
 
@@ -444,6 +517,9 @@ def apply_verify_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, 
         res,
         start_lead_buffer_sec=STAGE2_START_LEAD_BUFFER_SEC,
         allow_pre_roll_expand=True,
+        end_trail_buffer_sec=STAGE2_END_TRAIL_BUFFER_SEC,
+        allow_post_roll_expand=True,
+        max_end_sec=max_end_sec,
     )
     if tightened:
         fields["start_sec"], fields["end_sec"] = tightened
@@ -843,6 +919,14 @@ def run_staged_review(
     last_call: float | None = None
     game_row = db.get_game(game_id) if hasattr(db, "get_game") else None
     source_video_path = Path(game_row["video_path"]) if game_row and game_row.get("video_path") else None
+    game_duration_sec: float | None = None
+    if game_row and game_row.get("duration_sec"):
+        try:
+            dur_val = float(game_row["duration_sec"])
+            if dur_val > 0:
+                game_duration_sec = dur_val
+        except (TypeError, ValueError):
+            game_duration_sec = None
 
     def cancelled() -> bool:
         return bool(tracker and hasattr(tracker, "is_cancelled") and tracker.is_cancelled())
@@ -940,14 +1024,16 @@ def run_staged_review(
                 prompt = build_verify_prompt(team_profile, game_context, clip_sec)
                 schema = VerifySchema
             elif stage == 3:
-                prev_ctx = _format_prev_play_context(_find_prev_live_play(play), float(play.get("start_sec") or 0.0))
+                # Intentionally do NOT pass prev_play_context so one misread play (e.g. a missed punt)
+                # cannot poison Off/Def across an entire drive. flag_isolated_phase_flips() handles QA post-pass.
                 prompt = build_tag_prompt(
                     team_profile,
                     game_context,
                     str(play.get("phase") or "Unknown"),
-                    prev_play_context=prev_ctx,
                 )
                 schema = TagSchema
+                if call_fn_accepts_cancel:
+                    kwargs = {"attach_keyframes": True, "clip_dur_sec": clip_sec}
             else:
                 prompt = build_dd_prompt()
                 schema = DownDistanceSchema
@@ -1119,7 +1205,7 @@ def run_staged_review(
                         )
                 fresh = db.get_play(play["id"]) or play
                 if stage == 2:
-                    fields = apply_verify_result(fresh, res)
+                    fields = apply_verify_result(fresh, res, max_end_sec=game_duration_sec)
                 elif stage == 3:
                     fields = apply_tag_result(fresh, res)
                 else:

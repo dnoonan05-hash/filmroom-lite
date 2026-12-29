@@ -769,13 +769,17 @@ def _tighten_bounds_from_stage2(
     raw_item: dict[str, Any] | None,
     start_lead_buffer_sec: float = 0.0,
     allow_pre_roll_expand: bool = False,
+    end_trail_buffer_sec: float = 0.0,
+    allow_post_roll_expand: bool = False,
+    max_end_sec: float | None = None,
 ) -> tuple[float, float] | None:
     """If Stage 2 returned valid snap_in_sec / whistle_out_sec relative to the clip start,
     return tightened absolute (start_sec, end_sec).
 
     - `start_lead_buffer_sec` shifts `snap_in_sec` earlier so plays include pre-snap formation lead-in.
-    - When `allow_pre_roll_expand=True`, `new_start` may step earlier than `orig_start_sec`
-      (clamped at 0.0) so Pass 2 can re-slice extra pre-snap formation video from the full-game MP4.
+    - `end_trail_buffer_sec` extends `whistle_out_sec` later so tackle piles, punts, and ref signals stay visible.
+    - When `allow_pre_roll_expand` / `allow_post_roll_expand` are True, bounds may step outside
+      `[orig_start_sec, orig_end_sec]` (clamped to `[0.0, max_end_sec]`) so Pass 2 can re-slice from the full-game MP4.
     """
     if not raw_item:
         return None
@@ -793,15 +797,25 @@ def _tighten_bounds_from_stage2(
         return None
     if raw_in is not None and start_lead_buffer_sec > 0:
         rel_in -= float(start_lead_buffer_sec)
+    if raw_out is not None and end_trail_buffer_sec > 0:
+        rel_out += float(end_trail_buffer_sec)
     min_rel_in = -float(orig_start_sec) if allow_pre_roll_expand else 0.0
+    max_rel_out = (
+        (float(max_end_sec) - float(orig_start_sec))
+        if (allow_post_roll_expand and max_end_sec is not None and float(max_end_sec) > float(orig_start_sec))
+        else (clip_dur + float(end_trail_buffer_sec) if allow_post_roll_expand else clip_dur)
+    )
     rel_in = max(min_rel_in, min(clip_dur, rel_in))
-    rel_out = max(0.0, min(clip_dur, rel_out))
+    rel_out = max(0.0, min(max_rel_out, rel_out))
     if (rel_out - rel_in) < 2.0:
         return None
     new_start = round(max(0.0, float(orig_start_sec) + rel_in), 2)
     new_end = round(float(orig_start_sec) + rel_out, 2)
+    if max_end_sec is not None and float(max_end_sec) > float(orig_start_sec):
+        new_end = min(round(float(max_end_sec), 2), new_end)
     start_ok = new_start >= 0.0 if allow_pre_roll_expand else new_start >= orig_start_sec
-    if start_ok and new_end <= orig_end_sec and (new_end - new_start) >= 2.0:
+    end_ok = (new_end > new_start) if allow_post_roll_expand else (new_end <= orig_end_sec)
+    if start_ok and end_ok and (new_end - new_start) >= 2.0:
         return new_start, new_end
     return None
 

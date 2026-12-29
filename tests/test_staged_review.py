@@ -112,7 +112,7 @@ def test_full_pipeline_with_stubbed_model(tmp_path: Path):
     for p in (p1, p2):
         assert p["phase"] == "Offense" and p["play_type"] == "Pass" and p["result"] == "Complete"
         assert p["review_stages"] == "2,3" and p["stage2_status"] == "done"
-        assert p["jersey_number"] == "7" and (p["end_sec"] - p["start_sec"]) < 12.0  # bounds tightened
+        assert p["jersey_number"] == "7" and (p["end_sec"] - p["start_sec"]) == 12.5  # 2.0-3.5 .. 9.0+2.0
     # Verify at 2 fps on flash-lite, tag at 6 fps starting on 3.8-flash (step-down chain); no D&D yet
     assert ("VerifySchema", settings.staged_fps_s2, "models/gemini-3.5-flash-lite") in calls
     assert ("TagSchema", settings.staged_fps_s3, "models/gemini-3.8-flash") in calls
@@ -223,6 +223,9 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
     assert "Kickoff" in t_prompt and "NEVER tag a kick return as `Run`" in t_prompt
     assert "WHO HAS THE BALL" in t_prompt and "MULTIPLE DEFENDERS converge" in t_prompt
     assert "UNIT / PHASE CHECK" in t_prompt and 'phase MUST be "Defense"' in t_prompt
+    assert "isolated QB, running back, or punter" in t_prompt
+    assert "PRE-SNAP PENALTY" in t_prompt and 'result="Penalty"' in t_prompt
+    assert "is_real_play=true" in v_prompt and "pre-snap penalty" in v_prompt.lower()
     assert "Decoy motion vs. Jet Sweep" in t_prompt
     assert "started WIDE near the numbers/sideline" in t_prompt
     assert "rugby/rollout punter" in t_prompt and "8-15 yds deep" in t_prompt
@@ -248,7 +251,7 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
     )
     assert rerun_tagged["notes"] == "[LOCAL Stage 1: motion 2.89->5.10] Deep pass incomplete right"
 
-    # Pass 2 bound tightening applies STAGE2_START_LEAD_BUFFER_SEC (3.5s pre-snap formation lead-in)
+    # Pass 2 bound tightening applies STAGE2_START_LEAD_BUFFER_SEC (3.5s) and STAGE2_END_TRAIL_BUFFER_SEC (2.0s)
     # and strips stale Long clip (>22s) note once tightened to <= 22s.
     v_fields = sr.apply_verify_result(
         {
@@ -260,7 +263,7 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
         },
         {"is_real_play": True, "phase": "Offense", "snap_in_sec": 5.0, "whistle_out_sec": 12.0, "confidence": 0.9},
     )
-    assert v_fields["start_sec"] == 101.5 and v_fields["end_sec"] == 112.0
+    assert v_fields["start_sec"] == 101.5 and v_fields["end_sec"] == 114.0
     assert "Long clip" not in v_fields["notes"] and "[LOCAL Stage 1" in v_fields["notes"]
     assert v_fields["needs_review"] == 0
 
@@ -298,13 +301,21 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
         {"start_sec": 100.0, "end_sec": 120.0, "review_stages": "", "notes": "", "stage2_status": "pending"},
         {"is_real_play": True, "phase": "Offense", "snap_in_sec": 0.4, "whistle_out_sec": 8.0, "confidence": 0.9},
     )
-    assert expanded["start_sec"] == 96.9 and expanded["end_sec"] == 108.0
+    assert expanded["start_sec"] == 96.9 and expanded["end_sec"] == 110.0
 
     clamped_zero = sr.apply_verify_result(
         {"start_sec": 1.0, "end_sec": 12.0, "review_stages": "", "notes": "", "stage2_status": "pending"},
         {"is_real_play": True, "phase": "Offense", "snap_in_sec": 0.5, "whistle_out_sec": 8.0, "confidence": 0.9},
     )
-    assert clamped_zero["start_sec"] == 0.0 and clamped_zero["end_sec"] == 9.0
+    assert clamped_zero["start_sec"] == 0.0 and clamped_zero["end_sec"] == 11.0
+
+    # End-of-play trail buffer expands past orig_end_sec and clamps cleanly to max_end_sec
+    post_expanded = sr.apply_verify_result(
+        {"start_sec": 100.0, "end_sec": 110.0, "review_stages": "", "notes": "", "stage2_status": "pending"},
+        {"is_real_play": True, "phase": "Offense", "snap_in_sec": 3.5, "whistle_out_sec": 9.8, "confidence": 0.9},
+        max_end_sec=111.2,
+    )
+    assert post_expanded["start_sec"] == 100.0 and post_expanded["end_sec"] == 111.2
 
 
 def test_long_clip_badge_suppressed_on_short_clips_and_pass2_reslices(tmp_path: Path, monkeypatch):
@@ -377,7 +388,7 @@ def test_long_clip_badge_suppressed_on_short_clips_and_pass2_reslices(tmp_path: 
                 else {"play_type": "Kickoff", "result": "Gain", "direction": "Middle", "yards_gained": 20, "confidence": 0.9}
             ),
         )
-        assert len(resliced) == 1 and resliced[0][0] == 102.5 and resliced[0][1] == 115.0
+        assert len(resliced) == 1 and resliced[0][0] == 102.5 and resliced[0][1] == 117.0
         assert clip.read_bytes() == b"tightened"
         updated = db.get_play(p_long["id"])
         assert "Long clip" not in updated["notes"]
@@ -708,8 +719,8 @@ def test_pass3_phase_override_incomplete_zero_yards_and_tail_rescue(tmp_path: Pa
     assert call_offsets == [(None, None), (20.0, 35.0)]
     rescued = db.get_play(p0["id"])
     assert rescued["stage2_status"] == "pending" and rescued["phase"] == "Offense"
-    # 485.0 + (20.0 + 6.0 - 3.5) = 507.5 .. 485.0 + (20.0 + 13.0) = 518.0
-    assert rescued["start_sec"] == 507.5 and rescued["end_sec"] == 518.0
+    # 485.0 + (20.0 + 6.0 - 3.5) = 507.5 .. 485.0 + (20.0 + 13.0 + 2.0) = 520.0
+    assert rescued["start_sec"] == 507.5 and rescued["end_sec"] == 520.0
 
     # 4) Frontend exposes gap warning rows, safe jumpToGap/freeSeekMode, and long dead-ball warning
     app_js = (Path(__file__).resolve().parents[1] / "static" / "app.js").read_text(encoding="utf-8")
@@ -818,7 +829,7 @@ def test_longer_trials_orphan_whistle_presnap_set_and_drive_coherence(tmp_path: 
         stage_call_fn=drive_stub, sleep_fn=lambda _: None,
     )
     assert "Previous live play context" not in seen_prompts[0]
-    assert "Previous live play context" in seen_prompts[1] and "Defense — Run Gain (+3 yd)" in seen_prompts[1]
+    assert "Previous live play context" not in seen_prompts[1]
     mid = db.get_play(entries[1][0]["id"])
     assert mid["needs_review"] == 1 and "Check Off/Def: isolated Offense between Defense plays" in mid["notes"]
 
@@ -827,7 +838,7 @@ def test_longer_trials_orphan_whistle_presnap_set_and_drive_coherence(tmp_path: 
     assert sr.flag_isolated_phase_flips(db, g["id"]) == []
     assert "Check Off/Def" not in db.get_play(entries[1][0]["id"])["notes"]
 
-    # Subset Pass 3 run on ONLY clip 2 sees clip 1 from DB (not None!)
+    # Subset Pass 3 run on ONLY clip 2 stays isolated from prev_play_context (no drive-wide phase lock)
     subset_prompts: list[str] = []
     sr.run_staged_review(
         db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=[entries[2]], stages=[3],
@@ -838,4 +849,23 @@ def test_longer_trials_orphan_whistle_presnap_set_and_drive_coherence(tmp_path: 
         ),
         sleep_fn=lambda _: None,
     )
-    assert len(subset_prompts) == 1 and "Defense — Run Gain (+3 yd)" in subset_prompts[0]
+    assert len(subset_prompts) == 1 and "Previous live play context" not in subset_prompts[0]
+
+    # 5) Speed buttons include 2x, 3x, 4x; cache-buster bumped to 20261229f
+    assert 'data-speed="2">2x<' in html
+    assert 'data-speed="3">3x<' in html
+    assert 'data-speed="4">4x<' in html
+    assert "?v=20261229f" in html
+
+    # 6) Calm-rewind catches a real snap burst occurring 2.0s after a huddle-break clip settles into calm
+    diffs_h = np.full(40 * fps, 2.0, dtype=np.float32)  # calm baseline = 2.0
+    diffs_h[5 * fps : 9 * fps] = 6.0                   # huddle break burst 5s..9s
+    # 9s..14s stays calm (2.0); ends via calm at ~14s (wait: calm_start_off=3.0s, calm_steps=2.0s)
+    diffs_h[14 * fps : 18 * fps] = 7.0                 # real snap burst right after calm!
+    ratios_h = np.full(40, 1.0, dtype=np.float32)
+    huddle_plays = ls1.detect_plays_from_curves(diffs_h, ratios_h, fps=fps)
+    assert len(huddle_plays) == 2
+    assert huddle_plays[1]["start_sec"] <= 14.0 <= huddle_plays[1]["end_sec"]
+
+    # 7) extract_clip_keyframes_jpeg returns [] gracefully when ffmpeg is unavailable or clip missing
+    assert sr.extract_clip_keyframes_jpeg(tmp_path / "missing.mp4", 10.0) == []

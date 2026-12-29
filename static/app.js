@@ -14,6 +14,7 @@
     autoAdvance: false,
     playbackRate: 1.0,
     playingIndividualClip: false,
+    freeSeekMode: false,
     needsReviewOnly: false,
     queueFilters: {
       down: "",

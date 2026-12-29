@@ -258,18 +258,29 @@ def extract_segment_whistle_curve(
         return np.zeros(0, dtype=np.float32)
 
     raw = res.stdout
-    step = sr  # 1-second buckets
+    step = sr  # 1-second output bins (backwards-compatible array length & .npz schema)
+    sub_win = max(256, sr // 4)  # 0.25s sub-windows so short 0.3-0.5s whistles aren't diluted 3x
     sig = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
     if len(sig) < step:
         return np.zeros(0, dtype=np.float32)
+    freqs = np.fft.rfftfreq(sub_win, 1.0 / sr)
+    w_mask = (freqs >= 2600) & (freqs <= 4000)
+    b_mask = (freqs >= 400) & (freqs <= 2200)
     ratios: list[float] = []
     for i in range(len(sig) // step):
-        chunk = sig[i * step : (i + 1) * step]
-        spec = np.abs(np.fft.rfft(chunk))
-        freqs = np.fft.rfftfreq(len(chunk), 1.0 / sr)
-        w = np.mean(spec[(freqs >= 2600) & (freqs <= 4000)])
-        base = np.mean(spec[(freqs >= 400) & (freqs <= 2200)]) + 1e-6
-        ratios.append(float(w / base))
+        sec_chunk = sig[i * step : (i + 1) * step]
+        peak_ratio = 0.0
+        for sub_idx in range(4):
+            sub = sec_chunk[sub_idx * sub_win : (sub_idx + 1) * sub_win]
+            if len(sub) < sub_win:
+                break
+            spec = np.abs(np.fft.rfft(sub))
+            w = float(np.mean(spec[w_mask]))
+            base = float(np.mean(spec[b_mask])) + 1e-6
+            r = w / base
+            if r > peak_ratio:
+                peak_ratio = r
+        ratios.append(float(peak_ratio))
     return np.array(ratios, dtype=np.float32)
 
 
@@ -566,7 +577,14 @@ def detect_set_snap(
                 end_s = min(float(n_sec), end_idx * step_sec)
 
             plays.append((round(start_s, 1), round(end_s, 1), w_sec, round(base, 2), round(curr, 2)))
-            i = (int(end_s * 2) + cooldown_steps) if legacy_quirk_mode else (int(round(end_s / step_sec)) + cooldown_steps)
+            if legacy_quirk_mode:
+                i = int(end_s * 2) + cooldown_steps
+            elif w_sec is None:
+                # Motion-only clip ended via calm (often a huddle break settling at the LOS right before a real snap).
+                # Rewind into the calm window so those quiet frames immediately serve as the SET baseline for the snap!
+                i = max(i + min_set_steps + 1, int(round(end_s / step_sec)) - min_set_steps)
+            else:
+                i = int(round(end_s / step_sec)) + cooldown_steps
             continue
 
         i += 1
