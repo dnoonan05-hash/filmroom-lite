@@ -245,7 +245,7 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
     )
     assert rerun_tagged["notes"] == "[LOCAL Stage 1: motion 2.89->5.10] Deep pass incomplete right"
 
-    # Pass 2 bound tightening applies STAGE2_START_LEAD_BUFFER_SEC (1.0s earlier, clamped at orig_start)
+    # Pass 2 bound tightening applies STAGE2_START_LEAD_BUFFER_SEC (3.5s pre-snap formation lead-in)
     # and strips stale Long clip (>22s) note once tightened to <= 22s.
     v_fields = sr.apply_verify_result(
         {
@@ -257,7 +257,7 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
         },
         {"is_real_play": True, "phase": "Offense", "snap_in_sec": 5.0, "whistle_out_sec": 12.0, "confidence": 0.9},
     )
-    assert v_fields["start_sec"] == 104.0 and v_fields["end_sec"] == 112.0
+    assert v_fields["start_sec"] == 101.5 and v_fields["end_sec"] == 112.0
     assert "Long clip" not in v_fields["notes"] and "[LOCAL Stage 1" in v_fields["notes"]
     assert v_fields["needs_review"] == 0
 
@@ -282,11 +282,26 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
     assert dead_pen["stage2_status"] == "dead_ball"
     assert "[DEAD BALL] pre-snap penalty false start" in dead_pen["notes"]
 
-    clamped = sr.apply_verify_result(
+    # Pass 3 can also demote a clip to dead_ball if no live snap occurs
+    dead_p3 = sr.apply_tag_result(
+        {"phase": "Offense", "review_stages": "2", "notes": "[LOCAL Stage 1]"},
+        {"is_dead_ball": True, "play_type": "Unknown", "result": "Penalty", "confidence": 0.9, "notes": "Pre-snap penalty only"},
+    )
+    assert dead_p3["stage2_status"] == "dead_ball" and dead_p3["play_type"] == ""
+    assert "[DEAD BALL] Pre-snap penalty only" in dead_p3["notes"]
+
+    # When snap occurs early in clip (0.4s), Pass 2 expands start_sec earlier for formation lead-in (clamped at 0.0)
+    expanded = sr.apply_verify_result(
         {"start_sec": 100.0, "end_sec": 120.0, "review_stages": "", "notes": "", "stage2_status": "pending"},
         {"is_real_play": True, "phase": "Offense", "snap_in_sec": 0.4, "whistle_out_sec": 8.0, "confidence": 0.9},
     )
-    assert clamped["start_sec"] == 100.0 and clamped["end_sec"] == 108.0
+    assert expanded["start_sec"] == 96.9 and expanded["end_sec"] == 108.0
+
+    clamped_zero = sr.apply_verify_result(
+        {"start_sec": 1.0, "end_sec": 12.0, "review_stages": "", "notes": "", "stage2_status": "pending"},
+        {"is_real_play": True, "phase": "Offense", "snap_in_sec": 0.5, "whistle_out_sec": 8.0, "confidence": 0.9},
+    )
+    assert clamped_zero["start_sec"] == 0.0 and clamped_zero["end_sec"] == 9.0
 
 
 def test_long_clip_badge_suppressed_on_short_clips_and_pass2_reslices(tmp_path: Path, monkeypatch):
@@ -359,7 +374,7 @@ def test_long_clip_badge_suppressed_on_short_clips_and_pass2_reslices(tmp_path: 
                 else {"play_type": "Kickoff", "result": "Gain", "direction": "Middle", "yards_gained": 20, "confidence": 0.9}
             ),
         )
-        assert len(resliced) == 1 and resliced[0][0] == 105.0 and resliced[0][1] == 115.0
+        assert len(resliced) == 1 and resliced[0][0] == 102.5 and resliced[0][1] == 115.0
         assert clip.read_bytes() == b"tightened"
         updated = db.get_play(p_long["id"])
         assert "Long clip" not in updated["notes"]

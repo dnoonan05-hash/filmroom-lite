@@ -35,7 +35,7 @@ STAGED_GENERATE_TIMEOUT_SEC = 180.0
 STAGED_MAX_RETRIES = 2
 STAGED_MAX_OUTPUT_TOKENS = 4096
 STAGE4_WINDOW_SEC = 8.0
-STAGE2_START_LEAD_BUFFER_SEC = 1.0
+STAGE2_START_LEAD_BUFFER_SEC = 3.5
 STAGE_LABELS = {2: "Verify", 3: "Tag", 4: "Down & Distance"}
 SPECIAL_TEAMS_PLAY_TYPES = {"Special Teams", "Kickoff", "Punt", "PAT", "Kick"}
 
@@ -55,6 +55,7 @@ class VerifySchema(BaseModel):
 
 class TagSchema(BaseModel):
     visual_check: str = ""
+    is_dead_ball: bool = False
     play_type: str
     result: str
     direction: str = "Middle"
@@ -92,13 +93,15 @@ def build_verify_prompt(
     team, ours, opp, theirs = _colors(team_profile, game_context)
     return (
         "You verify ONE short American football clip cut by an automatic motion/whistle detector. "
-        "It may be a FALSE POSITIVE (huddle break, walk-up, timeout, warmup, ref spotting the ball, camera pan, sideline movement).\n"
+        "It may be a FALSE POSITIVE (huddle break, walk-up, timeout, warmup, players jogging on/off the field between plays, "
+        "ref spotting the ball, camera pan, sideline movement).\n"
         f"Clip length: {clip_sec:.1f}s. Wide-angle footage; ignore tiny details, judge team alignment and movement.\n"
         f"Jersey colors: {team} (US) = {ours}; {opp} (OPPONENT) = {theirs}.\n\n"
         "Answer ONLY these questions:\n"
         "1. is_real_play: true ONLY if both units line up and a live snap, kickoff, punt, field goal or PAT actually happens "
-        "in this clip. Otherwise false. If both teams line up and a referee whistle/flag stops a pre-snap penalty "
-        "(false start, offsides, delay of game), set is_real_play=false and write \"pre-snap penalty\" in notes.\n"
+        "in this clip (followed by live play action). Otherwise false. Players merely lining up with no snap, jogging on/off "
+        "field during a break/timeout, or a referee whistle/flag stopping a pre-snap penalty (false start, offsides, delay of "
+        "game) MUST be is_real_play=false (write \"pre-snap penalty\" or \"no snap\" in notes).\n"
         "2. jersey_check (max 12 words) then phase:\n"
         "   - Check SPECIAL TEAMS FIRST: if players are spread across the full width of the field in a kickoff line "
         "running downfield toward deep returners (NO scrimmage line / NO OL set, often with a fast wide camera pan "
@@ -108,8 +111,9 @@ def build_verify_prompt(
         f"   - Otherwise (scrimmage play with OL/center/QB on the ball): which jersey color is over the ball at the snap? "
         f"{ours} on the ball -> \"Offense\"; {theirs} on the ball -> \"Defense\". "
         "If the colors cannot be told apart, phase=\"Unknown\" (never default to Offense).\n"
-        "3. snap_in_sec and whistle_out_sec: seconds from the START of this clip (snap/kick moment minus ~2.0s lead so "
-        "the pre-snap/kickoff set is clearly visible, whistle/tackle plus ~1.5s). Use null if not a real play or unsure.\n"
+        "3. snap_in_sec and whistle_out_sec: exact seconds from the START of this clip when the ball is snapped or kicked "
+        "(do NOT subtract lead-in yourself; the system adds pre-snap formation lead-in automatically), and whistle/tackle "
+        "plus ~1.5s. Use null if not a real play or unsure.\n"
         "4. confidence 0-1 and notes (max 8 words).\n"
         "Do not invent plays. If unsure whether a snap occurred, say is_real_play=false with low confidence.\n"
         "Return compact JSON only."
@@ -125,6 +129,9 @@ def build_tag_prompt(team_profile: dict[str, Any] | None, game_context: dict[str
         "and make the tackle (or chase out of bounds). Ignore decoy/eye-candy motion — only treat a player as the "
         "ball carrier if defenders actually rally to tackle or chase THAT player.\n\n"
         "Work through this visual check in order and write it in `visual_check` (max 28 words):\n"
+        "0. DEAD BALL CHECK: if NO live snap or kick actually occurs in this clip (pre-snap footage only, pre-snap penalty/"
+        "whistle before the snap, timeout/huddle/players jogging between plays), set is_dead_ball=true, play_type=\"Unknown\", "
+        "and explain briefly in notes.\n"
         "1. SPECIAL TEAMS FIRST (override prior unit guess on kicks):\n"
         "   - `Kickoff`: players spread across the full width of the field sprinting 20+ yds downfield in coverage "
         "lanes toward deep returners (NO compact 5-man OL / no LOS, often fast wide camera pan). NEVER tag a kick return as `Run`.\n"
@@ -349,6 +356,7 @@ def apply_verify_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, 
         play["end_sec"],
         res,
         start_lead_buffer_sec=STAGE2_START_LEAD_BUFFER_SEC,
+        allow_pre_roll_expand=True,
     )
     if tightened:
         fields["start_sec"], fields["end_sec"] = tightened
@@ -361,6 +369,21 @@ def apply_verify_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, 
 
 def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any]:
     from backend import gemini_analyzer as ga
+
+    note = str(res.get("notes") or "").strip()[:120]
+    existing_notes = _strip_errors(str(play.get("notes") or ""))
+    if res.get("is_dead_ball"):
+        conf = _clamp_conf(res.get("confidence"))
+        dead_tag = f"[DEAD BALL] {note}" if note else "[DEAD BALL] no live snap"
+        return {
+            "stage2_status": "dead_ball",
+            "needs_review": 1,
+            "play_type": "",
+            "result": "",
+            "ai_confidence": min(conf, 0.25),
+            "review_stages": _add_stage(play.get("review_stages", ""), 3),
+            "notes": _append_note(existing_notes, dead_tag),
+        }
 
     play_type = ga._pick_valid(res.get("play_type"), ga.VALID_PLAY_TYPES, "Unknown")
     try:
@@ -377,8 +400,6 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
         "review_stages": _add_stage(play.get("review_stages", ""), 3),
         "stage2_status": "done",
     }
-    note = str(res.get("notes") or "").strip()[:120]
-    existing_notes = _strip_errors(str(play.get("notes") or ""))
     if _has(play, 3):
         # On Force re-run, keep Stage 1 / system bracket tags and long-clip notice, replacing the stale Pass 3 text.
         prefixes = re.findall(r"\[[^\]]+\]", existing_notes)
@@ -774,8 +795,8 @@ def run_staged_review(
                 db.update_play(play["id"], fields)
                 if stage == 2 and "start_sec" in fields and "end_sec" in fields:
                     moved = (
-                        abs(float(fields["start_sec"]) - float(fresh["start_sec"])) > 1.5
-                        or abs(float(fields["end_sec"]) - float(fresh["end_sec"])) > 1.5
+                        abs(float(fields["start_sec"]) - float(fresh["start_sec"])) > 0.5
+                        or abs(float(fields["end_sec"]) - float(fresh["end_sec"])) > 0.5
                     )
                     if moved and source_video_path and source_video_path.is_file():
                         try:

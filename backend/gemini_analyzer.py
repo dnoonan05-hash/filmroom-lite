@@ -768,11 +768,14 @@ def _tighten_bounds_from_stage2(
     orig_end_sec: float,
     raw_item: dict[str, Any] | None,
     start_lead_buffer_sec: float = 0.0,
+    allow_pre_roll_expand: bool = False,
 ) -> tuple[float, float] | None:
     """If Stage 2 returned valid snap_in_sec / whistle_out_sec relative to the clip start,
-    return tightened absolute (start_sec, end_sec) strictly clamped inside [orig_start, orig_end].
-    Optional `start_lead_buffer_sec` shifts `snap_in_sec` earlier (clamped to clip start) so
-    plays do not clip onto the snap/kick when low-fps estimates lag slightly.
+    return tightened absolute (start_sec, end_sec).
+
+    - `start_lead_buffer_sec` shifts `snap_in_sec` earlier so plays include pre-snap formation lead-in.
+    - When `allow_pre_roll_expand=True`, `new_start` may step earlier than `orig_start_sec`
+      (clamped at 0.0) so Pass 2 can re-slice extra pre-snap formation video from the full-game MP4.
     """
     if not raw_item:
         return None
@@ -790,13 +793,15 @@ def _tighten_bounds_from_stage2(
         return None
     if raw_in is not None and start_lead_buffer_sec > 0:
         rel_in -= float(start_lead_buffer_sec)
-    rel_in = max(0.0, min(clip_dur, rel_in))
+    min_rel_in = -float(orig_start_sec) if allow_pre_roll_expand else 0.0
+    rel_in = max(min_rel_in, min(clip_dur, rel_in))
     rel_out = max(0.0, min(clip_dur, rel_out))
     if (rel_out - rel_in) < 2.0:
         return None
-    new_start = round(float(orig_start_sec) + rel_in, 2)
+    new_start = round(max(0.0, float(orig_start_sec) + rel_in), 2)
     new_end = round(float(orig_start_sec) + rel_out, 2)
-    if new_start >= orig_start_sec and new_end <= orig_end_sec and (new_end - new_start) >= 2.0:
+    start_ok = new_start >= 0.0 if allow_pre_roll_expand else new_start >= orig_start_sec
+    if start_ok and new_end <= orig_end_sec and (new_end - new_start) >= 2.0:
         return new_start, new_end
     return None
 
