@@ -2685,37 +2685,51 @@ def test_local_stage1_config_synthetic_detection_cache_and_e2e(
         return _m_slice(path, hwaccel=hwaccel)
 
     cache_dir = tmp_path / "proxy_cache_trial260s"
+    progress_events: list[tuple[int, int, str]] = []
     plays, stats = run_local_stage1_detection(
         [seg0, seg1],
         cache_dir=cache_dir,
         workers=2,
         hwaccel="none",
+        progress_cb=lambda done_n, total_n, name, _el: progress_events.append((done_n, total_n, name)),
         motion_extractor=_tracked_m,
         whistle_extractor=_w_slice,
     )
     assert stats["cache_hit"] is False
     assert stats["cache_schema_version"] == 2
+    assert stats["legacy_quirk_mode"] is False
     assert CACHE_FILENAME == "local_stage1_curves_v2.npz"
     assert (cache_dir / CACHE_FILENAME).is_file()
     assert len(extract_calls) == 2
+    assert sorted(done for done, _tot, _nm in progress_events) == [1, 2]
+    assert all(tot == 2 for _done, tot, _nm in progress_events)
 
-    # Expect exact 1:1 parity with test_local_set_snap.detect_set_snap (3 plays: A, B, C — NO huddle false positive!)
+    # Default mode fixes the 1.25x step-clock drift (step_frames=2 at fps=5 -> step_sec=0.4s)!
+    assert len(plays) == 3, f"Expected 3 plays (no huddle FP), got {plays}"
+    p_a, p_b, p_c = plays
+    # Play A (burst at t=20s, whistle at 28s): start_sec near 18s (NOT 23s!), end_sec == 31.0
+    assert p_a["detector"] == "local" and p_a["whistle_detected"] is True
+    assert p_a["whistle_sec"] == 28.0
+    assert 17.0 <= p_a["start_sec"] <= 19.0
+    assert p_a["end_sec"] == 31.0
+    # Play B (burst at t=118s across 120s boundary, whistle at 126s): caught cleanly with whistle!
+    assert p_b["whistle_detected"] is True
+    assert p_b["whistle_sec"] == 126.0
+    assert 115.0 <= p_b["start_sec"] <= 117.0
+    assert p_b["end_sec"] == 129.0
+    # Play C (long 28s un-whistled play 195..223): NOT clipped at 18s and NOT drifted to 241s!
+    assert p_c["whistle_detected"] is False
+    assert 192.0 <= p_c["start_sec"] <= 194.5
+    assert (p_c["end_sec"] - p_c["start_sec"]) >= 28.0
+    assert p_c["end_sec"] <= 230.0
+
+    # Explicit legacy_quirk_mode=True still matches test_local_set_snap.detect_set_snap bit-for-bit
     import test_local_set_snap
-    expected_raw = test_local_set_snap.detect_set_snap(full_diffs, full_ratios, fps=fps)
-    assert len(plays) == len(expected_raw) == 3, f"Expected {expected_raw}, got {plays}"
-    for play, (exp_s, exp_e, exp_w, _exp_b, _exp_c) in zip(plays, expected_raw):
-        assert play["detector"] == "local"
-        assert play["start_sec"] == exp_s
-        assert play["end_sec"] == exp_e
-        assert play["whistle_detected"] is (exp_w is not None)
-        assert play["whistle_sec"] == (float(exp_w) if exp_w is not None else None)
-    # Play A: whistle-trimmed (w_sec=28 + whistle_tail=3.0 -> 31.0)
-    assert plays[0]["whistle_detected"] is True
-    assert plays[0]["whistle_sec"] == 28.0
-    assert plays[0]["end_sec"] == 31.0
-    # Play B crosses the 120s segment boundary intact (no split)
-    # Play C uses motion-calm fallback (no whistle)
-    assert plays[2]["whistle_detected"] is False
+    expected_legacy = test_local_set_snap.detect_set_snap(full_diffs, full_ratios, fps=fps)
+    legacy_plays = detect_plays_from_curves(full_diffs, full_ratios, fps=fps, legacy_quirk_mode=True)
+    assert [(p["start_sec"], p["end_sec"], int(p["whistle_sec"]) if p["whistle_sec"] is not None else None) for p in legacy_plays] == [
+        (s, e, w) for s, e, w, _b, _c in expected_legacy
+    ]
 
     # Cache hit skips extraction entirely!
     extract_calls.clear()
@@ -2731,13 +2745,29 @@ def test_local_stage1_config_synthetic_detection_cache_and_e2e(
     assert extract_calls == []
     assert len(plays_cached) == 3
 
-    # Also verify stitch_segment_curves aligns 1s whistle ratio properly across overlap
+    # Verify stitch_segment_curves accepts ProxySegment AND dict metadata, and stitch_segment_paths accepts raw tuples/dicts
+    from backend.local_stage1 import stitch_segment_paths
     m_st, w_st, dur_st = stitch_segment_curves(
         [(seg0, _m_slice(seg0.path), _w_slice(seg0.path)), (seg1, _m_slice(seg1.path), _w_slice(seg1.path))]
     )
     assert dur_st == 260.0
     assert w_st[126] >= 2.9
     assert len(detect_plays_from_curves(m_st, w_st, dur_st)) == 3
+
+    m_dict, w_dict, dur_dict = stitch_segment_curves(
+        [
+            ({"start_offset_sec": 0.0, "end_offset_sec": 135.0}, _m_slice(seg0.path), _w_slice(seg0.path)),
+            ({"start_offset_sec": 120.0, "duration_sec": 140.0}, _m_slice(seg1.path), _w_slice(seg1.path)),
+        ]
+    )
+    assert dur_dict == 260.0 and w_dict[126] >= 2.9 and np.array_equal(m_st, m_dict)
+
+    m_sp, w_sp, dur_sp = stitch_segment_paths(
+        [(seg0.path, 0.0, 135.0), {"path": seg1.path, "start_offset_sec": 120.0, "end_offset_sec": 260.0}],
+        motion_extractor=_m_slice,
+        whistle_extractor=_w_slice,
+    )
+    assert dur_sp == 260.0 and w_sp[126] >= 2.9 and np.array_equal(m_st, m_sp)
 
     # 3. End-to-end Stage 1 local -> Stage 2 Gemini flow (is_real_play=False dead ball + snap_in/whistle_out tightening)
     batch_raw = _json.dumps([
@@ -3020,6 +3050,120 @@ def test_agentic_stage2_batch_size_and_timeouts(tmp_path: Path, cached_demo_mp4:
     assert res_s["status"] == "completed"
     assert batch_sizes_static == [3]
     assert "batch=3" in res_s["message"]
+
+
+def test_pipeline_orphaned_job_cleanup_and_stage1_failure_transitions(
+    tmp_path: Path, cached_demo_mp4: Path, monkeypatch
+):
+    from backend.config import (
+        DEFAULT_AGENTIC_STAGE2_BATCH_SIZE,
+        DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL,
+    )
+    from backend.gemini_analyzer import (
+        STAGE2_AGENTIC_BATCH_TIMEOUT_SEC,
+        STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC,
+        _HeartbeatLogger,
+        run_gemini_analysis_job,
+    )
+    from backend.local_stage1 import (
+        extract_segment_motion_curve,
+        extract_segment_whistle_curve,
+        run_local_stage1_detection,
+    )
+    from backend.pipeline_status import PipelineTracker
+    from backend.video import ProxySegment
+
+    # 1. Verify agentic Stage 2 constants remain intact
+    assert DEFAULT_AGENTIC_STAGE2_BATCH_SIZE == 1
+    assert STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC == 240
+    assert STAGE2_AGENTIC_BATCH_TIMEOUT_SEC == 300
+    assert DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL == "high"
+
+    # 2. Startup cleans up ALL orphaned in-flight DB statuses (running, cancelling, cleanup, queued, analyzing)
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    db = Database(settings.db_path)
+    g = db.create_game(title="Orphan Cleanup Test", video_path=str(cached_demo_mp4), duration_sec=60.0)
+    stale_ids: list[int] = []
+    for st in ("queued", "running", "chunking", "uploading", "analyzing", "slicing", "cancelling", "cleanup"):
+        j = db.create_analysis_job(g["id"], message=f"Leftover {st}")
+        db.update_analysis_job(j["id"], status=st, progress_pct=15)
+        stale_ids.append(j["id"])
+
+    app = create_app(settings=settings, seed_demo=False)
+    with TestClient(app) as c:
+        pstat = c.get("/api/pipeline/status").json()
+        assert pstat["active"] is False
+        assert pstat["state"] == "idle"
+        for sid in stale_ids:
+            row = db.get_analysis_job(sid)
+            assert row["status"] == "cancelled", f"Expected cancelled for {sid}, got {row['status']}"
+        jstat = c.get(f"/api/games/{g['id']}/analysis-job").json()
+        assert jstat["status"] == "cancelled"
+        assert jstat["pipeline"]["active"] is False
+
+    # 3. Zero-length / missing segments do not crash or hang extractors or run_local_stage1_detection
+    empty_mp4 = tmp_path / "empty.mp4"
+    empty_mp4.write_bytes(b"")
+    assert len(extract_segment_motion_curve(empty_mp4)) == 0
+    assert len(extract_segment_whistle_curve(empty_mp4)) == 0
+    empty_seg = ProxySegment(index=0, path=empty_mp4, start_offset_sec=0.0, end_offset_sec=0.0, size_bytes=0)
+    cands, st_empty = run_local_stage1_detection([empty_seg], cache_dir=tmp_path / "empty_cache", workers=2)
+    assert cands == []
+    assert st_empty["candidate_count"] == 0
+
+    # 4. Stage 1 local timeout/exception transitions DB + PipelineTracker to terminal failed (never stuck active=True)
+    tracker = PipelineTracker()
+    tracker.start("gemini_analysis", g["title"], game_id=g["id"], stage="proxying")
+    j_fail = db.create_analysis_job(g["id"], message="Queued")
+
+    def _boom_local(segments, **kwargs):
+        if kwargs.get("progress_cb"):
+            kwargs["progress_cb"](1, max(1, len(segments)), "proxy_seg_000.mp4", 0.5)
+        raise TimeoutError("Local Stage 1 motion extraction timed out after 60s")
+
+    res_fail = run_gemini_analysis_job(
+        db,
+        settings,
+        g["id"],
+        j_fail["id"],
+        stage1_detector="local",
+        local_detector_fn=_boom_local,
+        tracker=tracker,
+        sleep_fn=lambda _: None,
+    )
+    assert res_fail["status"] == "failed"
+    assert "timed out" in res_fail["error"].lower()
+    snap_fail = tracker.snapshot()
+    assert snap_fail["active"] is False
+    assert snap_fail["state"] == "failed"
+
+    # 5. Setup-phase exception (before proxy creation) ALSO fails DB + PipelineTracker cleanly
+    tracker2 = PipelineTracker()
+    tracker2.start("gemini_analysis", g["title"], game_id=g["id"], stage="proxying")
+    j_setup = db.create_analysis_job(g["id"], message="Queued")
+    monkeypatch.setattr(
+        "backend.gemini_analyzer.resolve_two_stage_gemini_config",
+        lambda _s: (_ for _ in ()).throw(RuntimeError("Bad config boom")),
+    )
+    res_setup = run_gemini_analysis_job(
+        db, settings, g["id"], j_setup["id"], tracker=tracker2, sleep_fn=lambda _: None
+    )
+    assert res_setup["status"] == "failed"
+    assert "Bad config boom" in res_setup["error"]
+    assert tracker2.snapshot()["active"] is False
+    assert tracker2.snapshot()["state"] == "failed"
+
+    # 6. _HeartbeatLogger ticks cleanly and stops on exit
+    ticks: list[float] = []
+    with _HeartbeatLogger("test", stage="analyzing", item_label="seg 1/3", interval_sec=0.05, on_tick=ticks.append):
+        import time as _t
+        _t.sleep(0.16)
+    assert len(ticks) >= 1
+    count_after_exit = len(ticks)
+    import time as _t
+    _t.sleep(0.12)
+    assert len(ticks) == count_after_exit
+
 
 
 

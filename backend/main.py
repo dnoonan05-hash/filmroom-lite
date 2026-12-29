@@ -1174,8 +1174,20 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         )
         mode_note = f", processing={mode_override}" if mode_override else ""
         trial_note = f", trial={max_trial_seconds}s" if (max_trial_seconds and max_trial_seconds > 0) else ""
-        queue_msg = f"Queued for 720p/5fps {seg_label} proxy Gemini analysis{mode_note}{trial_note}..."
+        det_note = f", stage1={cfg.stage1_detector}"
+        queue_msg = f"Queued for 720p/5fps {seg_label} proxy analysis{det_note}{mode_note}{trial_note}..."
         job = db.create_analysis_job(game_id, message=queue_msg)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "Starting analysis job #%d for game_id=%d (stage1=%s, processing=%s, seg=%s, trial=%ss)",
+            job["id"],
+            game_id,
+            cfg.stage1_detector,
+            mode_override or cfg.video_processing_mode,
+            segment_seconds or cfg.proxy_segment_seconds,
+            max_trial_seconds if max_trial_seconds is not None else cfg.max_trial_seconds,
+        )
         tracker.start(
             job_type="gemini_analysis",
             title=game["title"],

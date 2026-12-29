@@ -715,7 +715,7 @@ class Database:
                 """
                 UPDATE analysis_jobs
                 SET status = 'cancelled', error = '', message = ?, updated_at = ?
-                WHERE status IN ('queued', 'chunking', 'uploading', 'analyzing', 'slicing')
+                WHERE status IN ('queued', 'running', 'chunking', 'uploading', 'analyzing', 'slicing', 'cancelling', 'cleanup')
                 """,
                 (message, now),
             )

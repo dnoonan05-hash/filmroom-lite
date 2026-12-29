@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import sys
+import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
@@ -1435,6 +1436,58 @@ def _run_with_hard_timeout(fn: Callable[[], Any], timeout_sec: float, label: str
         executor.shutdown(wait=False, cancel_futures=True)
 
 
+DEFAULT_HEARTBEAT_INTERVAL_SEC = 15.0
+
+
+class _HeartbeatLogger:
+    """Daemon thread emitting periodic info logs (stage, segment/batch label, elapsed seconds)."""
+
+    def __init__(
+        self,
+        label: str,
+        *,
+        stage: str = "",
+        item_label: str = "",
+        interval_sec: float = DEFAULT_HEARTBEAT_INTERVAL_SEC,
+        on_tick: Callable[[float], None] | None = None,
+    ) -> None:
+        self._label = label
+        self._stage = stage
+        self._item_label = item_label
+        self._interval = max(0.05, float(interval_sec))
+        self._on_tick = on_tick
+        self._stop = threading.Event()
+        self._t0 = 0.0
+        self._thread: threading.Thread | None = None
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            elapsed = time.monotonic() - self._t0
+            logger.info(
+                "[heartbeat] %s (stage=%s, item=%s, elapsed=%.1fs)",
+                self._label,
+                self._stage or "-",
+                self._item_label or "-",
+                elapsed,
+            )
+            if self._on_tick is not None:
+                try:
+                    self._on_tick(elapsed)
+                except Exception:
+                    pass
+
+    def __enter__(self) -> "_HeartbeatLogger":
+        self._t0 = time.monotonic()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+
 def _sleep_with_cancel(
     seconds: float,
     sleep_fn: Callable[[float], None],
@@ -1681,6 +1734,14 @@ def segment_video_with_gemini(
         raise _JobCancelledError("Job cancelled by user before Stage 1 upload.")
 
     active_prompt = prompt or PLAY_SEGMENTATION_PROMPT
+    t_up = time.monotonic()
+    logger.info(
+        "Stage 1 segment #%d (%s): uploading to Gemini Files API (model=%s, processing=%s)...",
+        segment.index,
+        Path(segment.path).name,
+        model_name,
+        mode,
+    )
     uploaded = call_with_rate_limit_backoff(
         lambda: uploader(
             segment.path,
@@ -1693,6 +1754,12 @@ def segment_video_with_gemini(
     )
     file_name = uploaded["name"]
     file_uri = uploaded.get("uri", "")
+    logger.info(
+        "Stage 1 segment #%d: upload complete (%s) in %.2fs",
+        segment.index,
+        file_name,
+        time.monotonic() - t_up,
+    )
 
     waiter_params = inspect.signature(waiter).parameters
     waiter_has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in waiter_params.values())
@@ -1705,8 +1772,15 @@ def segment_video_with_gemini(
     try:
         if cancel_check and cancel_check():
             raise _JobCancelledError("Job cancelled by user before Stage 1 ACTIVE polling.")
+        t_poll = time.monotonic()
         active_meta = waiter(file_name, api_key=api_key, **w_kwargs)
         file_uri = active_meta.get("uri") or file_uri
+        logger.info(
+            "Stage 1 segment #%d: remote file %s ACTIVE in %.2fs",
+            segment.index,
+            file_name,
+            time.monotonic() - t_poll,
+        )
 
         if cancel_check and cancel_check():
             raise _JobCancelledError("Job cancelled by user before Stage 1 inference.")
@@ -2663,77 +2737,105 @@ def run_gemini_analysis_job(
             tracker.fail(msg)
         return db.get_analysis_job(job_id)  # type: ignore[return-value]
 
-    gcfg = resolve_two_stage_gemini_config(settings)
-    seg_model: str = gcfg["segmentation_model"]
-    seg_thinking: str = gcfg["segmentation_thinking_level"]
-    ana_model: str = gcfg["analysis_model"]
-    ana_thinking: str = gcfg["analysis_thinking_level"]
-    rpm_delay_sec: float = gcfg["analysis_rpm_delay_sec"]
-    raw_det = (
-        stage1_detector
-        if (stage1_detector is not None and str(stage1_detector).strip())
-        else gcfg["stage1_detector"]
-    )
-    effective_stage1_detector: str = (
-        str(raw_det).strip().lower() if str(raw_det).strip().lower() in VALID_STAGE1_DETECTORS else DEFAULT_STAGE1_DETECTOR
-    )
-    local_stage1_workers: int = int(gcfg["local_stage1_workers"])
-    local_stage1_hwaccel: str = str(gcfg["local_stage1_hwaccel"])
-    effective_vproc_mode: str = normalize_video_processing_mode(
-        video_processing_mode if (video_processing_mode is not None and str(video_processing_mode).strip()) else gcfg["video_processing_mode"]
-    )
-    stage2_batch_size: int = max(
-        1,
-        int(gcfg["agentic_stage2_batch_size"])
-        if effective_vproc_mode in ("agentic", "auto")
-        else int(gcfg["stage2_batch_size"]),
-    )
-    effective_max_trial: int = max(
-        0,
-        int(max_trial_seconds) if max_trial_seconds is not None else int(gcfg["max_trial_seconds"]),
-    )
-    effective_seg_sec: int = max(
-        10,
-        int(segment_seconds) if segment_seconds is not None else int(gcfg["proxy_segment_seconds"]),
-    )
-    seg_min_label = (
-        f"{effective_seg_sec // 60}-min"
-        if effective_seg_sec >= 60 and effective_seg_sec % 60 == 0
-        else f"{effective_seg_sec}s"
-    )
+    try:
+        gcfg = resolve_two_stage_gemini_config(settings)
+        seg_model: str = gcfg["segmentation_model"]
+        seg_thinking: str = gcfg["segmentation_thinking_level"]
+        ana_model: str = gcfg["analysis_model"]
+        ana_thinking: str = gcfg["analysis_thinking_level"]
+        rpm_delay_sec: float = gcfg["analysis_rpm_delay_sec"]
+        raw_det = (
+            stage1_detector
+            if (stage1_detector is not None and str(stage1_detector).strip())
+            else gcfg["stage1_detector"]
+        )
+        effective_stage1_detector: str = (
+            str(raw_det).strip().lower() if str(raw_det).strip().lower() in VALID_STAGE1_DETECTORS else DEFAULT_STAGE1_DETECTOR
+        )
+        local_stage1_workers: int = int(gcfg["local_stage1_workers"])
+        local_stage1_hwaccel: str = str(gcfg["local_stage1_hwaccel"])
+        effective_vproc_mode: str = normalize_video_processing_mode(
+            video_processing_mode if (video_processing_mode is not None and str(video_processing_mode).strip()) else gcfg["video_processing_mode"]
+        )
+        stage2_batch_size: int = max(
+            1,
+            int(gcfg["agentic_stage2_batch_size"])
+            if effective_vproc_mode in ("agentic", "auto")
+            else int(gcfg["stage2_batch_size"]),
+        )
+        effective_max_trial: int = max(
+            0,
+            int(max_trial_seconds) if max_trial_seconds is not None else int(gcfg["max_trial_seconds"]),
+        )
+        effective_seg_sec: int = max(
+            10,
+            int(segment_seconds) if segment_seconds is not None else int(gcfg["proxy_segment_seconds"]),
+        )
+        seg_min_label = (
+            f"{effective_seg_sec // 60}-min"
+            if effective_seg_sec >= 60 and effective_seg_sec % 60 == 0
+            else f"{effective_seg_sec}s"
+        )
 
-    # Determine whether we're running the full two-stage pipeline or a legacy single-stage test mock
-    use_two_stage = (segment_analyzer is None) or (clip_analyzer is not None) or (batch_analyzer is not None)
-    use_single_clip_override = (clip_analyzer is not None) and (batch_analyzer is None)
-    active_stage1_fn = segment_analyzer or segment_video_with_gemini
-    active_stage2_clip_fn = clip_analyzer or analyze_clip_with_gemini
-    active_stage2_batch_fn = batch_analyzer or analyze_clip_batch_with_gemini
+        # Determine whether we're running the full two-stage pipeline or a legacy single-stage test mock
+        use_two_stage = (segment_analyzer is None) or (clip_analyzer is not None) or (batch_analyzer is not None)
+        use_single_clip_override = (clip_analyzer is not None) and (batch_analyzer is None)
+        active_stage1_fn = segment_analyzer or segment_video_with_gemini
+        active_stage2_clip_fn = clip_analyzer or analyze_clip_with_gemini
+        active_stage2_batch_fn = batch_analyzer or analyze_clip_batch_with_gemini
 
-    # Automatically load Team Profile, Roster, structured Playbook Items & Playbook files for prompt & multimodal context
-    team_profile = db.get_team_profile()
-    roster = db.list_roster()
-    playbook_items = db.list_playbook_items()
-    playbook_files = [
-        pf for pf in db.list_playbook_files() if pf.get("stored_path") and Path(pf["stored_path"]).is_file()
-    ]
-    game_context = {
-        "home_away": game.get("home_away") or "Home",
-        "opponent_jersey_color": game.get("opponent_jersey_color") or "",
-        "opponent": game.get("opponent") or "",
-    }
-    stage2_prompt = build_clip_analysis_prompt(team_profile, roster, playbook_files, playbook_items, game_context)
-    legacy_prompt = build_play_extraction_prompt(team_profile, roster, playbook_files, playbook_items, game_context)
+        # Automatically load Team Profile, Roster, structured Playbook Items & Playbook files for prompt & multimodal context
+        team_profile = db.get_team_profile()
+        roster = db.list_roster()
+        playbook_items = db.list_playbook_items()
+        playbook_files = [
+            pf for pf in db.list_playbook_files() if pf.get("stored_path") and Path(pf["stored_path"]).is_file()
+        ]
+        game_context = {
+            "home_away": game.get("home_away") or "Home",
+            "opponent_jersey_color": game.get("opponent_jersey_color") or "",
+            "opponent": game.get("opponent") or "",
+        }
+        stage2_prompt = build_clip_analysis_prompt(team_profile, roster, playbook_files, playbook_items, game_context)
+        legacy_prompt = build_play_extraction_prompt(team_profile, roster, playbook_files, playbook_items, game_context)
 
-    s1_params = inspect.signature(active_stage1_fn).parameters
-    s1_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in s1_params.values())
-    s1_accepts_prompt = "prompt" in s1_params or s1_has_var_kw
-    s1_accepts_playbook = "playbook_files" in s1_params or s1_has_var_kw
-    s1_accepts_thinking = "thinking_level" in s1_params or s1_has_var_kw
-    s1_accepts_vproc = "video_processing_mode" in s1_params or s1_has_var_kw
-    s1_accepts_usage = "usage_out" in s1_params or s1_has_var_kw
-    s1_accepts_on_retry = "on_retry" in s1_params or s1_has_var_kw
-    s1_accepts_sleep = "sleep_fn" in s1_params or s1_has_var_kw
-    s1_accepts_cancel = "cancel_check" in s1_params or s1_has_var_kw
+        s1_params = inspect.signature(active_stage1_fn).parameters
+        s1_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in s1_params.values())
+        s1_accepts_prompt = "prompt" in s1_params or s1_has_var_kw
+        s1_accepts_playbook = "playbook_files" in s1_params or s1_has_var_kw
+        s1_accepts_thinking = "thinking_level" in s1_params or s1_has_var_kw
+        s1_accepts_vproc = "video_processing_mode" in s1_params or s1_has_var_kw
+        s1_accepts_usage = "usage_out" in s1_params or s1_has_var_kw
+        s1_accepts_on_retry = "on_retry" in s1_params or s1_has_var_kw
+        s1_accepts_sleep = "sleep_fn" in s1_params or s1_has_var_kw
+        s1_accepts_cancel = "cancel_check" in s1_params or s1_has_var_kw
+
+        s2_params = inspect.signature(active_stage2_clip_fn).parameters
+        s2_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in s2_params.values())
+        s2_accepts_prompt = "prompt" in s2_params or s2_has_var_kw
+        s2_accepts_playbook = "playbook_files" in s2_params or s2_has_var_kw
+        s2_accepts_thinking = "thinking_level" in s2_params or s2_has_var_kw
+        s2_accepts_on_retry = "on_retry" in s2_params or s2_has_var_kw
+        s2_accepts_sleep = "sleep_fn" in s2_params or s2_has_var_kw
+
+        # Stable per-game + proxy-spec directory so retries reuse valid cached proxy segments on disk;
+        # keep trial runs in a separate dir suffix so a 10-min A/B trial never invalidates full-game caches.
+        trial_suffix = f"_trial{effective_max_trial}s" if effective_max_trial > 0 else ""
+        proxy_dir = (
+            settings.proxies_dir
+            / f"cache_seg{effective_seg_sec}s_{settings.proxy_height}p_{settings.proxy_fps}fps_game_{game_id}{trial_suffix}"
+        )
+    except Exception as setup_exc:
+        err_str = str(setup_exc)
+        logger.error("Gemini analysis job #%d setup failed:\n%s", job_id, traceback.format_exc())
+        fail_msg = f"Analysis setup failed: {err_str}"
+        db.update_analysis_job(job_id, status="failed", error=err_str, message=fail_msg)
+        if tracker:
+            if manage_tracker_lifecycle:
+                tracker.fail(err_str, message=fail_msg)
+            else:
+                tracker.update(add_error=err_str)
+        return db.get_analysis_job(job_id)  # type: ignore[return-value]
 
     def _is_job_cancelled() -> bool:
         return bool(tracker and hasattr(tracker, "is_cancelled") and tracker.is_cancelled())
@@ -2742,21 +2844,6 @@ def run_gemini_analysis_job(
         if _is_job_cancelled():
             raise _JobCancelledError(f"Job cancelled by user ({where}).")
 
-    s2_params = inspect.signature(active_stage2_clip_fn).parameters
-    s2_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in s2_params.values())
-    s2_accepts_prompt = "prompt" in s2_params or s2_has_var_kw
-    s2_accepts_playbook = "playbook_files" in s2_params or s2_has_var_kw
-    s2_accepts_thinking = "thinking_level" in s2_params or s2_has_var_kw
-    s2_accepts_on_retry = "on_retry" in s2_params or s2_has_var_kw
-    s2_accepts_sleep = "sleep_fn" in s2_params or s2_has_var_kw
-
-    # Stable per-game + proxy-spec directory so retries reuse valid cached proxy segments on disk;
-    # keep trial runs in a separate dir suffix so a 10-min A/B trial never invalidates full-game caches.
-    trial_suffix = f"_trial{effective_max_trial}s" if effective_max_trial > 0 else ""
-    proxy_dir = (
-        settings.proxies_dir
-        / f"cache_seg{effective_seg_sec}s_{settings.proxy_height}p_{settings.proxy_fps}fps_game_{game_id}{trial_suffix}"
-    )
     checkpointed_plays: list[dict[str, Any]] = []
     stage1_tokens_total = 0
     stage1_tokens_seen = False
@@ -2793,6 +2880,7 @@ def run_gemini_analysis_job(
                 if done
                 else f"Stage 1: Building {seg_min_label} proxy segment {seg_num} of {seg_total} ({win_s:.0f}s–{win_e:.0f}s)..."
             )
+            logger.info(msg)
             db.update_analysis_job(
                 job_id,
                 status="chunking",
@@ -2833,6 +2921,7 @@ def run_gemini_analysis_job(
                 f"Stage 1 (local): Extracting motion & whistle curves on {len(segments)} cached segment(s) "
                 f"(workers={local_stage1_workers}, hwaccel={local_stage1_hwaccel})..."
             )
+            logger.info(up_msg)
             db.update_analysis_job(
                 job_id,
                 status="analyzing",
@@ -2860,13 +2949,45 @@ def run_gemini_analysis_job(
             else:
                 active_local_fn = local_detector_fn
 
-            local_candidates, local_stats = active_local_fn(
-                segments,
-                cache_dir=proxy_dir,
-                workers=local_stage1_workers,
-                hwaccel=local_stage1_hwaccel,
-                cancel_check=_is_job_cancelled,
-            )
+            def _on_local_progress(done_n: int, total_n: int, seg_name: str, elapsed_s: float) -> None:
+                frac = done_n / max(1, total_n)
+                l_pct = 20 + int(frac * 25)
+                l_msg = f"Stage 1 (local): Processed {done_n}/{total_n} segment(s) (latest: {seg_name}, {elapsed_s:.1f}s)..."
+                db.update_analysis_job(
+                    job_id,
+                    status="analyzing",
+                    completed_segments=done_n,
+                    total_segments=total_n,
+                    progress_pct=l_pct,
+                    message=l_msg,
+                )
+                if tracker:
+                    t_pct = l_pct if manage_tracker_lifecycle else (52 + int(frac * 18))
+                    tracker.update(
+                        stage="analyzing",
+                        segments=(done_n, total_n),
+                        progress_pct=t_pct,
+                        message=l_msg,
+                    )
+
+            loc_params = inspect.signature(active_local_fn).parameters
+            loc_kwargs: dict[str, Any] = {
+                "cache_dir": proxy_dir,
+                "workers": local_stage1_workers,
+                "hwaccel": local_stage1_hwaccel,
+                "cancel_check": _is_job_cancelled,
+            }
+            if "progress_cb" in loc_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in loc_params.values()
+            ):
+                loc_kwargs["progress_cb"] = _on_local_progress
+
+            with _HeartbeatLogger(
+                "Local Stage 1 extraction",
+                stage="analyzing",
+                item_label=f"{len(segments)} seg(s)",
+            ):
+                local_candidates, local_stats = active_local_fn(segments, **loc_kwargs)
             _raise_if_cancelled("after local Stage 1 detection")
 
             for play in sorted(local_candidates, key=lambda p: (float(p["start_sec"]), float(p["end_sec"]))):
@@ -2902,6 +3023,7 @@ def run_gemini_analysis_job(
                 f"Stage 1: Detecting play timestamps on {len(segments)} proxy segment(s) "
                 f"via {stage1_model_used} (thinking={seg_thinking if use_two_stage else ana_thinking})..."
             )
+            logger.info(up_msg)
             db.update_analysis_job(
                 job_id,
                 status="uploading",
@@ -2932,6 +3054,7 @@ def run_gemini_analysis_job(
                     f"Stage 1: Detecting plays on segment {idx} of {len(segments)} "
                     f"({seg.start_offset_sec:.0f}s–{seg.end_offset_sec:.0f}s) via {stage1_model_used}..."
                 )
+                logger.info(seg_msg)
                 db.update_analysis_job(job_id, status="analyzing", progress_pct=base_pct, message=seg_msg)
                 if tracker:
                     t_pct = base_pct if manage_tracker_lifecycle else (52 + int(((idx - 1) / total_segs) * 18))
@@ -2949,6 +3072,7 @@ def run_gemini_analysis_job(
                         f"Stage 1 rate-limited (429) on segment {idx}/{len(segments)} — "
                         f"retrying in {wait_sec:.0f}s (attempt {attempt + 1}/{max_attempts})..."
                     )
+                    logger.warning(retry_msg)
                     db.update_analysis_job(job_id, status="analyzing", message=retry_msg)
                     if tracker:
                         tracker.update(stage="analyzing", segments=(idx, len(segments)), message=retry_msg)
@@ -2984,7 +3108,12 @@ def run_gemini_analysis_job(
                     _raise_if_cancelled(f"before Stage 1 segment {idx} attempt {seg_attempt}")
                     try:
                         seg_usage.clear()
-                        seg_plays = active_stage1_fn(seg, settings.gemini_api_key, stage1_model_used, **s1_kwargs)
+                        with _HeartbeatLogger(
+                            f"Stage 1 {stage1_model_used} ({effective_vproc_mode})",
+                            stage="analyzing",
+                            item_label=f"seg {idx}/{len(segments)}",
+                        ):
+                            seg_plays = active_stage1_fn(seg, settings.gemini_api_key, stage1_model_used, **s1_kwargs)
                         break
                     except _JobCancelledError:
                         raise
@@ -2998,6 +3127,7 @@ def run_gemini_analysis_job(
                             f"Stage 1: Segment {idx}/{len(segments)} error ({str(seg_exc)[:100]}) — "
                             f"retrying (attempt {seg_attempt + 1}/{max_seg_attempts})..."
                         )
+                        logger.warning(err_retry_msg)
                         db.update_analysis_job(job_id, status="analyzing", message=err_retry_msg)
                         if tracker:
                             tracker.update(
@@ -3566,24 +3696,29 @@ def _run_stage2_analysis_entries(
 
             last_call_mono = time.monotonic()
             try:
-                res_tuple = _run_with_hard_timeout(
-                    lambda: active_stage2_batch_fn(
-                        entries_to_run,
-                        api_key=settings.gemini_api_key,
-                        model_name=ana_model,
-                        temp_dir=proxy_dir,
-                        batch_index=b_idx,
-                        team_profile=team_profile,
-                        roster=roster,
-                        playbook_files=playbook_files,
-                        thinking_level=ana_thinking,
-                        on_retry=_on_s2_batch_429,
-                        sleep_fn=sleep_fn,
-                        **extra_b,
-                    ),
-                    timeout_sec=effective_batch_timeout_sec,
-                    label=f"Stage 2 {batch_label}",
-                )
+                with _HeartbeatLogger(
+                    f"Stage 2 {ana_model} ({mode})",
+                    stage="analyzing",
+                    item_label=f"batch {b_idx}/{total_batches} play_id={batch_ids}",
+                ):
+                    res_tuple = _run_with_hard_timeout(
+                        lambda: active_stage2_batch_fn(
+                            entries_to_run,
+                            api_key=settings.gemini_api_key,
+                            model_name=ana_model,
+                            temp_dir=proxy_dir,
+                            batch_index=b_idx,
+                            team_profile=team_profile,
+                            roster=roster,
+                            playbook_files=playbook_files,
+                            thinking_level=ana_thinking,
+                            on_retry=_on_s2_batch_429,
+                            sleep_fn=sleep_fn,
+                            **extra_b,
+                        ),
+                        timeout_sec=effective_batch_timeout_sec,
+                        label=f"Stage 2 {batch_label}",
+                    )
                 if batch_usage.get("total_tokens") is not None:
                     nonlocal stage2_tokens_total, stage2_tokens_seen
                     stage2_tokens_total += int(batch_usage["total_tokens"])
@@ -3794,37 +3929,45 @@ def run_resume_stage2_job(
             tracker.complete(message=msg, plays_detected=len(db.list_plays(game_id)))
         return db.get_analysis_job(job_id)  # type: ignore[return-value]
 
-    gcfg = resolve_two_stage_gemini_config(settings)
-    ana_model: str = gcfg["analysis_model"]
-    ana_thinking: str = gcfg["analysis_thinking_level"]
-    rpm_delay_sec: float = gcfg["analysis_rpm_delay_sec"]
-    effective_vproc_mode: str = normalize_video_processing_mode(
-        video_processing_mode if (video_processing_mode is not None and str(video_processing_mode).strip()) else gcfg["video_processing_mode"]
-    )
-    stage2_batch_size: int = max(
-        1,
-        int(gcfg["agentic_stage2_batch_size"])
-        if effective_vproc_mode in ("agentic", "auto")
-        else int(gcfg["stage2_batch_size"]),
-    )
-    stage2_tokens_summary: dict[str, Any] = {"total_tokens": 0, "seen": False}
+    try:
+        gcfg = resolve_two_stage_gemini_config(settings)
+        ana_model: str = gcfg["analysis_model"]
+        ana_thinking: str = gcfg["analysis_thinking_level"]
+        rpm_delay_sec: float = gcfg["analysis_rpm_delay_sec"]
+        effective_vproc_mode: str = normalize_video_processing_mode(
+            video_processing_mode if (video_processing_mode is not None and str(video_processing_mode).strip()) else gcfg["video_processing_mode"]
+        )
+        stage2_batch_size: int = max(
+            1,
+            int(gcfg["agentic_stage2_batch_size"])
+            if effective_vproc_mode in ("agentic", "auto")
+            else int(gcfg["stage2_batch_size"]),
+        )
+        stage2_tokens_summary: dict[str, Any] = {"total_tokens": 0, "seen": False}
 
-    team_profile = db.get_team_profile()
-    roster = db.list_roster()
-    playbook_items = db.list_playbook_items()
-    playbook_files = [
-        pf for pf in db.list_playbook_files() if pf.get("stored_path") and Path(pf["stored_path"]).is_file()
-    ]
-    game_context = {
-        "home_away": game.get("home_away") or "Home",
-        "opponent_jersey_color": game.get("opponent_jersey_color") or "",
-        "opponent": game.get("opponent") or "",
-    }
-    stage2_prompt = build_clip_analysis_prompt(team_profile, roster, playbook_files, playbook_items, game_context)
-    video_path = Path(game["video_path"]) if game.get("video_path") else None
-    temp_dir = settings.proxies_dir / f"resume_stage2_game_{game_id}"
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    active_stage2_batch_fn = batch_analyzer or analyze_clip_batch_with_gemini
+        team_profile = db.get_team_profile()
+        roster = db.list_roster()
+        playbook_items = db.list_playbook_items()
+        playbook_files = [
+            pf for pf in db.list_playbook_files() if pf.get("stored_path") and Path(pf["stored_path"]).is_file()
+        ]
+        game_context = {
+            "home_away": game.get("home_away") or "Home",
+            "opponent_jersey_color": game.get("opponent_jersey_color") or "",
+            "opponent": game.get("opponent") or "",
+        }
+        stage2_prompt = build_clip_analysis_prompt(team_profile, roster, playbook_files, playbook_items, game_context)
+        video_path = Path(game["video_path"]) if game.get("video_path") else None
+        temp_dir = settings.proxies_dir / f"resume_stage2_game_{game_id}"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        active_stage2_batch_fn = batch_analyzer or analyze_clip_batch_with_gemini
+    except Exception as setup_exc:
+        err_str = str(setup_exc)
+        logger.error("Resume Stage 2 job #%d setup failed:\n%s", job_id, traceback.format_exc())
+        db.update_analysis_job(job_id, status="failed", error=err_str, message=f"Resume Stage 2 setup failed: {err_str}")
+        if tracker and manage_tracker_lifecycle:
+            tracker.fail(err_str, message=f"Resume Stage 2 setup failed: {err_str}")
+        return db.get_analysis_job(job_id)  # type: ignore[return-value]
 
     try:
         sliced_entries: list[tuple[dict[str, Any], Path]] = []

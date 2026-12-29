@@ -11,15 +11,16 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
 from backend.config import DEFAULT_LOCAL_STAGE1_HWACCEL, DEFAULT_LOCAL_STAGE1_WORKERS, VALID_LOCAL_STAGE1_HWACCELS
-from backend.video import ProxySegment
+from backend.video import ProxySegment, probe_video
 
 logger = logging.getLogger(__name__)
 if not logger.handlers:
@@ -47,6 +48,7 @@ PRE_ROLL = 2.0
 WHISTLE_THRESH = 2.0
 WHISTLE_TAIL = 3.0
 LONG_CLIP_REVIEW_SEC = 22.0
+DEFAULT_SEGMENT_EXTRACT_TIMEOUT_SEC = 60.0
 
 # Bumped cache filename + schema version to invalidate older 3fps/0.25s curves
 CACHE_FILENAME = "local_stage1_curves_v2.npz"
@@ -71,6 +73,8 @@ def extract_segment_motion_curve(
     width: int = FRAME_WIDTH,
     height: int = FRAME_HEIGHT,
     hwaccel: str = DEFAULT_LOCAL_STAGE1_HWACCEL,
+    timeout_sec: float = DEFAULT_SEGMENT_EXTRACT_TIMEOUT_SEC,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> np.ndarray:
     """Compute per-frame mean absolute grayscale pixel diff (1:1 with test_local_snaps.py).
 
@@ -79,6 +83,9 @@ def extract_segment_motion_curve(
     Focuses on the middle 70% vertically in NumPy: [int(height*0.15):int(height*0.85), :].
     """
     seg = Path(segment_path)
+    if not seg.is_file() or seg.stat().st_size == 0:
+        logger.warning("Local Stage 1 motion extraction skipped missing/empty segment: %s", seg.name)
+        return np.zeros(0, dtype=np.float32)
     mode = _normalize_hwaccel(hwaccel)
 
     def _run_ffmpeg(use_hwaccel: str) -> tuple[np.ndarray, int, str]:
@@ -104,10 +111,50 @@ def extract_segment_motion_curve(
         y_hi = int(height * 0.85)
         prev = None
         diffs: list[float] = []
-        stderr_bytes = b""
+        stderr_chunks: list[bytes] = []
+        timed_out = threading.Event()
+        cancelled = threading.Event()
+
+        def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            try:
+                while True:
+                    chunk = proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    stderr_chunks.append(chunk)
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+
+        def _on_timeout() -> None:
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+        timer = threading.Timer(max(1.0, float(timeout_sec)), _on_timeout)
+        timer.daemon = True
+        timer.start()
+
         try:
             assert proc.stdout is not None
             while True:
+                if cancel_check and cancel_check():
+                    cancelled.set()
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    break
                 raw = proc.stdout.read(frame_size)
                 if len(raw) < frame_size:
                     break
@@ -118,13 +165,30 @@ def extract_segment_motion_curve(
                     diffs.append(float(np.mean(np.abs(f2d - p2d))))
                 prev = frame
         finally:
+            timer.cancel()
             if proc.stdout is not None:
-                proc.stdout.close()
-            if proc.stderr is not None:
-                stderr_bytes = proc.stderr.read()
-                proc.stderr.close()
-            rc = proc.wait()
-        return np.array(diffs, dtype=np.float32), rc, stderr_bytes.decode("utf-8", errors="ignore")
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            try:
+                rc = proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                rc = proc.wait(timeout=5.0)
+            stderr_thread.join(timeout=2.0)
+
+        err_text = b"".join(stderr_chunks).decode("utf-8", errors="ignore")
+        if cancelled.is_set():
+            raise RuntimeError(f"Local Stage 1 motion extraction cancelled on {seg.name}.")
+        if timed_out.is_set():
+            raise TimeoutError(
+                f"Local Stage 1 motion extraction timed out after {timeout_sec:.0f}s on {seg.name}."
+            )
+        return np.array(diffs, dtype=np.float32), rc, err_text
 
     diffs, rc, err = _run_ffmpeg(mode)
     if rc != 0 and mode != "none":
@@ -145,6 +209,7 @@ def extract_segment_whistle_curve(
     segment_path: Path,
     *,
     sr: int = AUDIO_SAMPLE_RATE,
+    timeout_sec: float = DEFAULT_SEGMENT_EXTRACT_TIMEOUT_SEC,
 ) -> np.ndarray:
     """Compute 1-second mean/mean FFT whistle ratios (1:1 with test_local_set_snap.py).
 
@@ -154,6 +219,9 @@ def extract_segment_whistle_curve(
         mean(spec[2600..4000 Hz]) / (mean(spec[400..2200 Hz]) + 1e-6)
     """
     seg = Path(segment_path)
+    if not seg.is_file() or seg.stat().st_size == 0:
+        logger.warning("Local Stage 1 audio extraction skipped missing/empty segment: %s", seg.name)
+        return np.zeros(0, dtype=np.float32)
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -170,15 +238,26 @@ def extract_segment_whistle_curve(
         "s16le",
         "-",
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=max(1.0, float(timeout_sec)),
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning("Local Stage 1 audio extraction timed out after %.0fs on %s", timeout_sec, seg.name)
+        return np.zeros(0, dtype=np.float32)
     if res.returncode != 0:
         err = res.stderr.decode("utf-8", errors="ignore")[-250:].strip()
         logger.warning("Local Stage 1 audio extraction skipped on %s: %s", seg.name, err)
         return np.zeros(0, dtype=np.float32)
 
     raw = res.stdout
-    sig = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
     step = sr  # 1-second buckets
+    sig = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if len(sig) < step:
+        return np.zeros(0, dtype=np.float32)
     ratios: list[float] = []
     for i in range(len(sig) // step):
         chunk = sig[i * step : (i + 1) * step]
@@ -190,19 +269,57 @@ def extract_segment_whistle_curve(
     return np.array(ratios, dtype=np.float32)
 
 
+def _coerce_segment_bounds(seg: ProxySegment | Mapping[str, Any] | Path | str | tuple[Any, ...], fallback_start: float, seg_diffs: np.ndarray, seg_ratios: np.ndarray, fps: int) -> tuple[float, float]:
+    """Extract (start_offset_sec, end_offset_sec) from ProxySegment, dict, path, or tuple."""
+    if isinstance(seg, ProxySegment):
+        s_start = max(0.0, float(seg.start_offset_sec))
+        s_end = max(s_start, float(seg.end_offset_sec))
+        return s_start, s_end
+    if isinstance(seg, Mapping):
+        s_start = max(0.0, float(seg.get("start_offset_sec", fallback_start)))
+        if seg.get("end_offset_sec") is not None:
+            s_end = max(s_start, float(seg["end_offset_sec"]))
+        elif seg.get("duration_sec") is not None:
+            s_end = s_start + max(0.0, float(seg["duration_sec"]))
+        else:
+            est_dur = max(len(seg_diffs) / float(max(1, fps)), float(len(seg_ratios)))
+            s_end = s_start + est_dur
+        return s_start, s_end
+    if isinstance(seg, tuple) and len(seg) >= 3:
+        s_start = max(0.0, float(seg[1]))
+        s_end = max(s_start, float(seg[2]))
+        return s_start, s_end
+    est_dur = max(len(seg_diffs) / float(max(1, fps)), float(len(seg_ratios)))
+    return max(0.0, fallback_start), max(0.0, fallback_start) + est_dur
+
+
 def stitch_segment_curves(
-    segment_curves: Sequence[tuple[ProxySegment, np.ndarray, np.ndarray]],
+    segment_curves: Sequence[tuple[ProxySegment | Mapping[str, Any] | Path | str | tuple[Any, ...], np.ndarray, np.ndarray]],
     *,
     fps: int = VIDEO_FPS,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """Stitch per-segment 5fps frame diffs and 1s whistle ratios onto one continuous game timeline.
 
+    Accepts ``(ProxySegment, diffs, ratios)`` tuples (canonical) and also handles dict metadata
+    (``start_offset_sec`` / ``end_offset_sec`` or ``duration_sec``) or raw paths sequentially.
     Uses the interior-most segment observation across overlap windows to avoid seek/edge artifacts.
     """
     if not segment_curves:
         return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32), 0.0
 
-    total_duration = max(float(seg.end_offset_sec) for seg, _, _ in segment_curves)
+    normalized: list[tuple[float, float, np.ndarray, np.ndarray]] = []
+    cursor = 0.0
+    for seg, seg_diffs, seg_ratios in segment_curves:
+        d_arr = np.asarray(seg_diffs, dtype=np.float32) if seg_diffs is not None else np.zeros(0, dtype=np.float32)
+        w_arr = np.asarray(seg_ratios, dtype=np.float32) if seg_ratios is not None else np.zeros(0, dtype=np.float32)
+        s_start, s_end = _coerce_segment_bounds(seg, cursor, d_arr, w_arr, fps)
+        cursor = max(cursor, s_end)
+        normalized.append((s_start, s_end, d_arr, w_arr))
+
+    total_duration = max((s_end for _, s_end, _, _ in normalized), default=0.0)
+    if total_duration <= 0.0:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32), 0.0
+
     motion_len = max(1, int(math.ceil(total_duration * fps)))
     whistle_len = max(1, int(math.ceil(total_duration)))
 
@@ -212,9 +329,7 @@ def stitch_segment_curves(
     whistle_best_edge_dist = np.full(whistle_len, -1.0, dtype=np.float32)
     has_any_audio = False
 
-    for seg, seg_diffs, seg_ratios in segment_curves:
-        seg_start = max(0.0, float(seg.start_offset_sec))
-        seg_end = max(seg_start, float(seg.end_offset_sec))
+    for seg_start, seg_end, seg_diffs, seg_ratios in normalized:
         seg_dur = max(1e-3, seg_end - seg_start)
 
         m_start_idx = int(round(seg_start * fps))
@@ -244,6 +359,66 @@ def stitch_segment_curves(
     if not has_any_audio:
         whistle_out = np.zeros(0, dtype=np.float32)
     return motion_out, whistle_out, total_duration
+
+
+def stitch_segment_paths(
+    segments: Sequence[ProxySegment | Path | str | tuple[Path | str, float, float] | Mapping[str, Any]],
+    *,
+    fps: int = VIDEO_FPS,
+    hwaccel: str = DEFAULT_LOCAL_STAGE1_HWACCEL,
+    workers: int = DEFAULT_LOCAL_STAGE1_WORKERS,
+    overlap_seconds: float = 0.0,
+    motion_extractor: Callable[..., np.ndarray] = extract_segment_motion_curve,
+    whistle_extractor: Callable[..., np.ndarray] = extract_segment_whistle_curve,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Convenience helper for CLI/ad-hoc callers: extract and stitch curves from raw paths or ProxySegments."""
+    resolved: list[ProxySegment] = []
+    cursor = 0.0
+    for idx, item in enumerate(segments):
+        if isinstance(item, ProxySegment):
+            resolved.append(item)
+            cursor = max(cursor, float(item.end_offset_sec))
+            continue
+        if isinstance(item, Mapping):
+            p = Path(str(item["path"]))
+            s_start = float(item.get("start_offset_sec", cursor))
+            if item.get("end_offset_sec") is not None:
+                s_end = float(item["end_offset_sec"])
+            elif item.get("duration_sec") is not None:
+                s_end = s_start + float(item["duration_sec"])
+            else:
+                s_end = s_start + (float(probe_video(p).duration_sec) if p.is_file() else 0.0)
+            size_b = int(item.get("size_bytes") or (p.stat().st_size if p.is_file() else 0))
+            resolved.append(ProxySegment(index=idx, path=p, start_offset_sec=s_start, end_offset_sec=s_end, size_bytes=size_b))
+            cursor = max(cursor, s_end - max(0.0, float(overlap_seconds)))
+            continue
+        if isinstance(item, tuple) and len(item) >= 3:
+            p = Path(str(item[0]))
+            s_start, s_end = float(item[1]), float(item[2])
+            size_b = p.stat().st_size if p.is_file() else 0
+            resolved.append(ProxySegment(index=idx, path=p, start_offset_sec=s_start, end_offset_sec=s_end, size_bytes=size_b))
+            cursor = max(cursor, s_end)
+            continue
+        p = Path(str(item))
+        dur = float(probe_video(p).duration_sec) if p.is_file() else 0.0
+        s_start = cursor
+        s_end = s_start + dur
+        size_b = p.stat().st_size if p.is_file() else 0
+        resolved.append(ProxySegment(index=idx, path=p, start_offset_sec=s_start, end_offset_sec=s_end, size_bytes=size_b))
+        cursor = max(cursor, s_end - max(0.0, float(overlap_seconds)))
+
+    if not resolved:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32), 0.0
+
+    hw = _normalize_hwaccel(hwaccel)
+    eff_workers = _effective_workers(workers, len(resolved))
+
+    def _run_one(seg: ProxySegment) -> tuple[ProxySegment, np.ndarray, np.ndarray]:
+        return seg, motion_extractor(Path(seg.path), hwaccel=hw), whistle_extractor(Path(seg.path))
+
+    with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+        ordered = list(pool.map(_run_one, resolved))
+    return stitch_segment_curves(ordered, fps=fps)
 
 
 def _build_cache_signature(segments: Sequence[ProxySegment], hwaccel: str) -> str:
@@ -312,21 +487,30 @@ def detect_set_snap(
     diffs: np.ndarray,
     ratios: np.ndarray,
     fps: int = VIDEO_FPS,
-    set_thresh: float = SET_THRESH,
+    set_thresh: float = SET_BASE_MAX,
     min_set_sec: float = MIN_SET_SEC,
     burst_ratio: float = BURST_RATIO,
     min_burst: float = MIN_BURST,
     pre_roll: float = PRE_ROLL,
     whistle_thresh: float = WHISTLE_THRESH,
     whistle_tail: float = WHISTLE_TAIL,
+    *,
+    legacy_quirk_mode: bool = False,
 ) -> list[tuple[float, float, int | None, float, float]]:
-    """Exact 1:1 port of detect_set_snap() from test_local_set_snap.py."""
-    _ = set_thresh  # preserved in signature for 1:1 parity; reference line 54 checks `base <= 3.5`
+    """Detect SET -> SNAP play windows from 5fps motion diffs and 1s whistle ratios.
+
+    By default (``legacy_quirk_mode=False``), step-to-second conversion uses the true
+    ``step_sec = step_frames / float(fps)`` (0.4s at fps=5 with step_frames=2), fixing
+    the 1.25x clock drift present in ``test_local_set_snap.py`` (where ``fps // 2 = 2``
+    was multiplied by ``0.5``). Pass ``legacy_quirk_mode=True`` only when verifying
+    bit-for-bit parity against the standalone reference script.
+    """
     if len(diffs) < fps:
         return []
     smooth = np.convolve(diffs, np.ones(fps) / fps, mode="same")
     n_sec = min(int(len(smooth) / fps), len(ratios)) if len(ratios) > 0 else int(len(smooth) / fps)
-    step_frames = max(1, fps // 2)  # 0.5s resolution
+    step_frames = max(1, fps // 2)
+    step_sec = 0.5 if legacy_quirk_mode else (float(step_frames) / float(fps))
     half_vals = np.array(
         [
             np.mean(smooth[i * step_frames : (i + 1) * step_frames])
@@ -335,16 +519,30 @@ def detect_set_snap(
     )
 
     plays: list[tuple[float, float, int | None, float, float]] = []
-    i = 4
-    min_set_steps = int(min_set_sec * 2)  # 0.5s per step
+    if legacy_quirk_mode:
+        effective_set_max = SET_BASE_MAX
+        i = 4
+        min_set_steps = max(1, int(min_set_sec * 2))
+        calm_steps = 4
+        calm_start_off = 6
+        max_play_steps = 70
+        cooldown_steps = 2
+    else:
+        effective_set_max = float(set_thresh)
+        min_set_steps = max(1, int(round(min_set_sec / step_sec)))
+        i = max(min_set_steps, int(round(2.0 / step_sec)))
+        calm_steps = max(1, int(round(2.0 / step_sec)))
+        calm_start_off = max(1, int(round(3.0 / step_sec)))
+        max_play_steps = max(calm_steps + 1, int(round(35.0 / step_sec)))
+        cooldown_steps = max(1, int(round(1.0 / step_sec)))
 
-    while i < len(half_vals) - 4:
+    while i < len(half_vals) - calm_steps:
         set_window = half_vals[i - min_set_steps : i]
         curr = float(half_vals[i])
         base = float(np.median(set_window))
 
-        if base <= SET_BASE_MAX and curr >= max(min_burst, base * burst_ratio):
-            snap_sec = i * 0.5
+        if base <= effective_set_max and curr >= max(min_burst, base * burst_ratio):
+            snap_sec = i * step_sec
             start_s = max(0.0, snap_sec - pre_roll)
 
             w_sec: int | None = None
@@ -356,15 +554,15 @@ def detect_set_snap(
             if w_sec is not None:
                 end_s = min(float(n_sec), w_sec + whistle_tail)
             else:
-                end_idx = min(len(half_vals) - 1, i + 70)  # 35s cap
-                for j in range(i + 6, min(len(half_vals) - 4, i + 70)):
-                    if np.all(half_vals[j : j + 4] <= max(2.9, base * 1.2)):
-                        end_idx = j + 4
+                end_idx = min(len(half_vals) - 1, i + max_play_steps)  # 35s cap
+                for j in range(i + calm_start_off, min(len(half_vals) - calm_steps, i + max_play_steps)):
+                    if np.all(half_vals[j : j + calm_steps] <= max(2.9, base * 1.2)):
+                        end_idx = j + calm_steps
                         break
-                end_s = min(float(n_sec), end_idx * 0.5)
+                end_s = min(float(n_sec), end_idx * step_sec)
 
             plays.append((round(start_s, 1), round(end_s, 1), w_sec, round(base, 2), round(curr, 2)))
-            i = int(end_s * 2) + 2
+            i = (int(end_s * 2) + cooldown_steps) if legacy_quirk_mode else (int(round(end_s / step_sec)) + cooldown_steps)
             continue
 
         i += 1
@@ -378,10 +576,16 @@ def detect_plays_from_curves(
     total_duration_sec: float | None = None,
     *,
     fps: int = VIDEO_FPS,
+    legacy_quirk_mode: bool = False,
 ) -> list[dict[str, Any]]:
     """Run detect_set_snap() and format candidates into the Stage 2 play dict schema."""
     _ = total_duration_sec  # end clamping uses reference n_sec directly
-    raw_plays = detect_set_snap(np.asarray(diffs, dtype=np.float32), np.asarray(ratios, dtype=np.float32), fps=fps)
+    raw_plays = detect_set_snap(
+        np.asarray(diffs, dtype=np.float32),
+        np.asarray(ratios, dtype=np.float32),
+        fps=fps,
+        legacy_quirk_mode=legacy_quirk_mode,
+    )
 
     results: list[dict[str, Any]] = []
     for s_sec, e_sec, w_sec, base, curr in raw_plays:
@@ -435,12 +639,18 @@ def run_local_stage1_detection(
     workers: int = DEFAULT_LOCAL_STAGE1_WORKERS,
     hwaccel: str = DEFAULT_LOCAL_STAGE1_HWACCEL,
     cancel_check: Callable[[], bool] | None = None,
+    progress_cb: Callable[[int, int, str, float], None] | None = None,
     motion_extractor: Callable[..., np.ndarray] = extract_segment_motion_curve,
     whistle_extractor: Callable[[Path], np.ndarray] = extract_segment_whistle_curve,
+    legacy_quirk_mode: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Run parallel extraction (with v2 .npz caching), continuous stitching, and 1:1 SET->SNAP detection."""
+    """Run parallel extraction (with v2 .npz caching), continuous stitching, and SET->SNAP detection."""
+    import inspect
+    from concurrent.futures import as_completed
+
     t0 = time.monotonic()
     hw = _normalize_hwaccel(hwaccel)
+    total_segs = len(segments)
     cache_path = Path(cache_dir) / CACHE_FILENAME
     sig = _build_cache_signature(segments, hw)
 
@@ -450,42 +660,112 @@ def run_local_stage1_detection(
     if cached is not None:
         diffs, ratios, total_duration = cached
         logger.info(
-            "Local Stage 1: loaded cached curves from %s (diffs=%d @ %dfps, ratios=%ds)",
+            "Local Stage 1: loaded cached curves from %s (diffs=%d @ %dfps, ratios=%ds, dur=%.1fs)",
             cache_path.name,
             len(diffs),
             VIDEO_FPS,
             len(ratios),
+            total_duration,
         )
+        if progress_cb and total_segs > 0:
+            progress_cb(total_segs, total_segs, cache_path.name, time.monotonic() - t0)
     else:
         if cancel_check and cancel_check():
             raise RuntimeError("Local Stage 1 cancelled before feature extraction.")
 
-        eff_workers = _effective_workers(workers, len(segments))
-        logger.info(
-            "Local Stage 1: extracting motion+whistle features on %d segment(s) with %d worker(s) (hwaccel=%s, fps=%d)",
-            len(segments),
-            eff_workers,
-            hw,
-            VIDEO_FPS,
-        )
+        if total_segs == 0:
+            diffs = np.zeros(0, dtype=np.float32)
+            ratios = np.zeros(0, dtype=np.float32)
+            total_duration = 0.0
+            logger.warning("Local Stage 1: received 0 segments — returning 0 candidates.")
+        else:
+            eff_workers = _effective_workers(workers, total_segs)
+            m_params = inspect.signature(motion_extractor).parameters
+            m_accepts_cancel = "cancel_check" in m_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in m_params.values()
+            )
+            logger.info(
+                "Local Stage 1: extracting motion+whistle features on %d segment(s) with %d worker(s) (hwaccel=%s, fps=%d)",
+                total_segs,
+                eff_workers,
+                hw,
+                VIDEO_FPS,
+            )
 
-        def _extract_one(seg: ProxySegment) -> tuple[ProxySegment, np.ndarray, np.ndarray]:
-            if cancel_check and cancel_check():
-                raise RuntimeError("Local Stage 1 cancelled during feature extraction.")
-            m_curve = motion_extractor(Path(seg.path), hwaccel=hw)
-            w_curve = whistle_extractor(Path(seg.path))
-            return seg, m_curve, w_curve
+            done_lock = threading.Lock()
+            done_count = 0
 
-        ordered_results: list[tuple[ProxySegment, np.ndarray, np.ndarray]] = []
-        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
-            futures = [pool.submit(_extract_one, seg) for seg in segments]
-            for fut in futures:
-                ordered_results.append(fut.result())
+            def _extract_one(pos: int, seg: ProxySegment) -> tuple[int, ProxySegment, np.ndarray, np.ndarray, float]:
+                nonlocal done_count
+                if cancel_check and cancel_check():
+                    raise RuntimeError("Local Stage 1 cancelled during feature extraction.")
+                seg_path = Path(seg.path)
+                t_seg = time.monotonic()
+                logger.info(
+                    "Local Stage 1 seg %d/%d (%s, %.0fs–%.0fs): starting motion+whistle extraction...",
+                    pos + 1,
+                    total_segs,
+                    seg_path.name,
+                    float(seg.start_offset_sec),
+                    float(seg.end_offset_sec),
+                )
+                m_kw: dict[str, Any] = {"hwaccel": hw}
+                if m_accepts_cancel and cancel_check is not None:
+                    m_kw["cancel_check"] = cancel_check
+                m_curve = motion_extractor(seg_path, **m_kw)
+                w_curve = whistle_extractor(seg_path)
+                seg_elapsed = time.monotonic() - t_seg
+                if len(m_curve) == 0:
+                    logger.warning(
+                        "Local Stage 1 seg %d/%d (%s): empty motion curve after %.2fs",
+                        pos + 1,
+                        total_segs,
+                        seg_path.name,
+                        seg_elapsed,
+                    )
+                if len(w_curve) == 0:
+                    logger.warning(
+                        "Local Stage 1 seg %d/%d (%s): no audio/whistle buckets extracted (%.2fs) — motion-only fallback for this segment",
+                        pos + 1,
+                        total_segs,
+                        seg_path.name,
+                        seg_elapsed,
+                    )
+                logger.info(
+                    "Local Stage 1 seg %d/%d (%s) done in %.2fs (motion=%d frames, whistle=%d s)",
+                    pos + 1,
+                    total_segs,
+                    seg_path.name,
+                    seg_elapsed,
+                    len(m_curve),
+                    len(w_curve),
+                )
+                with done_lock:
+                    done_count += 1
+                    cur_done = done_count
+                if progress_cb:
+                    progress_cb(cur_done, total_segs, seg_path.name, time.monotonic() - t0)
+                return pos, seg, m_curve, w_curve, seg_elapsed
 
-        diffs, ratios, total_duration = stitch_segment_curves(ordered_results, fps=VIDEO_FPS)
-        save_curves_cache(cache_path, sig, diffs, ratios, total_duration)
+            indexed_results: list[tuple[int, ProxySegment, np.ndarray, np.ndarray, float]] = []
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                futures = [pool.submit(_extract_one, idx, seg) for idx, seg in enumerate(segments)]
+                for fut in as_completed(futures):
+                    indexed_results.append(fut.result())
 
-    candidates = detect_plays_from_curves(diffs, ratios, total_duration_sec=total_duration, fps=VIDEO_FPS)
+            indexed_results.sort(key=lambda item: item[0])
+            ordered_results = [(seg, m_curve, w_curve) for _, seg, m_curve, w_curve, _ in indexed_results]
+            diffs, ratios, total_duration = stitch_segment_curves(ordered_results, fps=VIDEO_FPS)
+            if total_duration > 0.0:
+                save_curves_cache(cache_path, sig, diffs, ratios, total_duration)
+
+    candidates = detect_plays_from_curves(
+        diffs,
+        ratios,
+        total_duration_sec=total_duration,
+        fps=VIDEO_FPS,
+        legacy_quirk_mode=legacy_quirk_mode,
+    )
     whistle_count = sum(1 for c in candidates if c.get("whistle_detected"))
     motion_fallback_count = len(candidates) - whistle_count
     elapsed_sec = time.monotonic() - t0
@@ -496,17 +776,22 @@ def run_local_stage1_detection(
         "cache_path": str(cache_path),
         "cache_schema_version": CACHE_SCHEMA_VERSION,
         "elapsed_sec": round(elapsed_sec, 3),
-        "segment_count": len(segments),
+        "segment_count": total_segs,
         "total_duration_sec": round(total_duration, 2),
+        "motion_frames": int(len(diffs)),
+        "whistle_seconds": int(len(ratios)),
         "candidate_count": len(candidates),
         "whistle_trimmed_count": whistle_count,
         "motion_fallback_count": motion_fallback_count,
         "hwaccel": hw,
+        "legacy_quirk_mode": legacy_quirk_mode,
     }
     logger.info(
-        "Local Stage 1 complete in %.2fs (cache_hit=%s, candidates=%d, whistle_trimmed=%d, motion_fallback=%d, hwaccel=%s)",
+        "Local Stage 1 complete in %.2fs (cache_hit=%s, motion=%d frames, whistle=%d s, candidates=%d, whistle_trimmed=%d, motion_fallback=%d, hwaccel=%s)",
         elapsed_sec,
         cache_hit,
+        len(diffs),
+        len(ratios),
         len(candidates),
         whistle_count,
         motion_fallback_count,
