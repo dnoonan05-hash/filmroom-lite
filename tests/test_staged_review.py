@@ -711,7 +711,131 @@ def test_pass3_phase_override_incomplete_zero_yards_and_tail_rescue(tmp_path: Pa
     # 485.0 + (20.0 + 6.0 - 3.5) = 507.5 .. 485.0 + (20.0 + 13.0) = 518.0
     assert rescued["start_sec"] == 507.5 and rescued["end_sec"] == 518.0
 
-    # 4) Frontend exposes gap warning rows and long dead-ball bulk-delete warning
+    # 4) Frontend exposes gap warning rows, safe jumpToGap/freeSeekMode, and long dead-ball warning
     app_js = (Path(__file__).resolve().parents[1] / "static" / "app.js").read_text(encoding="utf-8")
     assert "gap-warning-row" in app_js and "Possible missed play" in app_js
     assert "hide a late snap" in app_js
+    assert "mobile-gap-chip" in app_js
+    assert "getActiveGame(" not in app_js
+    assert "function jumpToGap(" in app_js and "state.freeSeekMode" in app_js
+    assert "(current .env)" in app_js
+
+    # 5) Pass 2 live rescue strips stale [DEAD BALL] tag so bulk delete won't remove a rescued play
+    rescued_live = sr.apply_verify_result(
+        {"start_sec": 100.0, "end_sec": 120.0, "stage2_status": "dead_ball", "notes": "[LOCAL Stage 1] [DEAD BALL] huddle only"},
+        {"is_real_play": True, "phase": "Defense", "snap_in_sec": 5.0, "whistle_out_sec": 12.0, "confidence": 0.9},
+    )
+    assert "DEAD BALL" not in rescued_live["notes"] and rescued_live["stage2_status"] == "pending" and rescued_live["needs_review"] == 0
+
+    # 6) Pass 3 prompt omits Pass 2's faulty phase guess, adds ol_jersey_color, flags Unknown phase & ST contradictions, and negates Loss yards
+    tag_p = sr.build_tag_prompt({}, {}, "Offense")
+    assert "Prior low-fps unit guess" not in tag_p and "ol_jersey_color" in tag_p
+    unk_phase = sr.apply_tag_result(
+        {"phase": "Offense", "review_stages": "2", "notes": ""},
+        {"phase": "Unknown", "play_type": "Run", "result": "Loss", "yards_gained": 4, "confidence": 0.8},
+    )
+    assert unk_phase["needs_review"] == 1 and unk_phase["yards_gained"] == -4
+    st_contra = sr.apply_tag_result(
+        {"phase": "Offense", "review_stages": "2", "notes": ""},
+        {"pre_snap_set": "punt_deep", "phase": "Offense", "play_type": "Pass", "result": "Incomplete", "yards_gained": 0, "confidence": 0.8},
+    )
+    assert st_contra["needs_review"] == 1
+
+
+def test_longer_trials_orphan_whistle_presnap_set_and_drive_coherence(tmp_path: Path):
+    import numpy as np
+
+    from backend import local_stage1 as ls1
+
+    # 1) Trial dropdown offers 15m, 30m, 1h, and Full Game (no 2m/5m/10m clutter)
+    html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
+    assert 'value="900">Trial: first 15 min<' in html
+    assert 'value="1800">Trial: first 30 min<' in html
+    assert 'value="3600">Trial: first 1 hour<' in html
+    assert 'value="300">Trial: first 5 min' not in html
+    assert 'value="600">Trial: first 10 min' not in html
+
+    # 2) Orphan-whistle fallback catches a play during constant camera pan, picks cluster peak, and never overlaps earlier play
+    fps = 5
+    dur_sec = 90
+    diffs = np.full(dur_sec * fps, 5.0, dtype=np.float32)  # constant pan prevents motion SET->SNAP trigger
+    ratios = np.full(dur_sec, 1.0, dtype=np.float32)
+    ratios[42] = 2.7  # minor whistle earlier in cluster
+    ratios[45] = 4.5  # peak play-end whistle 3s later -> peak should win
+    found = ls1.detect_plays_from_curves(diffs, ratios, fps=fps)
+    assert len(found) == 1
+    assert found[0]["whistle_detected"] is True and found[0]["whistle_sec"] == 45.0
+    assert found[0]["start_sec"] == 33.0 and found[0]["end_sec"] == 48.0
+    assert "whistle-only" in found[0]["notes"]
+    # Legacy quirk mode stays strictly unchanged (0 plays when motion never settled)
+    assert ls1.detect_plays_from_curves(diffs, ratios, fps=fps, legacy_quirk_mode=True) == []
+
+    # Motion play after frozen black frame (base == 0.0) is NOT mislabelled whistle-only,
+    # and a nearby orphan whistle 9s after its end is clamped so it never overlaps!
+    diffs2 = np.zeros(90 * fps, dtype=np.float32)
+    diffs2[20 * fps : 24 * fps] = 6.0  # burst at t=20s after base=0.0
+    ratios2 = np.full(90, 1.0, dtype=np.float32)
+    ratios2[25] = 3.0  # play-end whistle at 25s -> play ends at 28.0s
+    ratios2[37] = 3.5  # orphan whistle at 37s (9s after 28s) -> start clamped to 28.0s (no overlap!)
+    found2 = ls1.detect_plays_from_curves(diffs2, ratios2, fps=fps)
+    assert len(found2) == 2
+    assert "whistle-only" not in found2[0]["notes"]
+    assert "whistle-only" in found2[1]["notes"]
+    assert found2[1]["start_sec"] >= found2[0]["end_sec"]
+
+    # 3) pre_snap_set populates generic formation when blank (and does not overwrite existing formation)
+    p_shot = sr.apply_tag_result(
+        {"phase": "Offense", "formation": "", "review_stages": "2", "notes": ""},
+        {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "Complete", "yards_gained": 9, "confidence": 0.9},
+    )
+    assert p_shot["formation"] == "Shotgun" and p_shot["formation_source"] == "generic"
+    p_keep = sr.apply_tag_result(
+        {"phase": "Offense", "formation": "Trips Right", "review_stages": "2", "notes": ""},
+        {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "Complete", "yards_gained": 9, "confidence": 0.9},
+    )
+    assert "formation" not in p_keep
+
+    # 4) Pass 3 passes drive context of previous live play, flags isolated flip, and clears stale flip tag once fixed
+    sr.clear_model_quota_cooldowns()
+    db = Database(tmp_path / "drive.db")
+    settings, g, entries = _mk(db, tmp_path, n=3)
+    for idx_e, (p, _) in enumerate(entries):
+        db.update_play(p["id"], {"start_sec": 100.0 + idx_e * 45.0, "end_sec": 108.0 + idx_e * 45.0, "review_stages": "2", "phase": "Defense"})
+    job = db.create_analysis_job(g["id"])
+    seen_prompts: list[str] = []
+    call_i = 0
+
+    def drive_stub(**kw):
+        nonlocal call_i
+        seen_prompts.append(kw["prompt"])
+        phase = "Offense" if call_i == 1 else "Defense"  # middle play erroneously flips to Offense
+        call_i += 1
+        return {"pre_snap_set": "shotgun", "phase": phase, "play_type": "Run", "result": "Gain", "direction": "Middle", "yards_gained": 3, "confidence": 0.85}
+
+    sr.run_staged_review(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={},
+        stage_call_fn=drive_stub, sleep_fn=lambda _: None,
+    )
+    assert "Previous live play context" not in seen_prompts[0]
+    assert "Previous live play context" in seen_prompts[1] and "Defense — Run Gain (+3 yd)" in seen_prompts[1]
+    mid = db.get_play(entries[1][0]["id"])
+    assert mid["needs_review"] == 1 and "Check Off/Def: isolated Offense between Defense plays" in mid["notes"]
+
+    # Fixing the middle play clears the stale [Check Off/Def: ...] warning automatically
+    db.update_play(entries[1][0]["id"], {"phase": "Defense"})
+    assert sr.flag_isolated_phase_flips(db, g["id"]) == []
+    assert "Check Off/Def" not in db.get_play(entries[1][0]["id"])["notes"]
+
+    # Subset Pass 3 run on ONLY clip 2 sees clip 1 from DB (not None!)
+    subset_prompts: list[str] = []
+    sr.run_staged_review(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=[entries[2]], stages=[3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, force=True,
+        stage_call_fn=lambda **kw: (
+            subset_prompts.append(kw["prompt"])
+            or {"pre_snap_set": "shotgun", "phase": "Defense", "play_type": "Run", "result": "Gain", "direction": "Middle", "yards_gained": 2, "confidence": 0.85}
+        ),
+        sleep_fn=lambda _: None,
+    )
+    assert len(subset_prompts) == 1 and "Defense — Run Gain (+3 yd)" in subset_prompts[0]

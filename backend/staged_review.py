@@ -83,6 +83,8 @@ class VerifySchema(BaseModel):
 class TagSchema(BaseModel):
     visual_check: str = ""
     is_dead_ball: bool = False
+    pre_snap_set: str = "unknown"
+    ol_jersey_color: str = ""
     phase: str = ""
     play_type: str
     result: str
@@ -116,9 +118,18 @@ def _colors(team_profile: dict[str, Any] | None, game_context: dict[str, Any] | 
 
 
 def build_verify_prompt(
-    team_profile: dict[str, Any] | None, game_context: dict[str, Any] | None, clip_sec: float
+    team_profile: dict[str, Any] | None,
+    game_context: dict[str, Any] | None,
+    clip_sec: float,
+    *,
+    is_tail_rescue: bool = False,
 ) -> str:
     team, ours, opp, theirs = _colors(team_profile, game_context)
+    late_snap_hint = (
+        "This is the final window of a longer clip — check carefully whether a live snap occurs anywhere inside it. "
+        if is_tail_rescue
+        else "Stage 1 often includes 15-25s of huddle/walk-up BEFORE a real snap occurs near the end of a long clip. "
+    )
     return (
         "You verify ONE short American football clip cut by an automatic motion/whistle detector. "
         "It may be a FALSE POSITIVE (huddle break, walk-up, timeout, warmup, players jogging on/off the field between plays, "
@@ -127,7 +138,7 @@ def build_verify_prompt(
         f"Jersey colors: {team} (US) = {ours}; {opp} (OPPONENT) = {theirs}.\n\n"
         "Answer ONLY these questions:\n"
         f"1. is_real_play: WATCH THE ENTIRE CLIP FROM 0.0s ALL THE WAY TO {clip_sec:.1f}s before deciding! "
-        "Stage 1 often includes 15-25s of huddle/walk-up BEFORE a real snap occurs near the end of a long clip. "
+        f"{late_snap_hint}"
         "Set true if both units line up and a live snap, kickoff, punt, field goal or PAT actually happens ANYWHERE "
         "in this clip (followed by live play action). Otherwise false. Players merely lining up with no snap, jogging on/off "
         "field during a break/timeout, or a referee whistle/flag stopping a pre-snap penalty (false start, offsides, delay of "
@@ -150,12 +161,23 @@ def build_verify_prompt(
     )
 
 
-def build_tag_prompt(team_profile: dict[str, Any] | None, game_context: dict[str, Any] | None, phase: str) -> str:
+def build_tag_prompt(
+    team_profile: dict[str, Any] | None,
+    game_context: dict[str, Any] | None,
+    phase: str = "",
+    prev_play_context: str = "",
+) -> str:
+    _ = phase  # Intentionally omit low-fps Pass 2 phase guess so Pass 3 reads jersey colors cold without anchoring bias.
     team, ours, opp, theirs = _colors(team_profile, game_context)
+    ctx_line = (
+        f"Previous live play context (note: a Punt/FG often follows 3 Offense or 3 Defense snaps, and turnovers/kicks flip possession — always verify jerseys visually): {prev_play_context}\n"
+        if prev_play_context
+        else ""
+    )
     return (
         "You tag ONE already-verified live football play clip (wide-angle footage, shown at high frame rate).\n"
         f"Jersey colors (CRITICAL for Offense vs Defense): {team} (US) = {ours}; {opp} (OPPONENT) = {theirs}.\n"
-        f"Prior low-fps unit guess (often wrong — verify visually from jerseys!): {phase or 'Unknown'}.\n\n"
+        f"{ctx_line}\n"
         "WHO HAS THE BALL (when the football is tiny/blurry): follow where MULTIPLE DEFENDERS converge, pursue, "
         "and make the tackle (or chase out of bounds). Ignore decoy/eye-candy motion — only treat a player as the "
         "ball carrier if defenders actually rally to tackle or chase THAT player.\n\n"
@@ -163,40 +185,49 @@ def build_tag_prompt(team_profile: dict[str, Any] | None, game_context: dict[str
         "0. DEAD BALL CHECK: if NO live snap or kick actually occurs in this clip (pre-snap footage only, pre-snap penalty/"
         "whistle before the snap, timeout/huddle/players jogging between plays), set is_dead_ball=true, play_type=\"Unknown\", "
         "and explain briefly in notes.\n"
-        "1. UNIT / PHASE CHECK (jersey color over the ball at snap):\n"
+        "1. PRE-SNAP ALIGNMENT FIRST (`pre_snap_set`, look at seconds 0–3.5s BEFORE the snap!):\n"
+        "   - `kickoff_line`: players spread across the full width of the field (NO compact 5-man OL / no LOS).\n"
+        "   - `punt_deep`: a lone player standing 8-15 yds deep behind the center (much deeper than a 4-5 yd shotgun QB), "
+        "compact 7-8 man protection/shield with upbacks, gunners pressed wide 1-on-1/2-on-1 near the numbers, and a lone deep returner downfield.\n"
+        "   - `fg_pat`: tight line + kneeling holder ~7 yds behind center + kicker aiming at uprights.\n"
+        "   - `shotgun`: QB standing 4-6 yds behind center with standard offensive formation.\n"
+        "   - `under_center`: QB directly behind center with hands under center.\n"
+        "   - `unknown`: snap already underway or alignment obscured.\n"
+        "2. UNIT / PHASE CHECK (read `ol_jersey_color` directly from the offensive line/center over the ball at the snap):\n"
+        f"   - First write `ol_jersey_color` (e.g. \"{ours}\" or \"{theirs}\"), then set `phase`:\n"
         f"   - If {ours} ({team}) is on the ball snapping/driving -> phase=\"Offense\".\n"
         f"   - If {theirs} ({opp}) is on the ball snapping/driving -> phase=\"Defense\".\n"
         "   - On Kickoff, Punt, PAT, or Field Goal -> phase=\"Special Teams\".\n"
-        "   Do NOT blindly keep the prior guess: if the opponent's jersey color snaps the ball, phase MUST be \"Defense\".\n"
-        "2. SPECIAL TEAMS FIRST (check BEFORE Pass/Run!):\n"
-        "   - `Kickoff`: players spread across the full width of the field sprinting 20+ yds downfield in coverage "
-        "lanes toward deep returners (NO compact 5-man OL / no LOS, often fast wide camera pan). NEVER tag a kick return as `Run`.\n"
-        "   - `Punt`: check PRE-SNAP DEPTH & KICK FIRST! A lone player standing 8-15 yds deep behind the center "
-        "(much deeper than a 4-5 yd shotgun QB — including a rugby/rollout punter moving laterally under pressure) who "
-        "swings their LEG to kick a high-arcing ball 25-50+ yds downfield while linemen sprint straight downfield in "
-        "coverage lanes toward a lone deep returner (and NO WRs run normal pass routes) = `Punt`, NEVER `Pass / Incomplete` "
-        "(even if the kick bounces out of bounds or goes untouched downfield!).\n"
-        "   - `PAT` / `Special Teams`: tight line + kneeling holder ~7 yds behind center + kicker aiming at uprights.\n"
-        "3. TACKLE & OUTCOME CHECK (prevents labelling Incomplete Passes or Sacks as Runs!):\n"
+        "   - If jerseys are truly unreadable -> phase=\"Unknown\". If the opponent's jersey color snaps the ball, phase MUST be \"Defense\".\n"
+        "3. SPECIAL TEAMS FIRST (check BEFORE Pass/Run!):\n"
+        "   - `Kickoff`: `kickoff_line` sprinting 20+ yds downfield in coverage lanes toward deep returners. NEVER tag a kick return as `Run`.\n"
+        "   - `Punt`: if `pre_snap_set=\"punt_deep\"` OR you see a long snap 12-15 yds straight back, leg swing (including "
+        "rugby/rollout punter moving laterally under pressure), high-arcing ball 25-50+ yds downfield, dramatic 30-50 yd "
+        "camera pan with no LOS tackle, fair-catch wave, or linemen sprinting straight downfield in coverage lanes (NO WRs "
+        "running normal pass routes) = `Punt`, NEVER `Pass / Incomplete` (even if the kick bounces out of bounds or goes untouched!).\n"
+        "   - `PAT` / `Special Teams`: `fg_pat` kick toward uprights.\n"
+        "4. TACKLE & OUTCOME CHECK (prevents labelling Incomplete Passes or Sacks as Runs!):\n"
         "   - `Sack`: OL retreats to pass-block + QB drops back looking downfield to throw, and defenders tackle the QB "
         "BEHIND the original line of scrimmage before any throw -> `play_type=\"Pass\"`, `result=\"Sack\"`, negative yards (NEVER `Run`).\n"
         "   - `Incomplete Pass`: if OL pass-sets/retreats (or QB drops/rolls to throw) and NOBODY is physically tackled "
         "downfield — players simply slow down, stop running, peel back toward the huddle/LOS, or an official waves arms "
         "horizontally -> `play_type=\"Pass\"`, `result=\"Incomplete\"`, `yards_gained=0`. NEVER invent a 3-8 yd `Run / Gain` "
         "when no ball carrier was actually tackled!\n"
-        "4. PERIMETER & SCREEN vs. RUN (check WHERE the tackled/chased ball carrier started):\n"
+        "5. PERIMETER & SCREEN vs. RUN (check WHERE the tackled/chased ball carrier started):\n"
         "   - `Screen` (WR Screen): ball carrier started WIDE near the numbers/sideline (10-20 yds laterally from QB) "
         "and defenders rally to tackle THAT wide receiver upfield (other WRs stalk-block; OL may block forward/release) -> `Screen`, NEVER `Run`.\n"
         "   - `Screen` (RB Screen): OL pass-sets 1-2s then 2-3 OL visibly release laterally ahead of an RB catching short.\n"
         "   - Decoy motion vs. Jet Sweep: if a WR motions across in front of the QB, ONLY tag `Run` (sweep) if defenders "
         "actually chase & tackle THAT motion WR on the edge; if defenders converge on an RB inside or a downfield WR, the motion was a fake.\n"
-        "5. PASS vs. RPO vs. RUN:\n"
+        "6. PASS vs. RPO vs. RUN:\n"
         "   - `Pass`: OL pass-sets vertically (retreating) + WRs run routes downfield (includes play-action).\n"
         "   - `RPO`: OL fires forward (run-blocking) + belly mesh, then QB pulls and throws quick (if RB keeps it = `Run`).\n"
         "   - `Run`: RB starts in the backfield next to the QB and takes handoff/toss (or QB scrambles/keeps past LOS, "
         "or confirmed jet sweep) and is physically tackled/pushed OOB with NO pass thrown.\n"
         "NEVER default to Run when unclear: use play_type=\"Unknown\".\n\n"
         "Then output:\n"
+        "- pre_snap_set: under_center | shotgun | punt_deep | kickoff_line | fg_pat | unknown\n"
+        "- ol_jersey_color: short jersey color on the ball (e.g. \"White\", \"Maroon\", or \"Unknown\")\n"
         "- phase: Offense | Defense | Special Teams | Unknown\n"
         "- play_type: Run | Pass | RPO | Screen | Kickoff | Punt | PAT | Special Teams | Unknown\n"
         "- result: Gain | Loss | Complete | Incomplete | TD | Sack | INT | Fumble | Penalty\n"
@@ -340,6 +371,8 @@ def _add_stage(existing: str, stage: int) -> str:
 
 
 _STAGE_ERR_RE = re.compile(r"\s*\[stage\d_error:[^\]]*\]")
+_DEAD_BALL_NOTE_RE = re.compile(r"\s*\[DEAD BALL\][^\n\[]*", re.IGNORECASE)
+_CHECK_OFF_DEF_RE = re.compile(r"\s*\[Check Off/Def:[^\]]*\]", re.IGNORECASE)
 _LONG_CLIP_NOTE_RE = re.compile(
     r"\s*Long clip \(>\d+s\) - (?:verify boundaries|possible merged plays)\s*\|?",
     re.IGNORECASE,
@@ -348,6 +381,14 @@ _LONG_CLIP_NOTE_RE = re.compile(
 
 def _strip_errors(notes: str) -> str:
     return _STAGE_ERR_RE.sub("", notes or "").strip()
+
+
+def _strip_dead_ball_note(notes: str) -> str:
+    return re.sub(r"\s{2,}", " ", _DEAD_BALL_NOTE_RE.sub(" ", notes or "")).strip()
+
+
+def _strip_check_off_def_note(notes: str) -> str:
+    return re.sub(r"\s{2,}", " ", _CHECK_OFF_DEF_RE.sub(" ", notes or "")).strip()
 
 
 def strip_long_clip_note(notes: str) -> str:
@@ -388,13 +429,15 @@ def apply_verify_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, 
         return fields
 
     phase = ga._pick_valid(res.get("phase"), ga.VALID_PHASES, "Unknown")
-    fields["notes"] = notes
+    fields["notes"] = _strip_dead_ball_note(notes)
     fields["phase"] = phase
     fields["ai_confidence"] = conf
     if str(play.get("stage2_status") or "").strip().lower() in ("", "stage2_error", "dead_ball"):
         fields["stage2_status"] = "pending"
     if phase == "Unknown":
         fields["needs_review"] = 1
+    else:
+        fields["needs_review"] = 0
     tightened = ga._tighten_bounds_from_stage2(
         play["start_sec"],
         play["end_sec"],
@@ -437,7 +480,7 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
         yards = 0
     if result == "Incomplete":
         yards = 0
-    elif result == "Sack" and yards > 0:
+    elif result in ("Sack", "Loss") and yards > 0:
         yards = -yards
     fields: dict[str, Any] = {
         "play_type": play_type,
@@ -450,25 +493,64 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
         "stage2_status": "done",
     }
     raw_phase = str(res.get("phase") or "").strip()
-    if raw_phase:
-        parsed_phase = ga._pick_valid(raw_phase, ga.VALID_PHASES, "Unknown")
-        if parsed_phase != "Unknown":
-            fields["phase"] = parsed_phase
+    parsed_phase = ga._pick_valid(raw_phase, ga.VALID_PHASES, "Unknown") if raw_phase else ""
+    if parsed_phase and parsed_phase != "Unknown":
+        fields["phase"] = parsed_phase
+    # Normalize pre_snap_set aliases and auto-populate generic formation when blank (or generic on force re-run)
+    raw_pre = str(res.get("pre_snap_set") or "").strip().lower().replace("-", "_").replace(" ", "_")
+    pre_alias = {
+        "shotgun": "shotgun",
+        "under_center": "under_center",
+        "punt_deep": "punt_deep",
+        "punt": "punt_deep",
+        "kickoff_line": "kickoff_line",
+        "kickoff": "kickoff_line",
+        "fg_pat": "fg_pat",
+        "fg": "fg_pat",
+        "pat": "fg_pat",
+        "field_goal": "fg_pat",
+    }
+    pre_set = pre_alias.get(raw_pre, "unknown")
+    pre_set_map = {
+        "shotgun": "Shotgun",
+        "under_center": "Under Center",
+        "punt_deep": "Special",
+        "kickoff_line": "Special",
+        "fg_pat": "Special",
+    }
+    existing_form = str(play.get("formation") or "").strip()
+    if not existing_form and pre_set in pre_set_map:
+        fields["formation"] = pre_set_map[pre_set]
+        fields["formation_source"] = "generic"
+
+    clean_existing = _strip_check_off_def_note(_strip_dead_ball_note(existing_notes))
     if _has(play, 3):
         # On Force re-run, keep Stage 1 / system bracket tags and long-clip notice, replacing the stale Pass 3 text.
-        prefixes = re.findall(r"\[[^\]]+\]", existing_notes)
-        long_match = _LONG_CLIP_NOTE_RE.search(existing_notes)
+        prefixes = re.findall(r"\[[^\]]+\]", clean_existing)
+        long_match = _LONG_CLIP_NOTE_RE.search(clean_existing)
         if long_match:
             prefixes.append(long_match.group(0).strip(" |"))
         base_notes = " ".join(p.strip() for p in prefixes if p.strip())
         fields["notes"] = _append_note(base_notes, note)
     else:
-        fields["notes"] = _append_note(existing_notes, note)
+        fields["notes"] = _append_note(clean_existing, note)
     if play_type in SPECIAL_TEAMS_PLAY_TYPES:
         fields["phase"] = "Special Teams"
     effective_phase = str(fields.get("phase") or play.get("phase") or "").strip().lower()
-    if play_type == "Unknown" or effective_phase in ("", "unknown"):
+    st_contradiction = (
+        (pre_set in ("punt_deep", "kickoff_line", "fg_pat") and play_type in ("Run", "Pass"))
+        or (effective_phase == "special teams" and play_type in ("Run", "Pass"))
+        or (result == "Sack" and play_type == "Run")
+    )
+    if (
+        play_type == "Unknown"
+        or (parsed_phase == "Unknown" and play_type not in SPECIAL_TEAMS_PLAY_TYPES)
+        or effective_phase in ("", "unknown")
+        or st_contradiction
+    ):
         fields["needs_review"] = 1
+    else:
+        fields["needs_review"] = 0
     return fields
 
 
@@ -656,6 +738,77 @@ def resolve_stage_model(settings: Any, stage: int, fallback_model: str) -> str:
     return chain[0] if chain else ""
 
 
+def flag_isolated_phase_flips(db: Any, game_id: int, max_gap_sec: float = 120.0) -> list[int]:
+    """Flag unconfirmed plays whose Offense/Defense phase flips for a single snap between two same-phase neighbors.
+
+    Clears stale `[Check Off/Def: ...]` notes on plays that are no longer isolated.
+    Skips transitions across turnovers (INT/Fumble), scores (TD/PAT), Special Teams kicks, or long gaps (>120s).
+    Returns list of flagged play IDs.
+    """
+    if not hasattr(db, "list_plays"):
+        return []
+    live = sorted(
+        [
+            p
+            for p in db.list_plays(game_id)
+            if str(p.get("stage2_status") or "").strip().lower() != "dead_ball"
+            and str(p.get("phase") or "").strip() in ("Offense", "Defense", "Special Teams")
+        ],
+        key=lambda x: (float(x.get("start_sec") or 0.0), int(x.get("id") or 0)),
+    )
+    turnover_results = {"INT", "Fumble", "TD"}
+    isolated_tags: dict[int, str] = {}
+    for i in range(1, len(live) - 1):
+        prev_p, cur_p, next_p = live[i - 1], live[i], live[i + 1]
+        if str(cur_p.get("status") or "").strip().lower() == "confirmed":
+            continue
+        p_phase, c_phase, n_phase = prev_p.get("phase"), cur_p.get("phase"), next_p.get("phase")
+        if p_phase not in ("Offense", "Defense") or c_phase not in ("Offense", "Defense"):
+            continue
+        if p_phase != n_phase or c_phase == p_phase:
+            continue
+        if str(prev_p.get("result") or "") in turnover_results or str(cur_p.get("result") or "") in turnover_results:
+            continue
+        if str(prev_p.get("play_type") or "") in SPECIAL_TEAMS_PLAY_TYPES or str(cur_p.get("play_type") or "") in SPECIAL_TEAMS_PLAY_TYPES:
+            continue
+        gap_before = float(cur_p.get("start_sec") or 0) - float(prev_p.get("end_sec") or 0)
+        gap_after = float(next_p.get("start_sec") or 0) - float(cur_p.get("end_sec") or 0)
+        if gap_before > max_gap_sec or gap_after > max_gap_sec:
+            continue
+        isolated_tags[int(cur_p["id"])] = f"[Check Off/Def: isolated {c_phase} between {p_phase} plays]"
+
+    flagged: list[int] = []
+    for p in live:
+        pid = int(p["id"])
+        existing_notes = str(p.get("notes") or "")
+        cleaned = _strip_check_off_def_note(existing_notes)
+        if pid in isolated_tags:
+            tag = isolated_tags[pid]
+            new_notes = _append_note(cleaned, tag)
+            if new_notes != existing_notes or not p.get("needs_review"):
+                db.update_play(pid, {"needs_review": 1, "notes": new_notes})
+            flagged.append(pid)
+        elif cleaned != existing_notes:
+            # Clear stale warning once the play is no longer an isolated flip
+            db.update_play(pid, {"notes": cleaned})
+    return flagged
+
+
+def _format_prev_play_context(prev_play: dict[str, Any] | None, cur_start_sec: float) -> str:
+    """Build a compact 1-line drive-continuity summary of the preceding live play for Pass 3."""
+    if not prev_play:
+        return ""
+    gap = max(0.0, float(cur_start_sec) - float(prev_play.get("end_sec") or prev_play.get("start_sec") or 0.0))
+    if gap > 300.0:
+        return ""
+    phase = str(prev_play.get("phase") or "Unknown")
+    ptype = str(prev_play.get("play_type") or "Unknown")
+    res = str(prev_play.get("result") or "")
+    yds = prev_play.get("yards_gained")
+    yds_txt = f" ({yds:+d} yd)" if isinstance(yds, int) and yds != 0 else ""
+    return f"{gap:.0f}s ago: {phase} — {ptype} {res}{yds_txt}".strip()
+
+
 def run_staged_review(
     *,
     db: Any,
@@ -723,6 +876,28 @@ def run_staged_review(
             )
         chain_idx = 0
         used_for_stage = models_used_by_stage.setdefault(stage, [])
+        # Load all non-dead-ball plays in the game sorted chronologically so Pass 3 subset/resume runs
+        # always anchor on the true immediately preceding play (never skipping intervening turnovers/kicks).
+        game_live_by_id: dict[int, dict[str, Any]] = {}
+        if stage == 3 and hasattr(db, "list_plays"):
+            for gp in db.list_plays(game_id):
+                if str(gp.get("stage2_status") or "").strip().lower() != "dead_ball":
+                    game_live_by_id[int(gp["id"])] = gp
+
+        def _find_prev_live_play(cur_play: dict[str, Any]) -> dict[str, Any] | None:
+            cur_id = int(cur_play["id"])
+            cur_start = float(cur_play.get("start_sec") or 0.0)
+            candidates = [
+                gp
+                for pid, gp in game_live_by_id.items()
+                if pid != cur_id
+                and str(gp.get("stage2_status") or "").strip().lower() != "dead_ball"
+                and (float(gp.get("start_sec") or 0.0) < cur_start or (float(gp.get("start_sec") or 0.0) == cur_start and pid < cur_id))
+                and (gp.get("play_type") or gp.get("phase"))
+            ]
+            if not candidates:
+                return None
+            return max(candidates, key=lambda gp: (float(gp.get("start_sec") or 0.0), int(gp["id"])))
 
         for idx, (play, clip) in enumerate(work, start=1):
             if cancelled():
@@ -765,7 +940,13 @@ def run_staged_review(
                 prompt = build_verify_prompt(team_profile, game_context, clip_sec)
                 schema = VerifySchema
             elif stage == 3:
-                prompt = build_tag_prompt(team_profile, game_context, str(play.get("phase") or "Unknown"))
+                prev_ctx = _format_prev_play_context(_find_prev_live_play(play), float(play.get("start_sec") or 0.0))
+                prompt = build_tag_prompt(
+                    team_profile,
+                    game_context,
+                    str(play.get("phase") or "Unknown"),
+                    prev_play_context=prev_ctx,
+                )
                 schema = TagSchema
             else:
                 prompt = build_dd_prompt()
@@ -872,10 +1053,15 @@ def run_staged_review(
                     and not cancelled()
                     and (max_job_cost_usd <= 0.0 or est_cost_usd < max_job_cost_usd)
                 ):
+                    if last_call is not None and rpm_delay_sec > 0:
+                        t_wait = rpm_delay_sec - (time.monotonic() - last_call)
+                        if t_wait > 0.05:
+                            ga._sleep_with_cancel(t_wait, sleep_fn, tracker=tracker)
                     tail_start = round(max(0.0, clip_sec - STAGE2_LATE_SNAP_TAIL_SEC), 2)
                     tail_dur = max(1.0, clip_sec - tail_start)
-                    tail_prompt = build_verify_prompt(team_profile, game_context, tail_dur)
+                    tail_prompt = build_verify_prompt(team_profile, game_context, tail_dur, is_tail_rescue=True)
                     tail_usage: dict[str, Any] = {}
+                    last_call = time.monotonic()
                     try:
                         tail_kwargs: dict[str, Any] = {
                             "start_offset_sec": tail_start,
@@ -903,6 +1089,9 @@ def run_staged_review(
                             rescued = dict(tail_res)
                             if rescued.get("snap_in_sec") is not None:
                                 rescued["snap_in_sec"] = round(float(rescued["snap_in_sec"]) + tail_start, 2)
+                            else:
+                                # Default to tail_start so we still trim off the 15-20s huddle walk-up
+                                rescued["snap_in_sec"] = tail_start
                             if rescued.get("whistle_out_sec") is not None:
                                 rescued["whistle_out_sec"] = round(float(rescued["whistle_out_sec"]) + tail_start, 2)
                             logger.info(
@@ -916,6 +1105,13 @@ def run_staged_review(
                     except ga._JobCancelledError:
                         raise
                     except Exception as tail_exc:  # noqa: BLE001
+                        if ga.is_daily_quota_exhausted_error(tail_exc):
+                            mark_model_cooldown(
+                                stage_model,
+                                ga.extract_daily_quota_cooldown_sec(tail_exc),
+                                reason="daily quota exhausted (tail rescue)",
+                            )
+                            raise ga.DailyQuotaExhaustedError(str(tail_exc)) from tail_exc
                         logger.warning(
                             "Staged pass 2 tail rescue skipped on play_id=%s: %s",
                             play["id"],
@@ -929,6 +1125,12 @@ def run_staged_review(
                 else:
                     fields = apply_dd_result(fresh, res)
                 db.update_play(play["id"], fields)
+                if stage == 3:
+                    pid_int = int(play["id"])
+                    if fields.get("stage2_status") == "dead_ball":
+                        game_live_by_id.pop(pid_int, None)
+                    else:
+                        game_live_by_id[pid_int] = {**fresh, **fields}
                 if stage == 2 and "start_sec" in fields and "end_sec" in fields:
                     moved = (
                         abs(float(fields["start_sec"]) - float(fresh["start_sec"])) > 0.5
@@ -1002,6 +1204,11 @@ def run_staged_review(
                     {"needs_review": 1, "notes": _append_note(str(fresh.get("notes") or ""), err),
                      **({"stage2_status": "stage2_error"} if stage == 2 else {})},
                 )
+
+        if stage == 3:
+            flagged_flips = flag_isolated_phase_flips(db, game_id)
+            if flagged_flips:
+                logger.info("Staged pass 3 drive check flagged %d isolated Off/Def flip(s): %s", len(flagged_flips), flagged_flips)
 
     if tokens_summary_out is not None:
         tokens_summary_out["total_tokens"] = total_tokens

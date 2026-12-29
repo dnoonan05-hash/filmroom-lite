@@ -2523,3 +2523,9 @@ kbd {
   color: #fbbf24;
 }
 
+.mobile-gap-chip {
+  border-color: rgba(245, 158, 11, 0.55) !important;
+  background: rgba(245, 158, 11, 0.14) !important;
+  color: #fbbf24 !important;
+}
+

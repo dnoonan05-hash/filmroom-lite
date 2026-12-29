@@ -837,6 +837,9 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             reasons.append("stage2_error")
         if "[Stage 2 AI incomplete" in notes:
             reasons.append("Stage 2 AI incomplete")
+        if "[Check Off/Def:" in notes and play.get("status") != "confirmed":
+            m_od = re.search(r"\[Check Off/Def:([^\]]+)\]", notes)
+            reasons.append(f"Check Off/Def:{m_od.group(1)}" if m_od else "Check Off/Def flip")
         play_dur: float | None = None
         if play.get("start_sec") is not None and play.get("end_sec") is not None:
             try:

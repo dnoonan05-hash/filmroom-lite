@@ -47,6 +47,10 @@ MIN_BURST = 3.8
 PRE_ROLL = 2.0
 WHISTLE_THRESH = 2.0
 WHISTLE_TAIL = 3.0
+WHISTLE_ONLY_THRESH = 2.6
+WHISTLE_ONLY_LOOKBACK_SEC = 12.0
+WHISTLE_ONLY_MARGIN_SEC = 8.0
+WHISTLE_ONLY_COOLDOWN_SEC = 14.0
 LONG_CLIP_REVIEW_SEC = 22.0
 DEFAULT_SEGMENT_EXTRACT_TIMEOUT_SEC = 60.0
 
@@ -567,6 +571,56 @@ def detect_set_snap(
 
         i += 1
 
+    # Orphan-whistle fallback recovery (disabled in legacy_quirk_mode for bit-for-bit reference parity):
+    # Catches hurry-up snaps, WR-motion snaps, or camera-pan plays where base > SET_BASE_MAX skipped
+    # the motion burst detector even though a loud referee whistle blew at play end.
+    if not legacy_quirk_mode and len(ratios) > 0:
+        max_w = min(n_sec, len(ratios))
+        # Collect uncovered whistle candidates, then select the peak ratio per cooldown cluster
+        raw_orphans: list[tuple[int, float]] = []
+        for w in range(2, max_w):
+            w_val = float(ratios[w])
+            if w_val < WHISTLE_ONLY_THRESH:
+                continue
+            covered = any(
+                (ps - WHISTLE_ONLY_MARGIN_SEC) <= w <= (pe + WHISTLE_ONLY_MARGIN_SEC)
+                for ps, pe, _, _, _ in plays
+            )
+            if not covered:
+                raw_orphans.append((w, w_val))
+
+        # Cluster consecutive/nearby orphan whistles within WHISTLE_ONLY_COOLDOWN_SEC and pick the peak in each cluster
+        clustered_peaks: list[tuple[int, float]] = []
+        cluster: list[tuple[int, float]] = []
+        for w, w_val in raw_orphans:
+            if not cluster or (w - cluster[0][0]) < WHISTLE_ONLY_COOLDOWN_SEC:
+                cluster.append((w, w_val))
+            else:
+                clustered_peaks.append(max(cluster, key=lambda x: x[1]))
+                cluster = [(w, w_val)]
+        if cluster:
+            clustered_peaks.append(max(cluster, key=lambda x: x[1]))
+
+        orphan_plays: list[tuple[float, float, int | None, float, float]] = []
+        for w, w_val in clustered_peaks:
+            o_start = max(0.0, float(w) - WHISTLE_ONLY_LOOKBACK_SEC)
+            # Clamp start so orphan window never overlaps an earlier play
+            prev_ends = [pe for _, pe, _, _, _ in (plays + orphan_plays) if pe <= float(w)]
+            if prev_ends:
+                o_start = max(o_start, max(prev_ends))
+            o_end = min(float(n_sec), float(w) + whistle_tail)
+            # Clamp end so orphan window never overlaps a subsequent play
+            next_starts = [ps for ps, _, _, _, _ in plays if ps >= float(w)]
+            if next_starts:
+                o_end = min(o_end, min(next_starts))
+            o_start = round(o_start, 1)
+            o_end = round(o_end, 1)
+            if (o_end - o_start) >= 3.0:
+                # Sentinel base=-1.0 distinguishes whistle-only candidates from motion plays with base==0.0
+                orphan_plays.append((o_start, o_end, w, -1.0, round(w_val, 2)))
+        if orphan_plays:
+            plays = sorted(plays + orphan_plays, key=lambda x: x[0])
+
     return plays
 
 
@@ -591,8 +645,12 @@ def detect_plays_from_curves(
     for s_sec, e_sec, w_sec, base, curr in raw_plays:
         w_det = w_sec is not None
         clip_dur = e_sec - s_sec
-        note_tag = "whistle" if w_det else "motion"
-        notes = f"[LOCAL Stage 1: {note_tag} {base:.2f}->{curr:.2f}]"
+        note_tag = "whistle-only" if (w_det and base < 0.0) else ("whistle" if w_det else "motion")
+        notes = (
+            f"[LOCAL Stage 1: whistle-only ratio={curr:.2f}]"
+            if note_tag == "whistle-only"
+            else f"[LOCAL Stage 1: {note_tag} {base:.2f}->{curr:.2f}]"
+        )
         needs_rev = 0
         if clip_dur > LONG_CLIP_REVIEW_SEC:
             needs_rev = 1

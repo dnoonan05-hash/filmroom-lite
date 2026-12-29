@@ -703,6 +703,7 @@
     const pool = state.activePlaylist ? state.activePlaylist.plays || [] : state.plays;
     const play = pool.find((p) => p.id === playId) || state.plays.find((p) => p.id === playId);
     if (!play) return;
+    state.freeSeekMode = false;
     state.selectedPlayId = play.id;
 
     renderPlayQueue();
@@ -764,9 +765,30 @@
     }
   }
 
+  function jumpToGap(seekSec) {
+    const game = state.activeGame;
+    if (!game || !game.raw_video_exists || game.raw_video_deleted) {
+      showToast("Full game video unavailable to inspect gap", true);
+      return;
+    }
+    state.playingIndividualClip = false;
+    state.freeSeekMode = true;
+    $("videoEmptyOverlay").classList.add("hidden");
+    const targetSrc = `/api/games/${game.id}/video`;
+    if (!video.getAttribute("data-src") || video.getAttribute("data-src") !== targetSrc) {
+      video.setAttribute("data-src", targetSrc);
+      video.src = targetSrc;
+      video.load();
+      scrubber.max = String(Math.max(1, game.duration_sec || 60));
+    }
+    jumpToTime(seekSec, true);
+    showToast(`Jumped to gap (${fmtTime(seekSec)}) — click "+ Add Play" if a play was missed`);
+  }
+
   function replayCurrentPlay() {
     const play = getSelectedPlay();
     if (!play) return;
+    state.freeSeekMode = false;
     if (state.playingIndividualClip) {
       jumpToTime(0, true);
     } else {
@@ -777,7 +799,12 @@
   function togglePlayPause() {
     if (video.paused) {
       const play = getSelectedPlay();
-      if (play && !state.playingIndividualClip && (video.currentTime < play.start_sec || video.currentTime >= play.end_sec)) {
+      if (
+        play &&
+        !state.playingIndividualClip &&
+        !state.freeSeekMode &&
+        (video.currentTime < play.start_sec || video.currentTime >= play.end_sec)
+      ) {
         video.currentTime = play.start_sec;
       }
       video.playbackRate = state.playbackRate;
@@ -804,7 +831,7 @@
     if (!scrubber.matches(":active")) {
       scrubber.value = String(video.currentTime);
     }
-    if (!play) return;
+    if (!play || state.freeSeekMode) return;
 
     if (!state.playingIndividualClip && video.currentTime >= play.end_sec) {
       if (state.loopClip && !state.autoAdvance) {
@@ -1057,7 +1084,13 @@
             : p.dd_status === "conflict" || p.needs_review
             ? `<span class="dd-mini-flag dd-mini-conflict">!</span>`
             : "";
-        return `
+        const gapInfo = gapBeforePlayId.get(p.id);
+        const gapChip = gapInfo
+          ? `<button class="mobile-play-chip mobile-gap-chip" data-gap-seek-btn="${Math.round(gapInfo.startSec + 10)}" title="Possible missed play (${fmtTime(gapInfo.gapSec)} gap)">
+              <span>&#9888; ${fmtTime(gapInfo.gapSec)} gap</span>
+            </button>`
+          : "";
+        return `${gapChip}
           <button class="mobile-play-chip ${p.id === state.selectedPlayId ? "active" : ""}" data-play-id="${p.id}">
             <span class="dot-mini ${sm.dot}"></span>
             <span>#${p.play_number}</span>
@@ -1812,7 +1845,9 @@
     const batchSize = h.gemini_stage2_batch_size ?? 3;
     const vprocMode = h.video_processing_mode || "static";
     const maxTrialSec = Number(h.max_trial_seconds || 0);
-    const trialBadge = maxTrialSec > 0 ? ` &middot; <strong>Trial cap: ${maxTrialSec}s</strong>` : "";
+    const fmtTrialCap = (sec) =>
+      sec >= 3600 && sec % 3600 === 0 ? `${sec / 3600} hr` : sec >= 60 && sec % 60 === 0 ? `${sec / 60} min` : `${sec}s`;
+    const trialBadge = maxTrialSec > 0 ? ` &middot; <strong>Trial cap: ${fmtTrialCap(maxTrialSec)}</strong>` : "";
     const modeNote = vprocMode === "static"
       ? `<code>static</code> (generate_content)`
       : `<code>${escapeHtml(vprocMode)}</code> (Interactions API)`;
@@ -1821,6 +1856,12 @@
     const trialSel = $("selMaxTrialSeconds");
     if (trialSel && trialSel.dataset.userEdited !== "1") {
       const targetTrial = String(maxTrialSec);
+      if (!Array.from(trialSel.options).some((o) => o.value === targetTrial) && maxTrialSec > 0) {
+        const legacyOpt = document.createElement("option");
+        legacyOpt.value = targetTrial;
+        legacyOpt.textContent = `Trial: first ${fmtTrialCap(maxTrialSec)} (current .env)`;
+        trialSel.appendChild(legacyOpt);
+      }
       if (Array.from(trialSel.options).some((o) => o.value === targetTrial)) {
         trialSel.value = targetTrial;
       }
@@ -2899,27 +2940,19 @@
       const gapEl = e.target.closest("[data-gap-seek-btn], tr[data-gap-seek]");
       if (gapEl) {
         const seekSec = Number(gapEl.dataset.gapSeekBtn ?? gapEl.dataset.gapSeek ?? 0);
-        const game = getActiveGame();
-        if (game && game.raw_video_exists !== false) {
-          state.playingIndividualClip = false;
-          const targetSrc = `/api/games/${game.id}/video`;
-          if (!video.getAttribute("data-src") || video.getAttribute("data-src") !== targetSrc) {
-            video.setAttribute("data-src", targetSrc);
-            video.src = targetSrc;
-            video.load();
-            scrubber.max = String(Math.max(1, game.duration_sec || 60));
-          }
-          jumpToTime(seekSec, true);
-          showToast(`Jumped to gap (${fmtTime(seekSec)}) — click "+ Add Play" if a play was missed`);
-        } else {
-          showToast("Full game video unavailable to inspect gap", true);
-        }
+        jumpToGap(seekSec);
         return;
       }
       const tr = e.target.closest("tr[data-play-id]");
       if (tr) selectPlay(Number(tr.dataset.playId), true);
     });
     $("mobilePlayStrip").addEventListener("click", (e) => {
+      const gapBtn = e.target.closest("[data-gap-seek-btn]");
+      if (gapBtn) {
+        const seekSec = Number(gapBtn.dataset.gapSeekBtn ?? 0);
+        jumpToGap(seekSec);
+        return;
+      }
       const btn = e.target.closest("button[data-play-id]");
       if (btn) selectPlay(Number(btn.dataset.playId), true);
     });
