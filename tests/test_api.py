@@ -2637,33 +2637,31 @@ def test_local_stage1_config_synthetic_detection_cache_and_e2e(
     assert gcfg["stage1_detector"] == "gemini"
     assert gcfg["local_stage1_hwaccel"] == "none"
 
-    # 2. Synthetic stitched timeline across TWO segments with 15s overlap (0..135, 120..260)
-    #    - Play A (t=20..28): clean SET->SNAP at 20s + strong whistle at 28s
-    #    - Play B (t=118..126): crosses the 120s segment boundary with strong whistle at 126s
-    #    - Huddle false positive (t=155..170): sustained high motion WITHOUT a preceding quiet SET
-    #    - Play C (t=195..223): long 28s un-whistled play (must NOT be cut at 18s!)
-    total_dur = 260.0
-    full_motion = np.full(int(total_dur), 1.0, dtype=np.float32)
-    full_whistle = np.full(int(total_dur / AUDIO_WINDOW_SEC), 1.2, dtype=np.float32)
+    # 2. Synthetic stitched timeline matching 1:1 test_local_snaps.py (5fps diffs) & test_local_set_snap.py (1s mean/mean ratios)
+    #    - Play A (t=20..28): quiet SET (base=2.0 <= 3.5) -> burst (6.5 >= max(3.8, 2.0*1.45)) + whistle at 28s (>= 2.0)
+    #    - Play B (t=118..126): crosses the 120s segment boundary with whistle at 126s
+    #    - Huddle false positive (t=150..170): sustained high motion (base=5.0 > 3.5, no preceding quiet SET)
+    #    - Play C (t=195..223): long 28s un-whistled play (motion-calm walk with 35s cap, NOT cut at 18s!)
+    fps = 5
+    total_dur = 260
+    full_diffs = np.full(total_dur * fps, 2.0, dtype=np.float32)
+    full_ratios = np.full(total_dur, 0.8, dtype=np.float32)
 
-    # Play A: quiet SET at 17..19, burst 20..27, whistle at 28.0s
-    full_motion[17:20] = 0.8
-    full_motion[20:28] = 6.5
-    full_whistle[int(28.0 / AUDIO_WINDOW_SEC)] = 18.0
+    # Play A: burst 20..27, whistle at 28s
+    full_diffs[20 * fps : 28 * fps] = 6.5
+    full_ratios[28] = 3.2
 
-    # Play B crossing 120s segment boundary: quiet SET 115..117, burst 118..125, whistle at 126.0s
-    full_motion[115:118] = 0.8
-    full_motion[118:126] = 6.2
-    full_whistle[int(126.0 / AUDIO_WINDOW_SEC)] = 17.0
+    # Play B crossing 120s segment boundary: burst 118..125, whistle at 126s
+    full_diffs[118 * fps : 126 * fps] = 6.2
+    full_ratios[126] = 2.9
 
-    # Huddle false positive: players jog in (1.25 > set_thresh, never a quiet SET) then mill around noisily (5.0)
-    full_motion[146:150] = 1.25
-    full_motion[150:170] = 5.0
+    # Huddle false positive: gradual walk-in (3.6 > 3.5, below 3.8 burst floor!) then milling at 5.0
+    full_diffs[146 * fps : 150 * fps] = 3.6
+    full_diffs[150 * fps : 170 * fps] = 5.0
 
-    # Play C: long 28s un-whistled play: quiet SET 192..194, burst 195..223 (28s), calm at 224..228
-    full_motion[192:195] = 0.8
-    full_motion[195:223] = 5.8
-    full_motion[223:230] = 0.8
+    # Play C: long 28s un-whistled play: burst 195..223, calm at 223..230
+    full_diffs[195 * fps : 223 * fps] = 5.8
+    full_diffs[223 * fps : 230 * fps] = 1.8
 
     seg0 = ProxySegment(index=0, path=tmp_path / "proxy_seg_000.mp4", start_offset_sec=0.0, end_offset_sec=135.0, size_bytes=1234)
     seg1 = ProxySegment(index=1, path=tmp_path / "proxy_seg_001.mp4", start_offset_sec=120.0, end_offset_sec=260.0, size_bytes=5678)
@@ -2672,13 +2670,13 @@ def test_local_stage1_config_synthetic_detection_cache_and_e2e(
 
     def _m_slice(path: Path, hwaccel: str = "none"):
         if path.name == "proxy_seg_000.mp4":
-            return full_motion[0:135].copy()
-        return full_motion[120:260].copy()
+            return full_diffs[0 : 135 * fps].copy()
+        return full_diffs[120 * fps : 260 * fps].copy()
 
     def _w_slice(path: Path):
         if path.name == "proxy_seg_000.mp4":
-            return full_whistle[0 : int(135 / AUDIO_WINDOW_SEC)].copy()
-        return full_whistle[int(120 / AUDIO_WINDOW_SEC) : int(260 / AUDIO_WINDOW_SEC)].copy()
+            return full_ratios[0:135].copy()
+        return full_ratios[120:260].copy()
 
     extract_calls: list[str] = []
 
@@ -2696,24 +2694,28 @@ def test_local_stage1_config_synthetic_detection_cache_and_e2e(
         whistle_extractor=_w_slice,
     )
     assert stats["cache_hit"] is False
+    assert stats["cache_schema_version"] == 2
+    assert CACHE_FILENAME == "local_stage1_curves_v2.npz"
     assert (cache_dir / CACHE_FILENAME).is_file()
     assert len(extract_calls) == 2
 
-    # Expect exactly 3 plays (A, B, C) — NO huddle false positive at 150..170!
-    assert len(plays) == 3, f"Expected 3 plays, got {plays}"
-    p_a, p_b, p_c = plays
-    # Play A: whistle-trimmed
-    assert p_a["detector"] == "local" and p_a["whistle_detected"] is True
-    assert 17.5 <= p_a["start_sec"] <= 19.0
-    assert 30.0 <= p_a["end_sec"] <= 32.0
-    # Play B: crosses 120s segment boundary intact + whistle-trimmed
-    assert p_b["whistle_detected"] is True
-    assert 115.5 <= p_b["start_sec"] <= 117.0
-    assert 128.0 <= p_b["end_sec"] <= 130.0
-    # Play C: long 28s un-whistled play is NOT clipped at 18s!
-    assert p_c["whistle_detected"] is False
-    assert (p_c["end_sec"] - p_c["start_sec"]) >= 28.0
-    assert p_c["end_sec"] <= 230.5
+    # Expect exact 1:1 parity with test_local_set_snap.detect_set_snap (3 plays: A, B, C — NO huddle false positive!)
+    import test_local_set_snap
+    expected_raw = test_local_set_snap.detect_set_snap(full_diffs, full_ratios, fps=fps)
+    assert len(plays) == len(expected_raw) == 3, f"Expected {expected_raw}, got {plays}"
+    for play, (exp_s, exp_e, exp_w, _exp_b, _exp_c) in zip(plays, expected_raw):
+        assert play["detector"] == "local"
+        assert play["start_sec"] == exp_s
+        assert play["end_sec"] == exp_e
+        assert play["whistle_detected"] is (exp_w is not None)
+        assert play["whistle_sec"] == (float(exp_w) if exp_w is not None else None)
+    # Play A: whistle-trimmed (w_sec=28 + whistle_tail=3.0 -> 31.0)
+    assert plays[0]["whistle_detected"] is True
+    assert plays[0]["whistle_sec"] == 28.0
+    assert plays[0]["end_sec"] == 31.0
+    # Play B crosses the 120s segment boundary intact (no split)
+    # Play C uses motion-calm fallback (no whistle)
+    assert plays[2]["whistle_detected"] is False
 
     # Cache hit skips extraction entirely!
     extract_calls.clear()
@@ -2729,10 +2731,12 @@ def test_local_stage1_config_synthetic_detection_cache_and_e2e(
     assert extract_calls == []
     assert len(plays_cached) == 3
 
-    # Also verify stitch_segment_curves aligns peak whistle properly across overlap
-    m_st, w_st, dur_st = stitch_segment_curves([(seg0, _m_slice(seg0.path), _w_slice(seg0.path)), (seg1, _m_slice(seg1.path), _w_slice(seg1.path))])
+    # Also verify stitch_segment_curves aligns 1s whistle ratio properly across overlap
+    m_st, w_st, dur_st = stitch_segment_curves(
+        [(seg0, _m_slice(seg0.path), _w_slice(seg0.path)), (seg1, _m_slice(seg1.path), _w_slice(seg1.path))]
+    )
     assert dur_st == 260.0
-    assert w_st[int(126.0 / AUDIO_WINDOW_SEC)] >= 17.0
+    assert w_st[126] >= 2.9
     assert len(detect_plays_from_curves(m_st, w_st, dur_st)) == 3
 
     # 3. End-to-end Stage 1 local -> Stage 2 Gemini flow (is_real_play=False dead ball + snap_in/whistle_out tightening)
