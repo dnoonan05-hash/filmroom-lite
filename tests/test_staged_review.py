@@ -398,3 +398,99 @@ def test_clear_all_game_plays_preserves_raw_video(tmp_path: Path):
         # Raw full-game MP4 and game record are preserved
         assert raw_mp4.is_file()
         assert db.get_game(g["id"]) is not None
+
+
+def test_cancel_buttons_wired_and_daily_quota_fails_fast(tmp_path: Path):
+    import pytest
+
+    from backend import gemini_analyzer as ga
+    from backend.pipeline_status import PipelineTracker
+
+    # 1) Frontend binds both Cancel buttons to cancelPipelineJob
+    app_js = (Path(__file__).resolve().parents[1] / "static" / "app.js").read_text(encoding="utf-8")
+    assert '$("btnGlobalPipelineCancel").addEventListener("click", cancelPipelineJob)' in app_js
+    assert '$("btnCardPipelineCancel").addEventListener("click", cancelPipelineJob)' in app_js
+
+    # 2) Daily quota 429 fails fast on attempt 1 with zero retries/sleeps
+    daily_err = RuntimeError(
+        "429 RESOURCE_EXHAUSTED. Quota exceeded for metric: generate_content_free_tier_requests, "
+        "limit: 20, model: gemini-3.8-flash, description: Generate content requests per day limit exceeded on Free Tier. "
+        "Please retry in 21h11m47s."
+    )
+    assert ga.is_daily_quota_exhausted_error(daily_err)
+    assert not ga.is_retryable_stage2_error(daily_err)
+    sleeps: list[float] = []
+    calls = 0
+
+    def fail_daily():
+        nonlocal calls
+        calls += 1
+        raise daily_err
+
+    with pytest.raises(ga.DailyQuotaExhaustedError):
+        ga.call_with_rate_limit_backoff(fail_daily, max_attempts=4, sleep_fn=sleeps.append)
+    assert calls == 1 and sleeps == []
+
+    # 3) Transient 429 aborts immediately when cancel_check flips True
+    transient_err = RuntimeError("429 RESOURCE_EXHAUSTED: per-minute rate limit, retry in 10s")
+    assert not ga.is_daily_quota_exhausted_error(transient_err)
+    assert ga.is_retryable_stage2_error(transient_err)
+    cancelled_flag = {"v": False}
+
+    def fail_then_cancel():
+        cancelled_flag["v"] = True
+        raise transient_err
+
+    with pytest.raises(ga._JobCancelledError):
+        ga.call_with_rate_limit_backoff(
+            fail_then_cancel,
+            max_attempts=4,
+            sleep_fn=sleeps.append,
+            cancel_check=lambda: cancelled_flag["v"],
+        )
+    assert sleeps == []
+
+    # 4) Staged review aborts remaining clips on daily quota exhaustion & preserves completed clips
+    db = Database(tmp_path / "dq.db")
+    settings, g, entries = _mk(db, tmp_path, n=3)
+    for p, _ in entries:
+        db.update_play(p["id"], {"review_stages": "2", "phase": "Offense"})
+    job = db.create_analysis_job(g["id"])
+    seen_clips: list[str] = []
+
+    def stub_daily(**kw):
+        stem = Path(kw["clip_path"]).stem
+        seen_clips.append(stem)
+        if stem == "c0":
+            return {"play_type": "Run", "result": "Gain", "direction": "Left", "yards_gained": 5, "confidence": 0.9}
+        raise daily_err
+
+    with pytest.raises(ga.DailyQuotaExhaustedError) as exc_info:
+        sr.run_staged_review(
+            db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[3],
+            model_name="models/gemini-3.8-flash", rpm_delay_sec=0, team_profile={}, game_context={},
+            stage_call_fn=stub_daily, sleep_fn=lambda _: None,
+        )
+    assert "1 remaining clip(s) skipped" in str(exc_info.value)
+    assert seen_clips == ["c0", "c1"]  # c2 was never attempted
+    assert db.get_play(entries[0][0]["id"])["play_type"] == "Run"
+    assert "Daily quota exhausted" in db.get_play(entries[1][0]["id"])["notes"]
+
+    # 5) Staged review aborts mid-retry when tracker.request_cancel() is called
+    tracker = PipelineTracker()
+    tracker.start(job_type="staged_review", title="CancelTest", game_id=g["id"])
+    retry_attempts = 0
+
+    def fail_transient_and_cancel(**kw):
+        nonlocal retry_attempts
+        retry_attempts += 1
+        tracker.request_cancel()
+        raise RuntimeError("503 UNAVAILABLE")
+
+    with pytest.raises(ga._JobCancelledError):
+        sr.run_staged_review(
+            db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries[1:], stages=[3],
+            model_name="models/gemini-3.8-flash", rpm_delay_sec=0, team_profile={}, game_context={},
+            tracker=tracker, stage_call_fn=fail_transient_and_cancel, sleep_fn=lambda _: None,
+        )
+    assert retry_attempts == 1

@@ -87,6 +87,10 @@ _DEAD_BALL_RE = re.compile(
 class _JobCancelledError(Exception):
     """Internal control-flow signal when user cancels an active pipeline job."""
 
+
+class DailyQuotaExhaustedError(RuntimeError):
+    """Raised when Gemini returns a 429 daily quota exhaustion that retrying cannot fix."""
+
 VALID_QUARTERS = {"1", "2", "3", "4", "OT"}
 VALID_PHASES = {"Offense", "Defense", "Special Teams", "Unknown"}
 VALID_HASHES = {"L", "M", "R"}
@@ -1408,8 +1412,31 @@ def is_rate_limit_error(exc: Exception) -> bool:
     return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "RATE LIMIT" in msg
 
 
+def is_daily_quota_exhausted_error(exc: Exception) -> bool:
+    """Return True when a 429 error indicates daily quota exhaustion rather than a transient RPM spike."""
+    if isinstance(exc, DailyQuotaExhaustedError):
+        return True
+    msg = str(exc)
+    upper = msg.upper()
+    if any(
+        tok in upper
+        for tok in (
+            "REQUESTS PER DAY",
+            "GENERATEREQUESTSPERDAY",
+            "PERDAY",
+            "DAILY QUOTA",
+        )
+    ):
+        return True
+    if is_rate_limit_error(exc) and re.search(r"retry\s+in\s+\d+\s*h", msg, re.IGNORECASE):
+        return True
+    return False
+
+
 def is_retryable_stage2_error(exc: Exception) -> bool:
     """Return True for transient Stage 2 errors (timeout, 429, 503, JSON parse errors)."""
+    if is_daily_quota_exhausted_error(exc):
+        return False
     if isinstance(exc, (TimeoutError, FuturesTimeoutError, httpx.TimeoutException, json.JSONDecodeError)):
         return True
     if is_rate_limit_error(exc):
@@ -1543,21 +1570,32 @@ def call_with_rate_limit_backoff(
     max_delay_sec: float = 45.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_retry: Callable[[int, int, float, Exception], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> Any:
-    """Execute fn() with brief exponential backoff when Gemini returns 429 rate-limit errors."""
+    """Execute fn() with brief exponential backoff when Gemini returns transient 429 rate-limit errors."""
     attempt = 0
     while True:
+        if cancel_check and cancel_check():
+            raise _JobCancelledError("Job cancelled by user.")
         attempt += 1
         try:
             return fn()
+        except _JobCancelledError:
+            raise
         except Exception as exc:
             if not is_rate_limit_error(exc):
                 raise
+            if is_daily_quota_exhausted_error(exc):
+                raise DailyQuotaExhaustedError(
+                    f"Gemini API daily quota exhausted (429): {exc}"
+                ) from exc
             if attempt >= max_attempts:
                 raise RuntimeError(
                     f"Gemini API rate-limited (429) after {max_attempts} attempts: {exc}. "
                     f"Tip: set GEMINI_MODEL={FALLBACK_GEMINI_MODEL} in .env to fall back to the higher-quota Flash-Lite model."
                 ) from exc
+            if cancel_check and cancel_check():
+                raise _JobCancelledError("Job cancelled by user.")
             hint = extract_retry_after_sec(exc)
             wait_sec = hint if hint is not None else min(max_delay_sec, base_delay_sec * (2 ** (attempt - 1)))
             if on_retry:

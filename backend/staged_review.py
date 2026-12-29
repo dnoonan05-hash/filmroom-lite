@@ -190,6 +190,7 @@ def call_stage_model(
     usage_out: dict[str, Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_retry: Callable[[int, int, float, Exception], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """One static generate_content call on a single clip with explicit video fps. Returns validated dict."""
     from google import genai
@@ -221,9 +222,12 @@ def call_stage_model(
                 ),
                 sleep_fn=sleep_fn,
                 on_retry=on_retry,
+                cancel_check=cancel_check,
             )
             uploaded.append(up["name"])
-            active = ga.wait_for_gemini_file_active(up["name"], api_key=api_key)
+            active = ga.wait_for_gemini_file_active(
+                up["name"], api_key=api_key, cancel_check=cancel_check
+            )
             uri = active.get("uri") or up.get("uri", "")
             logger.info("Staged review: uploaded %s in %.1fs", path.name, time.monotonic() - t_up)
             video_part = types.Part(
@@ -251,6 +255,7 @@ def call_stage_model(
             ),
             sleep_fn=sleep_fn,
             on_retry=on_retry,
+            cancel_check=cancel_check,
         )
         usage = ga.extract_usage_tokens(response)
         if usage_out is not None:
@@ -560,6 +565,11 @@ def run_staged_review(
     def cancelled() -> bool:
         return bool(tracker and hasattr(tracker, "is_cancelled") and tracker.is_cancelled())
 
+    def cancellable_sleep(secs: float) -> None:
+        ga._sleep_with_cancel(secs, sleep_fn, tracker=tracker)
+
+    call_fn_accepts_cancel = call_fn is call_stage_model
+
     for stage in stages:
         label = STAGE_LABELS[stage]
         # Re-read each play so earlier passes' results (dead balls, review_stages) gate this pass.
@@ -608,7 +618,12 @@ def run_staged_review(
                     res = None
                     last_exc: Exception | None = None
                     for attempt in range(1, STAGED_MAX_RETRIES + 2):
+                        if cancelled():
+                            raise ga._JobCancelledError("Job cancelled by user during staged review.")
                         try:
+                            call_kwargs = dict(kwargs)
+                            if call_fn_accepts_cancel:
+                                call_kwargs["cancel_check"] = cancelled
                             res = call_fn(
                                 api_key=settings.gemini_api_key,
                                 model_name=stage_model,
@@ -618,14 +633,16 @@ def run_staged_review(
                                 thinking_level=thinking,
                                 fps=fps,
                                 usage_out=usage,
-                                sleep_fn=sleep_fn,
-                                **kwargs,
+                                sleep_fn=cancellable_sleep if tracker is not None else sleep_fn,
+                                **call_kwargs,
                             )
                             break
                         except ga._JobCancelledError:
                             raise
                         except Exception as exc:  # noqa: BLE001
                             last_exc = exc
+                            if ga.is_daily_quota_exhausted_error(exc):
+                                raise ga.DailyQuotaExhaustedError(str(exc)) from exc
                             if attempt > STAGED_MAX_RETRIES or not ga.is_retryable_stage2_error(exc):
                                 break
                             backoff = min(30.0, 4.0 * 2 ** (attempt - 1))
@@ -684,6 +701,27 @@ def run_staged_review(
                 )
             except ga._JobCancelledError:
                 raise
+            except ga.DailyQuotaExhaustedError as exc:
+                failed.append(int(play["id"]))
+                remaining = len(work) - idx
+                err = f"[stage{stage}_error: Daily quota exhausted on {stage_model}]"
+                fresh = db.get_play(play["id"]) or play
+                db.update_play(
+                    play["id"],
+                    {"needs_review": 1, "notes": _append_note(str(fresh.get("notes") or ""), err),
+                     **({"stage2_status": "stage2_error"} if stage == 2 else {})},
+                )
+                stop_msg = (
+                    f"Pass {stage} ({label}) stopped early: daily Gemini API quota exhausted for {stage_model} "
+                    f"({remaining} remaining clip(s) skipped; completed clips saved). "
+                    f"Switch STAGED_MODEL_S{stage} in .env (e.g. models/gemini-3.5-flash) or wait for daily quota reset, "
+                    f"then re-run Pass {stage}."
+                )
+                logger.error("Staged pass %d aborted on play_id=%s: %s", stage, play["id"], stop_msg)
+                if tokens_summary_out is not None:
+                    tokens_summary_out["total_tokens"] = total_tokens
+                    tokens_summary_out["seen"] = tokens_seen
+                raise ga.DailyQuotaExhaustedError(stop_msg) from exc
             except Exception as exc:  # noqa: BLE001
                 failed.append(int(play["id"]))
                 err = f"[stage{stage}_error: {str(exc)[:100]}]"

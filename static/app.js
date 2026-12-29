@@ -2289,12 +2289,28 @@
   }
 
   async function cancelPipelineJob() {
+    if ($("btnGlobalPipelineCancel")) {
+      $("btnGlobalPipelineCancel").disabled = true;
+      $("btnGlobalPipelineCancel").textContent = "Stopping...";
+    }
+    if ($("btnCardPipelineCancel")) {
+      $("btnCardPipelineCancel").disabled = true;
+      $("btnCardPipelineCancel").textContent = "Stopping...";
+    }
     try {
       const p = await api("/api/pipeline/cancel", { method: "POST" });
       renderPipelineTracker(p);
       showToast("Cancellation requested — stopping active job cleanly...");
       startPipelinePolling();
     } catch (err) {
+      if ($("btnGlobalPipelineCancel")) {
+        $("btnGlobalPipelineCancel").disabled = false;
+        $("btnGlobalPipelineCancel").textContent = "Cancel / Stop Job";
+      }
+      if ($("btnCardPipelineCancel")) {
+        $("btnCardPipelineCancel").disabled = false;
+        $("btnCardPipelineCancel").textContent = "Cancel / Stop Job";
+      }
       showToast(err.message, true);
     }
   }
@@ -3877,6 +3893,8 @@
       state.pipelineExpanded = !state.pipelineExpanded;
       if (state.pipeline) renderPipelineTracker(state.pipeline);
     });
+    $("btnGlobalPipelineCancel").addEventListener("click", cancelPipelineJob);
+    $("btnCardPipelineCancel").addEventListener("click", cancelPipelineJob);
     $("btnGlobalPipelineDismiss").addEventListener("click", dismissPipelineStatus);
     $("btnCardPipelineDismiss").addEventListener("click", dismissPipelineStatus);
     $("btnGlobalPipelineRetry").addEventListener("click", retryPipelineJob);
