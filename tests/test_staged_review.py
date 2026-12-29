@@ -216,9 +216,11 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
     v_prompt = sr.build_verify_prompt({}, {}, 20.0)
     assert "SPECIAL TEAMS FIRST" in v_prompt and "kickoff line" in v_prompt.lower()
     assert "pre-snap penalty" in v_prompt.lower()
+    assert "10-15 yards deep" in v_prompt
     t_prompt = sr.build_tag_prompt({}, {}, "Defense")
-    assert "Kickoff" in t_prompt and "NEVER tag a kickoff or punt return as Run" in t_prompt
-    assert "WR Screen" in t_prompt and "QB ARM & WR SCREEN CHECK BEFORE OL BLOCKING" in t_prompt
+    assert "Kickoff" in t_prompt and "NEVER tag a kickoff or punt return as `Run`" in t_prompt
+    assert "WR SCREEN vs. SWEEP" in t_prompt and "starts WIDE near the numbers or sideline" in t_prompt
+    assert "do NOT confuse a punt with a QB scramble/throwaway" in t_prompt
     assert "Unit on the ball (offense):" not in t_prompt
 
     # Pass 3 tagging Kickoff syncs phase to Special Teams even if Pass 2 mislabelled Defense
@@ -227,6 +229,17 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
         {"play_type": "Kickoff", "result": "Gain", "direction": "Middle", "yards_gained": 25, "confidence": 0.9},
     )
     assert tagged["play_type"] == "Kickoff" and tagged["phase"] == "Special Teams"
+
+    # Force re-run of Pass 3 replaces stale Pass 3 note while preserving Stage 1 bracket prefix
+    rerun_tagged = sr.apply_tag_result(
+        {
+            "phase": "Offense",
+            "review_stages": "2,3",
+            "notes": "[LOCAL Stage 1: motion 2.89->5.10] Pass completed downfield to the right.",
+        },
+        {"play_type": "Pass", "result": "Incomplete", "direction": "Right", "yards_gained": 0, "notes": "Deep pass incomplete right", "confidence": 0.95},
+    )
+    assert rerun_tagged["notes"] == "[LOCAL Stage 1: motion 2.89->5.10] Deep pass incomplete right"
 
     # Pass 2 bound tightening applies STAGE2_START_LEAD_BUFFER_SEC (1.0s earlier, clamped at orig_start)
     # and strips stale Long clip (>22s) note once tightened to <= 22s.

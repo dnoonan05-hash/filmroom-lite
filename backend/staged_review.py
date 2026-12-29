@@ -31,7 +31,7 @@ if not logger.handlers:
     logger.addHandler(_handler)
 logger.setLevel(logging.INFO)
 
-STAGED_GENERATE_TIMEOUT_SEC = 120.0
+STAGED_GENERATE_TIMEOUT_SEC = 180.0
 STAGED_MAX_RETRIES = 2
 STAGED_MAX_OUTPUT_TOKENS = 4096
 STAGE4_WINDOW_SEC = 8.0
@@ -102,7 +102,8 @@ def build_verify_prompt(
         "2. jersey_check (max 12 words) then phase:\n"
         "   - Check SPECIAL TEAMS FIRST: if players are spread across the full width of the field in a kickoff line "
         "running downfield toward deep returners (NO scrimmage line / NO OL set, often with a fast wide camera pan "
-        "across 30+ yards following a kick), OR a punter/kicker kicks the ball (kickoff, punt, FG, PAT), set phase=\"Special Teams\".\n"
+        "across 30+ yards following a kick), OR a punter lined up ~10-15 yards deep behind the center receives a long "
+        "snap and kicks the ball high downfield with their foot (punt), OR a FG/PAT kick happens, set phase=\"Special Teams\".\n"
         f"   - Otherwise (scrimmage play with OL/center/QB on the ball): which jersey color is over the ball at the snap? "
         f"{ours} on the ball -> \"Offense\"; {theirs} on the ball -> \"Defense\". "
         "If the colors cannot be told apart, phase=\"Unknown\" (never default to Offense).\n"
@@ -119,17 +120,20 @@ def build_tag_prompt(team_profile: dict[str, Any] | None, game_context: dict[str
     return (
         "You tag ONE already-verified live football play clip (wide-angle footage, shown at high frame rate).\n"
         f"Prior unit guess (may be wrong on kicks): {phase or 'Unknown'}. {team} = {ours}; {opp} = {theirs}.\n\n"
-        "Work through this visual check in order and write it in `visual_check` (max 20 words):\n"
+        "Work through this visual check in order and write it in `visual_check` (max 25 words):\n"
         "1. SPECIAL TEAMS CHECK FIRST (override the prior unit guess if this is a kick): players spread across the full "
         "width of the field running 20+ yards downfield in coverage lanes toward a deep returner (NO compact 5-man OL / "
-        "no line of scrimmage, often with a fast wide camera pan following a deep kick) = Kickoff; long snap to a punter "
-        "kicking downfield = Punt; FG/PAT kick = PAT or Special Teams. NEVER tag a kickoff or punt return as Run!\n"
-        "2. QB ARM & WR SCREEN CHECK BEFORE OL BLOCKING: watch the QB right after the snap! If the QB throws the ball "
-        "forward or laterally/outside to a wide receiver near or behind the line of scrimmage (WR Screen / Bubble Screen / "
-        "Now Screen) who catches it and runs upfield — even if the OL blocks forward or releases like a run — tag `Screen` "
-        "(NOT `Run`). If the QB drops back/rolls out and throws downfield = `Pass`. Mesh then throw = `RPO`.\n"
-        "3. RUN CHECK: handoff, pitch/toss to RB in the backfield, or QB keeper with OL firing forward / down-blocking / "
-        "pulling and NO pass thrown = `Run`.\n"
+        "no line of scrimmage, often with a fast wide camera pan following a deep kick) = `Kickoff`; player lined up "
+        "~10-15 yards deep behind the center receiving a long snap, taking 2-3 steps and kicking the ball high downfield "
+        "with their foot = `Punt` (do NOT confuse a punt with a QB scramble/throwaway!); FG/PAT kick = `PAT` or "
+        "`Special Teams`. NEVER tag a kickoff or punt return as `Run`!\n"
+        "2. WR SCREEN vs. SWEEP & PASS CHECK BEFORE OL BLOCKING: look at WHERE the ball carrier starts! "
+        "If the ball carrier starts WIDE near the numbers or sideline (10-20 yards laterally away from the QB) and "
+        "suddenly catches the ball out wide and runs upfield — with NO running back taking a handoff next to the QB in "
+        "the backfield — tag `Screen` (NEVER `Run` or sweep, even if the ball in flight is small/blurry and the OL "
+        "blocks forward or releases!). If the QB drops back/rolls out and throws downfield = `Pass`. Mesh then throw = `RPO`.\n"
+        "3. RUN CHECK: ONLY tag `Run` if a running back starts in the backfield next to the QB and takes a handoff/toss "
+        "(or QB keeps the ball) with NO pass thrown out to a wide receiver.\n"
         "NEVER default to Run when the ball or the action is unclear: use play_type=\"Unknown\".\n\n"
         "Then output:\n"
         "- play_type: Run | Pass | RPO | Screen | Kickoff | Punt | PAT | Special Teams | Unknown\n"
@@ -356,7 +360,17 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
         "stage2_status": "done",
     }
     note = str(res.get("notes") or "").strip()[:120]
-    fields["notes"] = _append_note(_strip_errors(str(play.get("notes") or "")), note)
+    existing_notes = _strip_errors(str(play.get("notes") or ""))
+    if _has(play, 3):
+        # On Force re-run, keep Stage 1 / system bracket tags and long-clip notice, replacing the stale Pass 3 text.
+        prefixes = re.findall(r"\[[^\]]+\]", existing_notes)
+        long_match = _LONG_CLIP_NOTE_RE.search(existing_notes)
+        if long_match:
+            prefixes.append(long_match.group(0).strip(" |"))
+        base_notes = " ".join(p.strip() for p in prefixes if p.strip())
+        fields["notes"] = _append_note(base_notes, note)
+    else:
+        fields["notes"] = _append_note(existing_notes, note)
     if play_type in SPECIAL_TEAMS_PLAY_TYPES:
         fields["phase"] = "Special Teams"
     if play_type == "Unknown" or (
@@ -645,8 +659,16 @@ def run_staged_review(
                                 play["id"],
                                 slice_exc,
                             )
-                logger.info("Staged pass %d saved play_id=%s: %s", stage, play["id"],
-                            {k: v for k, v in fields.items() if k != "review_stages"})
+                check_key = {2: "jersey_check", 3: "visual_check", 4: "evidence"}[stage]
+                check_val = str(res.get(check_key) or "").strip()
+                check_log = f" [{check_key}={check_val!r}]" if check_val else ""
+                logger.info(
+                    "Staged pass %d saved play_id=%s%s: %s",
+                    stage,
+                    play["id"],
+                    check_log,
+                    {k: v for k, v in fields.items() if k != "review_stages"},
+                )
             except ga._JobCancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
