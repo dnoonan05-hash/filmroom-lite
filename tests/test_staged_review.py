@@ -218,9 +218,12 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
     assert "pre-snap penalty" in v_prompt.lower()
     assert "7-15 yds" in v_prompt
     t_prompt = sr.build_tag_prompt({}, {}, "Defense")
-    assert "Kickoff" in t_prompt and "NEVER tag a kickoff or punt return as `Run`" in t_prompt
-    assert "WR SCREEN vs. SWEEP" in t_prompt and "starts WIDE near the numbers or sideline" in t_prompt
-    assert "rugby/rollout punter" in t_prompt and "swings their LEG up" in t_prompt
+    assert "Kickoff" in t_prompt and "NEVER tag a kick return as `Run`" in t_prompt
+    assert "WHO HAS THE BALL" in t_prompt and "MULTIPLE DEFENDERS converge" in t_prompt
+    assert "Decoy motion vs. Jet Sweep" in t_prompt
+    assert "started WIDE near the numbers/sideline" in t_prompt
+    assert "rugby/rollout punter" in t_prompt and "Leg swinging up to kick" in t_prompt
+    assert "RELATIVE TO OFFENSE" in t_prompt
     assert "Unit on the ball (offense):" not in t_prompt
 
     # Pass 3 tagging Kickoff syncs phase to Special Teams even if Pass 2 mislabelled Defense
