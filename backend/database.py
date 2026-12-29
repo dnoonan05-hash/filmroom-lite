@@ -169,6 +169,7 @@ PLAY_MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("concept_source", "TEXT NOT NULL DEFAULT 'generic'"),
     ("needs_review", "INTEGER NOT NULL DEFAULT 0"),
     ("stage2_status", "TEXT NOT NULL DEFAULT ''"),
+    ("review_stages", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 PLAY_EDITABLE_FIELDS = {
@@ -206,6 +207,7 @@ PLAY_EDITABLE_FIELDS = {
     "clip_path",
     "needs_review",
     "stage2_status",
+    "review_stages",
 }
 
 
@@ -542,6 +544,10 @@ class Database:
                     OR TRIM(COALESCE(play_type, '')) = ''
                     OR notes LIKE '%[stage2_error%'
                     OR notes LIKE '%[Stage 2 AI incomplete%'
+                    OR (
+                      review_stages LIKE '%2%' AND review_stages NOT LIKE '%3%'
+                      AND LOWER(COALESCE(stage2_status, '')) != 'dead_ball'
+                    )
                   )
                 ORDER BY play_number ASC, start_sec ASC, id ASC
                 """,
@@ -564,6 +570,8 @@ class Database:
                 updates[k] = int(v) if v not in (None, "") else None
             elif k in ("dd_locked", "is_two_pt", "needs_review"):
                 updates[k] = 1 if v else 0
+            elif k == "review_stages":
+                updates[k] = str(v or "").strip()
             elif k in ("ai_dd_confidence", "penalty_effect", "score_flag", "stage2_status"):
                 updates[k] = str(v or "").strip().lower()
             elif k in ("formation_source", "concept_source"):

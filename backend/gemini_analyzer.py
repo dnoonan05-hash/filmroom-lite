@@ -3490,6 +3490,31 @@ def _run_stage2_analysis_entries(
     """Run Stage 2 analysis across sliced play clips with hard timeouts, retry/backoff, dead-ball & error flagging."""
     import inspect
 
+    if (
+        getattr(settings, "staged_review", False)
+        and not use_single_clip_override
+        and active_stage2_batch_fn is analyze_clip_batch_with_gemini
+    ):
+        from backend import staged_review as _sr
+
+        failed_ids = _sr.run_staged_review(
+            db=db,
+            settings=settings,
+            game_id=game_id,
+            job_id=job_id,
+            entries=sliced_entries,
+            stages=_sr.parse_stages(settings.staged_auto_stages),
+            model_name=ana_model,
+            rpm_delay_sec=rpm_delay_sec,
+            team_profile=team_profile,
+            game_context=game_context,
+            tracker=tracker,
+            manage_tracker_lifecycle=manage_tracker_lifecycle,
+            sleep_fn=sleep_fn,
+            tokens_summary_out=tokens_summary_out,
+        )
+        return failed_ids
+
     mode = normalize_video_processing_mode(video_processing_mode)
     effective_batch_timeout_sec = (
         float(batch_timeout_sec)

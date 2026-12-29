@@ -21,6 +21,14 @@ DEFAULT_AGENTIC_STAGE2_BATCH_SIZE = 1
 DEFAULT_VIDEO_PROCESSING_MODE = "static"
 VALID_VIDEO_PROCESSING_MODES = {"static", "agentic", "auto"}
 DEFAULT_MAX_TRIAL_SECONDS = 0
+DEFAULT_STAGED_REVIEW = True
+DEFAULT_STAGED_AUTO_STAGES = "2,3"
+DEFAULT_STAGED_FPS_S2 = 2
+DEFAULT_STAGED_FPS_S3 = 6
+DEFAULT_STAGED_FPS_S4 = 4
+DEFAULT_STAGED_THINKING_S2 = "low"
+DEFAULT_STAGED_THINKING_S3 = "high"
+DEFAULT_STAGED_THINKING_S4 = "medium"
 DEFAULT_STAGE1_DETECTOR = "gemini"
 VALID_STAGE1_DETECTORS = {"gemini", "local"}
 DEFAULT_LOCAL_STAGE1_WORKERS = 4
@@ -67,6 +75,14 @@ class Settings:
     stage1_detector: str = DEFAULT_STAGE1_DETECTOR
     local_stage1_workers: int = DEFAULT_LOCAL_STAGE1_WORKERS
     local_stage1_hwaccel: str = DEFAULT_LOCAL_STAGE1_HWACCEL
+    staged_review: bool = DEFAULT_STAGED_REVIEW
+    staged_auto_stages: str = DEFAULT_STAGED_AUTO_STAGES
+    staged_fps_s2: int = DEFAULT_STAGED_FPS_S2
+    staged_fps_s3: int = DEFAULT_STAGED_FPS_S3
+    staged_fps_s4: int = DEFAULT_STAGED_FPS_S4
+    staged_thinking_s2: str = DEFAULT_STAGED_THINKING_S2
+    staged_thinking_s3: str = DEFAULT_STAGED_THINKING_S3
+    staged_thinking_s4: str = DEFAULT_STAGED_THINKING_S4
 
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.videos_dir, self.clips_dir, self.proxies_dir, self.playbooks_dir):
@@ -193,6 +209,22 @@ def get_settings() -> Settings:
     if local_hw not in VALID_LOCAL_STAGE1_HWACCELS:
         local_hw = DEFAULT_LOCAL_STAGE1_HWACCEL
 
+    def _env_int(name: str, default: int, lo: int = 1, hi: int = 24) -> int:
+        try:
+            return max(lo, min(hi, int(os.getenv(name, str(default)))))
+        except ValueError:
+            return default
+
+    def _env_think(name: str, default: str) -> str:
+        v = os.getenv(name, default).strip().lower()
+        return v if v in {"minimal", "low", "medium", "high"} else default
+
+    staged_on = os.getenv("STAGED_REVIEW", "true").strip().lower() not in {"0", "false", "no", "off"}
+    auto_raw = os.getenv("STAGED_AUTO_STAGES", DEFAULT_STAGED_AUTO_STAGES)
+    auto_stages = ",".join(
+        sorted({t.strip() for t in auto_raw.split(",") if t.strip() in {"2", "3", "4"}})
+    ) or DEFAULT_STAGED_AUTO_STAGES
+
     s = Settings(
         project_root=PROJECT_ROOT,
         data_dir=data_dir,
@@ -220,6 +252,14 @@ def get_settings() -> Settings:
         stage1_detector=stage1_det,
         local_stage1_workers=local_workers,
         local_stage1_hwaccel=local_hw,
+        staged_review=staged_on,
+        staged_auto_stages=auto_stages,
+        staged_fps_s2=_env_int("STAGED_FPS_S2", DEFAULT_STAGED_FPS_S2),
+        staged_fps_s3=_env_int("STAGED_FPS_S3", DEFAULT_STAGED_FPS_S3),
+        staged_fps_s4=_env_int("STAGED_FPS_S4", DEFAULT_STAGED_FPS_S4),
+        staged_thinking_s2=_env_think("STAGED_THINKING_S2", DEFAULT_STAGED_THINKING_S2),
+        staged_thinking_s3=_env_think("STAGED_THINKING_S3", DEFAULT_STAGED_THINKING_S3),
+        staged_thinking_s4=_env_think("STAGED_THINKING_S4", DEFAULT_STAGED_THINKING_S4),
         proxy_segment_seconds=int(os.getenv("PROXY_SEGMENT_SECONDS", "120")),
         proxy_overlap_seconds=int(os.getenv("PROXY_OVERLAP_SECONDS", "15")),
         proxy_height=int(os.getenv("PROXY_HEIGHT", "720")),

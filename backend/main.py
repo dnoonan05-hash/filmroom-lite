@@ -1285,6 +1285,44 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
 
     # ---------- Stats (Single Game / All Season / By Opponent) & Exports ----------
 
+    @app.post("/api/games/{game_id}/review-stage/{stage}")
+    def run_review_stage(
+        game_id: int,
+        stage: int,
+        background_tasks: BackgroundTasks,
+        force: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        """Run ONE staged AI pass: 2=verify (real play + offense/defense), 3=run/pass + result, 4=down & distance."""
+        from backend.staged_review import STAGE_LABELS, eligible_for_stage, run_staged_review_job
+
+        if stage not in STAGE_LABELS:
+            raise HTTPException(status_code=400, detail="stage must be 2, 3, or 4")
+        game = db.get_game(game_id)
+        if not game:
+            raise HTTPException(status_code=404, detail="Game not found")
+        if not cfg.gemini_api_key:
+            raise HTTPException(status_code=400, detail="GEMINI_API_KEY is not set in .env.")
+        eligible = [p for p in db.list_plays(game_id) if eligible_for_stage(p, stage, force)]
+        if not eligible:
+            hint = "Run Pass 2 first." if stage > 2 else "Use force to re-run."
+            raise HTTPException(status_code=400, detail=f"No clips eligible for Pass {stage}. {hint}")
+        queue_msg = f"Queued Pass {stage} ({STAGE_LABELS[stage]}) for {len(eligible)} clip(s)..."
+        job = db.create_analysis_job(game_id, message=queue_msg)
+        tracker.start(
+            job_type="resume_stage2",
+            title=f"{game['title']} (Pass {stage}: {STAGE_LABELS[stage]})",
+            game_id=game_id,
+            stage="analyzing",
+            message=queue_msg,
+            enabled_pills=["analyze", "cleanup"],
+            retry_payload={"action": "review_stage", "game_id": game_id, "stage": stage, "force": force},
+        )
+        background_tasks.add_task(
+            run_staged_review_job, db, cfg, game_id, job["id"], [stage],
+            force=force, tracker=tracker, manage_tracker_lifecycle=True,
+        )
+        return {**job, "eligible_count": len(eligible), "pipeline": tracker.snapshot()}
+
     @app.get("/api/games/{game_id}/stats")
     def get_game_stats(
         game_id: int,

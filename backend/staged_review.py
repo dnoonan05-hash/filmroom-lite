@@ -1,0 +1,593 @@
+"""Staged AI clip review: narrow single-question passes on each Stage 1 candidate clip.
+
+Pass 2 (verify)  : is this a real play? who has the ball (Offense/Defense/Special Teams)? snap/whistle times.
+Pass 3 (tag)     : Run/Pass/RPO/Screen/Special Teams + result/direction/yards (high-fps, visual-proof prompt).
+Pass 4 (D&D)     : down & distance from sideline markers (optional, opt-in per game).
+
+Every pass is ONE static `generate_content` call per clip with an explicit `video_metadata.fps`
+(Gemini defaults to ~1 FPS, which is far too sparse for wide-angle Veo footage).
+Files API upload/polling happens OUTSIDE the generation hard-timeout so it never eats inference time.
+Gemini 3.x rules: no temperature/top_p/top_k/candidate_count (see build_gemini_generation_config).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
+
+STAGED_GENERATE_TIMEOUT_SEC = 120.0
+STAGED_MAX_RETRIES = 2
+STAGED_MAX_OUTPUT_TOKENS = 4096
+STAGE4_WINDOW_SEC = 8.0
+STAGE_LABELS = {2: "Verify", 3: "Tag", 4: "Down & Distance"}
+
+
+# ---------------------------------------------------------------- schemas
+
+
+class VerifySchema(BaseModel):
+    jersey_check: str = ""
+    is_real_play: bool
+    phase: str
+    snap_in_sec: Optional[float] = None
+    whistle_out_sec: Optional[float] = None
+    confidence: float = 0.5
+    notes: str = ""
+
+
+class TagSchema(BaseModel):
+    visual_check: str = ""
+    play_type: str
+    result: str
+    direction: str = "Middle"
+    yards_gained: int = 0
+    jersey_number: str = ""
+    confidence: float = 0.5
+    notes: str = ""
+
+
+class DownDistanceSchema(BaseModel):
+    evidence: str = ""
+    down: Optional[int] = None
+    distance: Optional[int] = None
+    confidence: str = "none"
+
+
+# ---------------------------------------------------------------- prompts
+
+
+def _colors(team_profile: dict[str, Any] | None, game_context: dict[str, Any] | None) -> tuple[str, str, str, str]:
+    profile = team_profile or {}
+    g = game_context or {}
+    team = str(profile.get("team_name") or "").strip() or "Our team"
+    opp = str(g.get("opponent") or "").strip() or "Opponent"
+    home = str(profile.get("home_jersey_color") or "").strip()
+    away = str(profile.get("away_jersey_color") or "").strip()
+    ours = (away if str(g.get("home_away") or "Home").lower() == "away" else home) or home or away
+    theirs = str(g.get("opponent_jersey_color") or "").strip()
+    return team, ours or "not configured", opp, theirs or "not configured (opposite of ours)"
+
+
+def build_verify_prompt(
+    team_profile: dict[str, Any] | None, game_context: dict[str, Any] | None, clip_sec: float
+) -> str:
+    team, ours, opp, theirs = _colors(team_profile, game_context)
+    return (
+        "You verify ONE short American football clip cut by an automatic motion/whistle detector. "
+        "It may be a FALSE POSITIVE (huddle break, walk-up, timeout, warmup, ref spotting the ball, camera pan, sideline movement).\n"
+        f"Clip length: {clip_sec:.1f}s. Wide-angle footage; ignore tiny details, judge team alignment and movement.\n"
+        f"Jersey colors: {team} (US) = {ours}; {opp} (OPPONENT) = {theirs}.\n\n"
+        "Answer ONLY these questions:\n"
+        "1. is_real_play: true ONLY if both units line up and a live snap, kickoff, punt, field goal or PAT actually happens "
+        "in this clip. Otherwise false.\n"
+        f"2. jersey_check (max 12 words) then phase: which jersey color is lined up over the ball / center / QB at the snap? "
+        f"{ours} on the ball -> \"Offense\"; {theirs} on the ball -> \"Defense\"; kick/punt/FG/PAT -> \"Special Teams\". "
+        "If the colors cannot be told apart, phase=\"Unknown\" (never default to Offense).\n"
+        "3. snap_in_sec and whistle_out_sec: seconds from the START of this clip (snap/kick moment minus ~1.5s lead, "
+        "whistle/tackle plus ~1.5s). Use null if not a real play or unsure.\n"
+        "4. confidence 0-1 and notes (max 8 words).\n"
+        "Do not invent plays. If unsure whether a snap occurred, say is_real_play=false with low confidence.\n"
+        "Return compact JSON only."
+    )
+
+
+def build_tag_prompt(team_profile: dict[str, Any] | None, game_context: dict[str, Any] | None, phase: str) -> str:
+    team, ours, opp, theirs = _colors(team_profile, game_context)
+    return (
+        "You tag ONE already-verified live football play clip (wide-angle footage, shown at high frame rate).\n"
+        f"Unit on the ball (offense): {phase or 'Unknown'}. {team} = {ours}; {opp} = {theirs}.\n\n"
+        "Work through this visual check FIRST and write it in `visual_check` (max 20 words):\n"
+        "- Offensive line first step: firing forward / down-blocking / pulling = Run; vertical pass-set / retreating = Pass.\n"
+        "- QB/ball carrier: handoff, mesh, keeper = Run; dropback, rollout, throw, receivers running routes = Pass; "
+        "mesh then throw = RPO; ball thrown to a receiver behind the line with OL releasing = Screen; "
+        "punt/kickoff/FG/PAT = Special Teams.\n"
+        "NEVER default to Run when the ball or the action is unclear: use play_type=\"Unknown\".\n\n"
+        "Then output:\n"
+        "- play_type: Run | Pass | RPO | Screen | Special Teams | Unknown\n"
+        "- result: Gain | Loss | Complete | Incomplete | TD | Sack | INT | Fumble | Penalty "
+        "(runs: Gain/Loss; passes: Complete/Incomplete/Sack/INT; use TD/Fumble/Penalty only if clearly seen)\n"
+        "- direction: Left | Middle | Right (relative to offense), yards_gained (integer, estimate from the yard lines; 0 if unsure)\n"
+        "- jersey_number: ball carrier / target number ONLY if legible, else \"\"\n"
+        "- confidence 0-1, notes max 8 words.\n"
+        "Do not name specific plays (e.g. \"44 Power\"). Return compact JSON only."
+    )
+
+
+def build_dd_prompt() -> str:
+    return (
+        "Read the DOWN and DISTANCE from the sideline markers in this pre-snap football footage.\n"
+        "Look at the near sideline for the down box (flip-card showing 1, 2, 3 or 4), the orange chain sticks / "
+        "first-down marker, and any scoreboard or referee signal that is legible.\n"
+        "Put what you actually see in `evidence` (max 15 words).\n"
+        "ONLY output `down` (1-4) and `distance` (yards to go) when a marker is clearly legible. "
+        "NEVER guess: if cropped out, too far away or obscured, set down=null, distance=null, confidence=\"none\". "
+        "Kickoffs, PATs and 2-point tries have no down.\n"
+        "confidence: high | medium | low | none. Return compact JSON only."
+    )
+
+
+# ---------------------------------------------------------------- model call
+
+
+def call_stage_model(
+    *,
+    api_key: str,
+    model_name: str,
+    clip_path: Path,
+    prompt: str,
+    schema: type[BaseModel],
+    thinking_level: str,
+    fps: float,
+    start_offset_sec: float | None = None,
+    end_offset_sec: float | None = None,
+    timeout_sec: float = STAGED_GENERATE_TIMEOUT_SEC,
+    usage_out: dict[str, Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    on_retry: Callable[[int, int, float, Exception], None] | None = None,
+) -> dict[str, Any]:
+    """One static generate_content call on a single clip with explicit video fps. Returns validated dict."""
+    from google import genai
+    from google.genai import types
+
+    from backend import gemini_analyzer as ga
+
+    path = Path(clip_path)
+    uploaded: list[str] = []
+    try:
+        vm_kwargs: dict[str, Any] = {"fps": float(fps)}
+        if start_offset_sec is not None:
+            vm_kwargs["start_offset"] = f"{max(0.0, float(start_offset_sec)):.2f}s"
+        if end_offset_sec is not None:
+            vm_kwargs["end_offset"] = f"{max(0.0, float(end_offset_sec)):.2f}s"
+        meta = types.VideoMetadata(**vm_kwargs)
+
+        if path.stat().st_size <= ga.INLINE_CLIP_MAX_BYTES:
+            video_part = types.Part(
+                inline_data=types.Blob(data=path.read_bytes(), mime_type="video/mp4"),
+                video_metadata=meta,
+            )
+        else:
+            # Upload + ACTIVE polling happen here, outside the generation timeout.
+            t_up = time.monotonic()
+            up = ga.call_with_rate_limit_backoff(
+                lambda: ga.resumable_upload_to_gemini_files(
+                    path, api_key=api_key, display_name=path.name, mime_type="video/mp4"
+                ),
+                sleep_fn=sleep_fn,
+                on_retry=on_retry,
+            )
+            uploaded.append(up["name"])
+            active = ga.wait_for_gemini_file_active(up["name"], api_key=api_key)
+            uri = active.get("uri") or up.get("uri", "")
+            logger.info("Staged review: uploaded %s in %.1fs", path.name, time.monotonic() - t_up)
+            video_part = types.Part(
+                file_data=types.FileData(file_uri=uri, mime_type="video/mp4"),
+                video_metadata=meta,
+            )
+
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=int(timeout_sec * 1000)),
+        )
+        config = ga.build_gemini_generation_config(
+            thinking_level=thinking_level,
+            response_schema=schema,
+            max_output_tokens=STAGED_MAX_OUTPUT_TOKENS,
+        )
+        t0 = time.monotonic()
+        response = ga.call_with_rate_limit_backoff(
+            lambda: ga._run_with_hard_timeout(
+                lambda: client.models.generate_content(
+                    model=model_name, contents=[video_part, prompt], config=config
+                ),
+                timeout_sec=timeout_sec + 15.0,
+                label=f"staged review {schema.__name__}",
+            ),
+            sleep_fn=sleep_fn,
+            on_retry=on_retry,
+        )
+        usage = ga.extract_usage_tokens(response)
+        if usage_out is not None:
+            usage_out.update(usage)
+        logger.info(
+            "Staged review %s %s done in %.1fs (fps=%s, thinking=%s, %s)",
+            schema.__name__,
+            path.name,
+            time.monotonic() - t0,
+            fps,
+            thinking_level,
+            ga.format_token_usage_log(usage),
+        )
+        text = ga.strip_markdown_fences(response.text or "")
+        return schema.model_validate(json.loads(text)).model_dump()
+    finally:
+        for name in uploaded:
+            try:
+                ga.delete_gemini_file(name, api_key=api_key)
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------- DB writers (pure, testable)
+
+
+def _add_stage(existing: str, stage: int) -> str:
+    have = {t for t in str(existing or "").split(",") if t.strip()}
+    have.add(str(stage))
+    return ",".join(sorted(have))
+
+
+_STAGE_ERR_RE = re.compile(r"\s*\[stage\d_error:[^\]]*\]")
+
+
+def _strip_errors(notes: str) -> str:
+    return _STAGE_ERR_RE.sub("", notes or "").strip()
+
+
+def _append_note(existing: str, note: str) -> str:
+    existing = (existing or "").strip()
+    note = note.strip()
+    if not note or note in existing:
+        return existing
+    return f"{existing} {note}".strip()
+
+
+def _clamp_conf(val: Any, default: float = 0.5) -> float:
+    try:
+        return max(0.0, min(1.0, round(float(val), 2)))
+    except (TypeError, ValueError):
+        return default
+
+
+def apply_verify_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any]:
+    """Map a verify-pass result onto DB fields (dead-ball, unit/phase, tightened bounds)."""
+    from backend import gemini_analyzer as ga
+
+    fields: dict[str, Any] = {"review_stages": _add_stage(play.get("review_stages", ""), 2)}
+    conf = _clamp_conf(res.get("confidence"))
+    notes = _strip_errors(str(play.get("notes") or ""))
+    if not res.get("is_real_play"):
+        fields["stage2_status"] = "dead_ball"
+        fields["needs_review"] = 1
+        fields["ai_confidence"] = min(conf, 0.25)
+        fields["notes"] = _append_note(notes, "[DEAD BALL] DEAD BALL no snap")
+        return fields
+
+    phase = ga._pick_valid(res.get("phase"), ga.VALID_PHASES, "Unknown")
+    fields["notes"] = notes
+    fields["phase"] = phase
+    fields["ai_confidence"] = conf
+    if phase == "Unknown":
+        fields["needs_review"] = 1
+    tightened = ga._tighten_bounds_from_stage2(play["start_sec"], play["end_sec"], res)
+    if tightened:
+        fields["start_sec"], fields["end_sec"] = tightened
+    return fields
+
+
+def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any]:
+    from backend import gemini_analyzer as ga
+
+    play_type = ga._pick_valid(res.get("play_type"), ga.VALID_PLAY_TYPES, "Unknown")
+    try:
+        yards = int(res.get("yards_gained") or 0)
+    except (TypeError, ValueError):
+        yards = 0
+    fields: dict[str, Any] = {
+        "play_type": play_type,
+        "result": ga._pick_valid(res.get("result"), ga.VALID_RESULTS, "Gain"),
+        "direction": ga._pick_valid(res.get("direction"), ga.VALID_DIRECTIONS, "Middle"),
+        "yards_gained": yards,
+        "jersey_number": str(res.get("jersey_number") or "").replace("#", "").strip()[:8],
+        "ai_confidence": _clamp_conf(res.get("confidence")),
+        "review_stages": _add_stage(play.get("review_stages", ""), 3),
+        "stage2_status": "done",
+    }
+    note = str(res.get("notes") or "").strip()[:120]
+    fields["notes"] = _append_note(_strip_errors(str(play.get("notes") or "")), note)
+    if play_type == "Unknown" or str(play.get("phase") or "").strip().lower() == "unknown":
+        fields["needs_review"] = 1
+    return fields
+
+
+def apply_dd_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any]:
+    from backend import gemini_analyzer as ga
+
+    fields: dict[str, Any] = {
+        "review_stages": _add_stage(play.get("review_stages", ""), 4),
+        "notes": _strip_errors(str(play.get("notes") or "")),
+    }
+    conf = ga._pick_valid(res.get("confidence"), ga.VALID_DD_CONFIDENCE, "none")
+    down = ga._parse_optional_down(res.get("down"))
+    dist = ga._parse_optional_distance(res.get("distance"))
+    if conf == "none" or down is None or dist is None:
+        fields.update({"ai_dd_confidence": "none"})
+        return fields
+    fields.update({"ai_down": down, "ai_distance": dist, "ai_dd_confidence": conf})
+    if not play.get("dd_locked"):
+        fields.update({"down": down, "distance": dist})
+    return fields
+
+
+# ---------------------------------------------------------------- runner
+
+
+def parse_stages(raw: str | list[int] | tuple[int, ...]) -> list[int]:
+    if isinstance(raw, str):
+        vals = [t.strip() for t in raw.split(",")]
+    else:
+        vals = [str(t) for t in raw]
+    return sorted({int(v) for v in vals if v in {"2", "3", "4"}})
+
+
+def _has(play: dict[str, Any], stage: int) -> bool:
+    return str(stage) in {t.strip() for t in str(play.get("review_stages") or "").split(",")}
+
+
+def eligible_for_stage(play: dict[str, Any], stage: int, force: bool = False) -> bool:
+    """Whether `play` should run `stage` (2 gates 3 and 4; dead balls and confirmed plays are skipped)."""
+    if str(play.get("status") or "") == "confirmed":
+        return False
+    dead = str(play.get("stage2_status") or "").lower() == "dead_ball"
+    if stage == 2:
+        return force or not _has(play, 2)
+    if not _has(play, 2) or dead:
+        return False
+    if stage == 4 and str(play.get("phase") or "") == "Special Teams":
+        return False
+    return force or not _has(play, stage)
+
+
+def run_staged_review(
+    *,
+    db: Any,
+    settings: Any,
+    game_id: int,
+    job_id: int,
+    entries: list[tuple[dict[str, Any], Path]],
+    stages: list[int],
+    model_name: str,
+    rpm_delay_sec: float,
+    team_profile: dict[str, Any],
+    game_context: dict[str, Any],
+    tracker: Any = None,
+    manage_tracker_lifecycle: bool = True,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    force: bool = False,
+    stage_call_fn: Callable[..., dict[str, Any]] | None = None,
+    tokens_summary_out: dict[str, Any] | None = None,
+) -> list[int]:
+    """Run the requested passes stage-by-stage across all clips. Returns play_ids that errored."""
+    from backend import gemini_analyzer as ga
+
+    call_fn = stage_call_fn or call_stage_model
+    stages = sorted(set(stages))
+    failed: list[int] = []
+    total_tokens = 0
+    tokens_seen = False
+    last_call: float | None = None
+
+    def cancelled() -> bool:
+        return bool(tracker and hasattr(tracker, "is_cancelled") and tracker.is_cancelled())
+
+    for stage in stages:
+        label = STAGE_LABELS[stage]
+        # Re-read each play so earlier passes' results (dead balls, review_stages) gate this pass.
+        work: list[tuple[dict[str, Any], Path]] = []
+        for p, clip in entries:
+            fresh = db.get_play(p["id"]) or p
+            if eligible_for_stage(fresh, stage, force=force):
+                work.append((fresh, clip))
+        logger.info("Staged review pass %d (%s): %d/%d clip(s) eligible", stage, label, len(work), len(entries))
+        fps = {2: settings.staged_fps_s2, 3: settings.staged_fps_s3, 4: settings.staged_fps_s4}[stage]
+        thinking = {2: settings.staged_thinking_s2, 3: settings.staged_thinking_s3, 4: settings.staged_thinking_s4}[stage]
+
+        for idx, (play, clip) in enumerate(work, start=1):
+            if cancelled():
+                raise ga._JobCancelledError("Job cancelled by user during staged review.")
+            if last_call is not None and rpm_delay_sec > 0:
+                wait = rpm_delay_sec - (time.monotonic() - last_call)
+                if wait > 0.05:
+                    ga._sleep_with_cancel(wait, sleep_fn, tracker=tracker)
+            msg = f"Pass {stage} ({label}): clip {idx} of {len(work)} via {model_name} (fps={fps}, thinking={thinking})..."
+            logger.info(msg)
+            pct = 55 + int((stages.index(stage) + idx / max(1, len(work))) / len(stages) * 38)
+            db.update_analysis_job(job_id, status="analyzing", progress_pct=min(93, pct), message=msg)
+            if tracker:
+                tracker.update(stage="analyzing", clips=(idx - 1, len(work)), plays_detected=len(entries), message=msg)
+
+            clip_sec = max(0.5, float(play["end_sec"]) - float(play["start_sec"]))
+            kwargs: dict[str, Any] = {}
+            if stage == 2:
+                prompt = build_verify_prompt(team_profile, game_context, clip_sec)
+                schema = VerifySchema
+            elif stage == 3:
+                prompt = build_tag_prompt(team_profile, game_context, str(play.get("phase") or "Unknown"))
+                schema = TagSchema
+            else:
+                prompt = build_dd_prompt()
+                schema = DownDistanceSchema
+                kwargs = {"start_offset_sec": 0.0, "end_offset_sec": min(clip_sec, STAGE4_WINDOW_SEC)}
+            usage: dict[str, Any] = {}
+            last_call = time.monotonic()
+            try:
+                with ga._HeartbeatLogger(
+                    f"Staged pass {stage}", stage="analyzing", item_label=f"play_id={play['id']}"
+                ):
+                    res = None
+                    last_exc: Exception | None = None
+                    for attempt in range(1, STAGED_MAX_RETRIES + 2):
+                        try:
+                            res = call_fn(
+                                api_key=settings.gemini_api_key,
+                                model_name=model_name,
+                                clip_path=clip,
+                                prompt=prompt,
+                                schema=schema,
+                                thinking_level=thinking,
+                                fps=fps,
+                                usage_out=usage,
+                                sleep_fn=sleep_fn,
+                                **kwargs,
+                            )
+                            break
+                        except ga._JobCancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            last_exc = exc
+                            if attempt > STAGED_MAX_RETRIES or not ga.is_retryable_stage2_error(exc):
+                                break
+                            backoff = min(30.0, 4.0 * 2 ** (attempt - 1))
+                            logger.warning("Staged pass %d play_id=%s attempt %d failed (%s); retry in %.0fs",
+                                           stage, play["id"], attempt, str(exc)[:100], backoff)
+                            ga._sleep_with_cancel(backoff, sleep_fn, tracker=tracker)
+                    if res is None:
+                        raise last_exc or RuntimeError("no result")
+                if usage.get("total_tokens") is not None:
+                    total_tokens += int(usage["total_tokens"])
+                    tokens_seen = True
+                fresh = db.get_play(play["id"]) or play
+                if stage == 2:
+                    fields = apply_verify_result(fresh, res)
+                elif stage == 3:
+                    fields = apply_tag_result(fresh, res)
+                else:
+                    fields = apply_dd_result(fresh, res)
+                db.update_play(play["id"], fields)
+                logger.info("Staged pass %d saved play_id=%s: %s", stage, play["id"],
+                            {k: v for k, v in fields.items() if k != "review_stages"})
+            except ga._JobCancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                failed.append(int(play["id"]))
+                err = f"[stage{stage}_error: {str(exc)[:100]}]"
+                logger.error("Staged pass %d failed for play_id=%s: %s", stage, play["id"], exc)
+                fresh = db.get_play(play["id"]) or play
+                db.update_play(
+                    play["id"],
+                    {"needs_review": 1, "notes": _append_note(str(fresh.get("notes") or ""), err),
+                     **({"stage2_status": "stage2_error"} if stage == 2 else {})},
+                )
+
+    if tokens_summary_out is not None:
+        tokens_summary_out["total_tokens"] = total_tokens
+        tokens_summary_out["seen"] = tokens_seen
+    return failed
+
+
+def run_staged_review_job(
+    db: Any,
+    settings: Any,
+    game_id: int,
+    job_id: int,
+    stages: list[int],
+    *,
+    force: bool = False,
+    tracker: Any = None,
+    manage_tracker_lifecycle: bool = True,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    stage_call_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Standalone job: run one or more passes on a game's existing clips (no Stage 1 re-run)."""
+    import traceback
+
+    from backend import gemini_analyzer as ga
+    from backend.video import slice_play_clip
+
+    stage_txt = "+".join(str(s) for s in stages)
+    game = db.get_game(game_id)
+    try:
+        if not game:
+            raise RuntimeError("Game not found.")
+        if not settings.gemini_api_key and stage_call_fn is None:
+            raise RuntimeError("GEMINI_API_KEY is not configured in .env.")
+        gcfg = ga.resolve_two_stage_gemini_config(settings)
+        team_profile = db.get_team_profile()
+        game_context = {
+            "home_away": game.get("home_away") or "Home",
+            "opponent_jersey_color": game.get("opponent_jersey_color") or "",
+            "opponent": game.get("opponent") or "",
+        }
+        video_path = Path(game["video_path"]) if game.get("video_path") else None
+        entries: list[tuple[dict[str, Any], Path]] = []
+        for play in db.list_plays(game_id):
+            if str(play.get("status") or "") == "confirmed":
+                continue
+            clip = (
+                Path(play["clip_path"])
+                if play.get("clip_path")
+                else settings.clips_dir / f"game_{game_id}" / f"play_{play['id']}.mp4"
+            )
+            if not clip.is_file():
+                if not video_path or not video_path.is_file():
+                    continue
+                slice_play_clip(video_path, play["start_sec"], play["end_sec"], clip, accurate=False)
+                db.update_play(play["id"], {"clip_path": str(clip)})
+            entries.append((play, clip))
+        todo = {s: sum(1 for p, _ in entries if eligible_for_stage(p, s, force)) for s in stages}
+        if not any(todo.values()):
+            msg = f"Pass {stage_txt}: nothing eligible (run Pass 2 first, or use force)."
+            db.update_analysis_job(job_id, status="completed", progress_pct=100, message=msg)
+            if tracker and manage_tracker_lifecycle:
+                tracker.complete(message=msg, plays_detected=len(entries))
+            return db.get_analysis_job(job_id)
+        db.update_analysis_job(job_id, status="analyzing", progress_pct=55, plays_detected=len(entries),
+                               message=f"Pass {stage_txt}: starting on {len(entries)} clip(s)...")
+        tok: dict[str, Any] = {}
+        failed = run_staged_review(
+            db=db, settings=settings, game_id=game_id, job_id=job_id, entries=entries, stages=stages,
+            model_name=gcfg["analysis_model"], rpm_delay_sec=gcfg["analysis_rpm_delay_sec"],
+            team_profile=team_profile, game_context=game_context, tracker=tracker,
+            manage_tracker_lifecycle=manage_tracker_lifecycle, sleep_fn=sleep_fn, force=force,
+            stage_call_fn=stage_call_fn, tokens_summary_out=tok,
+        )
+        if 4 in stages:
+            from backend.down_distance import recompute_all_calculated_dd
+
+            recompute_all_calculated_dd(db, game_id, update_unlocked_active=True)
+        tok_note = f", total_tokens={tok['total_tokens']}" if tok.get("seen") else ""
+        final = f"Pass {stage_txt} complete via {gcfg['analysis_model']}{tok_note}" + (
+            f" ({len(failed)} clip(s) flagged: {failed})." if failed else "."
+        )
+        db.update_analysis_job(job_id, status="completed", progress_pct=100, message=final)
+        if tracker and manage_tracker_lifecycle:
+            tracker.complete(message=final, plays_detected=len(entries))
+    except ga._JobCancelledError as exc:
+        msg = f"{exc} (Completed clips saved.)"
+        db.update_analysis_job(job_id, status="cancelled", error="", message=msg)
+        if tracker and manage_tracker_lifecycle:
+            tracker.cancel(message=msg)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Staged review job #%d failed:\n%s", job_id, traceback.format_exc())
+        db.update_analysis_job(job_id, status="failed", error=str(exc), message=f"Pass {stage_txt} failed: {exc}")
+        if tracker and manage_tracker_lifecycle:
+            tracker.fail(str(exc), message=f"Pass {stage_txt} failed: {exc}")
+    return db.get_analysis_job(job_id)

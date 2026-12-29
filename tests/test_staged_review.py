@@ -1,0 +1,134 @@
+"""Tests for staged AI clip review (verify / tag / down&distance passes)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from backend import staged_review as sr
+from backend.database import Database
+from backend.main import create_app
+from tests.test_api import make_test_settings
+
+
+def _mk(db: Database, tmp_path: Path, n: int = 3):
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    g = db.create_game(title="Staged", video_path="", duration_sec=300.0)
+    entries = []
+    for i in range(n):
+        clip = tmp_path / f"c{i}.mp4"
+        clip.write_bytes(b"x")
+        p = db.create_play(
+            g["id"],
+            {"start_sec": 10.0 + i * 40, "end_sec": 22.0 + i * 40, "stage2_status": "pending", "clip_path": str(clip)},
+        )
+        entries.append((p, clip))
+    return settings, g, entries
+
+
+def test_eligibility_gating():
+    base = {"status": "ai_suggested", "review_stages": "", "stage2_status": "pending", "phase": "Offense"}
+    assert sr.eligible_for_stage(base, 2)
+    assert not sr.eligible_for_stage(base, 3)  # needs pass 2 first
+    v = {**base, "review_stages": "2"}
+    assert sr.eligible_for_stage(v, 3) and sr.eligible_for_stage(v, 4)
+    assert not sr.eligible_for_stage({**v, "stage2_status": "dead_ball"}, 3)
+    assert not sr.eligible_for_stage({**v, "phase": "Special Teams"}, 4)
+    assert not sr.eligible_for_stage({**v, "review_stages": "2,3"}, 3)
+    assert sr.eligible_for_stage({**v, "review_stages": "2,3"}, 3, force=True)
+    assert not sr.eligible_for_stage({**base, "status": "confirmed"}, 2)
+    assert sr.parse_stages("2, 3,9") == [2, 3]
+
+
+def test_full_pipeline_with_stubbed_model(tmp_path: Path):
+    db = Database(tmp_path / "x.db")
+    settings, g, entries = _mk(db, tmp_path)
+    job = db.create_analysis_job(g["id"])
+    calls: list[tuple[str, float]] = []
+
+    def fake(**kw):
+        schema = kw["schema"].__name__
+        calls.append((schema, kw["fps"]))
+        pid = Path(kw["clip_path"]).stem
+        if schema == "VerifySchema":
+            if pid == "c0":  # false positive
+                return {"is_real_play": False, "phase": "Unknown", "confidence": 0.9}
+            return {"is_real_play": True, "phase": "Offense", "snap_in_sec": 2.0, "whistle_out_sec": 9.0, "confidence": 0.8}
+        if schema == "TagSchema":
+            return {"play_type": "Pass", "result": "Complete", "direction": "Left", "yards_gained": 12,
+                    "jersey_number": "#7", "confidence": 0.7, "notes": "slant"}
+        return {"down": 3, "distance": 6, "confidence": "high"}
+
+    failed = sr.run_staged_review(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[2, 3],
+        model_name="models/gemini-3.8-flash", rpm_delay_sec=0, team_profile={}, game_context={},
+        stage_call_fn=fake, sleep_fn=lambda s: None,
+    )
+    assert failed == []
+    p0, p1, p2 = (db.get_play(p["id"]) for p, _ in entries)
+    assert p0["stage2_status"] == "dead_ball" and p0["needs_review"] == 1 and "DEAD BALL" in p0["notes"]
+    assert p0["review_stages"] == "2"  # pass 3 skipped for the dead ball
+    for p in (p1, p2):
+        assert p["phase"] == "Offense" and p["play_type"] == "Pass" and p["result"] == "Complete"
+        assert p["review_stages"] == "2,3" and p["stage2_status"] == "done"
+        assert p["jersey_number"] == "7" and (p["end_sec"] - p["start_sec"]) < 12.0  # bounds tightened
+    # Verify at 2 fps, tag at 6 fps; no D&D yet (opt-in)
+    assert ("VerifySchema", settings.staged_fps_s2) in calls and ("TagSchema", settings.staged_fps_s3) in calls
+    assert all(s != "DownDistanceSchema" for s, _ in calls)
+
+    # Pass 4 on demand, honoring dd_locked
+    db.update_play(p2["id"], {"dd_locked": 1, "down": 1, "distance": 10})
+    sr.run_staged_review(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[4],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, stage_call_fn=fake,
+        sleep_fn=lambda s: None,
+    )
+    d1, d2 = db.get_play(p1["id"]), db.get_play(p2["id"])
+    assert (d1["down"], d1["distance"], d1["ai_dd_confidence"]) == (3, 6, "high")
+    assert (d2["down"], d2["distance"]) == (1, 10) and d2["ai_down"] == 3  # locked D&D untouched
+
+
+def test_error_flags_play_and_resume_picks_it_up(tmp_path: Path):
+    db = Database(tmp_path / "x.db")
+    settings, g, entries = _mk(db, tmp_path, n=2)
+    job = db.create_analysis_job(g["id"])
+
+    def boom(**kw):
+        if kw["schema"].__name__ == "TagSchema" and Path(kw["clip_path"]).stem == "c1":
+            raise ValueError("bad json")
+        if kw["schema"].__name__ == "VerifySchema":
+            return {"is_real_play": True, "phase": "Defense", "confidence": 0.6}
+        return {"play_type": "Run", "result": "Gain", "confidence": 0.6}
+
+    failed = sr.run_staged_review(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[2, 3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, stage_call_fn=boom,
+        sleep_fn=lambda s: None,
+    )
+    assert failed == [entries[1][0]["id"]]
+    bad = db.get_play(entries[1][0]["id"])
+    assert bad["needs_review"] == 1 and "[stage3_error" in bad["notes"]
+    assert [p["id"] for p in db.list_unanalyzed_stage2_plays(g["id"])] == [bad["id"]]
+    # Re-run succeeds and clears the error note
+    sr.run_staged_review(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={},
+        stage_call_fn=lambda **kw: {"play_type": "Pass", "result": "Incomplete", "confidence": 0.5},
+        sleep_fn=lambda s: None,
+    )
+    fixed = db.get_play(bad["id"])
+    assert "stage3_error" not in fixed["notes"] and fixed["review_stages"] == "2,3"
+    assert db.list_unanalyzed_stage2_plays(g["id"]) == []
+
+
+def test_review_stage_endpoint(tmp_path: Path):
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    app = create_app(settings=settings, seed_demo=False)
+    with TestClient(app) as c:
+        db = Database(settings.db_path)
+        g = db.create_game(title="E", video_path="", duration_sec=60.0)
+        db.create_play(g["id"], {"start_sec": 1.0, "end_sec": 9.0})
+        assert c.post(f"/api/games/{g['id']}/review-stage/7").status_code == 400
+        r = c.post(f"/api/games/{g['id']}/review-stage/3")  # nothing verified yet
+        assert r.status_code == 400 and "Pass 2" in r.json()["detail"]

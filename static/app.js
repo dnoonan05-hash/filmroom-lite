@@ -2289,6 +2289,21 @@
     }
   }
 
+  async function runReviewStage(stage) {
+    if (!state.activeGameId) return;
+    try {
+      const job = await api(`/api/games/${state.activeGameId}/review-stage/${stage}`, { method: "POST" });
+      showToast(`Pass ${stage} started on ${job.eligible_count} clip(s)...`);
+      state.wasPipelineActive = true;
+      updateAnalysisBanner(job);
+      startPipelinePolling();
+      startJobPolling();
+      await pollPipelineStatusOnce();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
   async function retryPipelineJob() {
     const rp = state.pipeline?.retry_payload;
     if (!rp || !rp.action) {
@@ -2322,6 +2337,12 @@
         });
         showToast("Retrying Veo auto-sync...");
         startVeoSyncPolling();
+      } else if (rp.action === "review_stage" && rp.game_id) {
+        await api(`/api/games/${rp.game_id}/review-stage/${rp.stage}${rp.force ? "?force=true" : ""}`, { method: "POST" });
+        state.wasPipelineActive = true;
+        startPipelinePolling();
+        startJobPolling();
+        await pollPipelineStatusOnce();
       } else if (rp.action === "resume_stage2" && rp.game_id) {
         const modeQs = rp.video_processing_mode ? `?video_processing_mode=${encodeURIComponent(rp.video_processing_mode)}` : "";
         const job = await api(`/api/games/${rp.game_id}/resume-stage2${modeQs}`, { method: "POST" });
@@ -2927,6 +2948,9 @@
 
     // Gemini & Storage buttons
     $("btnRunGemini").addEventListener("click", startGeminiAnalysis);
+    document.querySelectorAll(".btn-review-stage").forEach((b) => {
+      b.addEventListener("click", () => runReviewStage(Number(b.dataset.stage)));
+    });
     if ($("btnResumeStage2")) {
       $("btnResumeStage2").addEventListener("click", resumeStage2Analysis);
     }
