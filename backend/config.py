@@ -29,6 +29,9 @@ DEFAULT_STAGED_FPS_S4 = 4
 DEFAULT_STAGED_THINKING_S2 = "low"
 DEFAULT_STAGED_THINKING_S3 = "high"
 DEFAULT_STAGED_THINKING_S4 = "medium"
+DEFAULT_STAGED_MODEL_S2 = "models/gemini-3.5-flash-lite"
+DEFAULT_STAGED_MODEL_S3 = "models/gemini-3.8-flash"
+DEFAULT_STAGED_MODEL_S4 = "models/gemini-3.8-flash"
 DEFAULT_STAGE1_DETECTOR = "gemini"
 VALID_STAGE1_DETECTORS = {"gemini", "local"}
 DEFAULT_LOCAL_STAGE1_WORKERS = 4
@@ -83,6 +86,9 @@ class Settings:
     staged_thinking_s2: str = DEFAULT_STAGED_THINKING_S2
     staged_thinking_s3: str = DEFAULT_STAGED_THINKING_S3
     staged_thinking_s4: str = DEFAULT_STAGED_THINKING_S4
+    staged_model_s2: str = DEFAULT_STAGED_MODEL_S2
+    staged_model_s3: str = DEFAULT_STAGED_MODEL_S3
+    staged_model_s4: str = DEFAULT_STAGED_MODEL_S4
 
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.videos_dir, self.clips_dir, self.proxies_dir, self.playbooks_dir):
@@ -260,6 +266,9 @@ def get_settings() -> Settings:
         staged_thinking_s2=_env_think("STAGED_THINKING_S2", DEFAULT_STAGED_THINKING_S2),
         staged_thinking_s3=_env_think("STAGED_THINKING_S3", DEFAULT_STAGED_THINKING_S3),
         staged_thinking_s4=_env_think("STAGED_THINKING_S4", DEFAULT_STAGED_THINKING_S4),
+        staged_model_s2=os.getenv("STAGED_MODEL_S2", "").strip() or DEFAULT_STAGED_MODEL_S2,
+        staged_model_s3=os.getenv("STAGED_MODEL_S3", "").strip() or DEFAULT_STAGED_MODEL_S3,
+        staged_model_s4=os.getenv("STAGED_MODEL_S4", "").strip() or DEFAULT_STAGED_MODEL_S4,
         proxy_segment_seconds=int(os.getenv("PROXY_SEGMENT_SECONDS", "120")),
         proxy_overlap_seconds=int(os.getenv("PROXY_OVERLAP_SECONDS", "15")),
         proxy_height=int(os.getenv("PROXY_HEIGHT", "720")),

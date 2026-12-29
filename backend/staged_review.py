@@ -332,6 +332,8 @@ def apply_verify_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, 
         fields["start_sec"], fields["end_sec"] = tightened
         if (tightened[1] - tightened[0]) <= ga.MAX_RAW_PLAY_DURATION_SEC:
             fields["notes"] = strip_long_clip_note(fields["notes"])
+            if phase != "Unknown":
+                fields["needs_review"] = 0
     return fields
 
 
@@ -486,6 +488,16 @@ def explain_stage_ineligibility(
     return detail, can_force
 
 
+def resolve_stage_model(settings: Any, stage: int, fallback_model: str) -> str:
+    """Resolve the Gemini model for a specific staged pass (2/3/4), falling back to `fallback_model`."""
+    attr = {2: "staged_model_s2", 3: "staged_model_s3", 4: "staged_model_s4"}.get(stage)
+    raw = str(getattr(settings, attr, "") or "").strip() if attr else ""
+    chosen = raw or str(fallback_model or "").strip()
+    if chosen and not chosen.startswith("models/"):
+        chosen = f"models/{chosen}"
+    return chosen
+
+
 def run_staged_review(
     *,
     db: Any,
@@ -532,6 +544,7 @@ def run_staged_review(
         logger.info("Staged review pass %d (%s): %d/%d clip(s) eligible", stage, label, len(work), len(entries))
         fps = {2: settings.staged_fps_s2, 3: settings.staged_fps_s3, 4: settings.staged_fps_s4}[stage]
         thinking = {2: settings.staged_thinking_s2, 3: settings.staged_thinking_s3, 4: settings.staged_thinking_s4}[stage]
+        stage_model = resolve_stage_model(settings, stage, model_name)
 
         for idx, (play, clip) in enumerate(work, start=1):
             if cancelled():
@@ -540,7 +553,7 @@ def run_staged_review(
                 wait = rpm_delay_sec - (time.monotonic() - last_call)
                 if wait > 0.05:
                     ga._sleep_with_cancel(wait, sleep_fn, tracker=tracker)
-            msg = f"Pass {stage} ({label}): clip {idx} of {len(work)} via {model_name} (fps={fps}, thinking={thinking})..."
+            msg = f"Pass {stage} ({label}): clip {idx} of {len(work)} via {stage_model} (fps={fps}, thinking={thinking})..."
             logger.info(msg)
             pct = 55 + int((stages.index(stage) + idx / max(1, len(work))) / len(stages) * 38)
             db.update_analysis_job(job_id, status="analyzing", progress_pct=min(93, pct), message=msg)
@@ -571,7 +584,7 @@ def run_staged_review(
                         try:
                             res = call_fn(
                                 api_key=settings.gemini_api_key,
-                                model_name=model_name,
+                                model_name=stage_model,
                                 clip_path=clip,
                                 prompt=prompt,
                                 schema=schema,
@@ -726,7 +739,12 @@ def run_staged_review_job(
 
             recompute_all_calculated_dd(db, game_id, update_unlocked_active=True)
         tok_note = f", total_tokens={tok['total_tokens']}" if tok.get("seen") else ""
-        final = f"Pass {stage_txt} complete via {gcfg['analysis_model']}{tok_note}" + (
+        model_label = (
+            resolve_stage_model(settings, stages[0], gcfg["analysis_model"])
+            if len(stages) == 1
+            else ", ".join(f"S{s}={resolve_stage_model(settings, s, gcfg['analysis_model'])}" for s in stages)
+        )
+        final = f"Pass {stage_txt} complete via {model_label}{tok_note}" + (
             f" ({len(failed)} clip(s) flagged: {failed})." if failed else "."
         )
         db.update_analysis_job(job_id, status="completed", progress_pct=100, message=final)
