@@ -2580,6 +2580,268 @@ def test_agentic_video_processing_toggle_trial_cap_and_token_logging(
         c.post("/api/settings", json={"video_processing_mode": "static", "max_trial_seconds": 0})
 
 
+def test_local_stage1_config_synthetic_detection_cache_and_e2e(
+    tmp_path: Path, cached_demo_mp4: Path, monkeypatch
+):
+    import json as _json
+    import os as _os
+    import numpy as np
+    from backend.config import (
+        DEFAULT_LOCAL_STAGE1_HWACCEL,
+        DEFAULT_LOCAL_STAGE1_WORKERS,
+        DEFAULT_STAGE1_DETECTOR,
+        get_settings,
+    )
+    from backend.gemini_analyzer import (
+        parse_batch_clip_analysis_json,
+        resolve_two_stage_gemini_config,
+        run_gemini_analysis_job,
+    )
+    from backend.local_stage1 import (
+        AUDIO_WINDOW_SEC,
+        CACHE_FILENAME,
+        detect_plays_from_curves,
+        run_local_stage1_detection,
+        stitch_segment_curves,
+    )
+    from backend.pipeline_status import PipelineTracker
+    from backend.video import ProxySegment
+
+    # 1. Config defaults & validation (STAGE1_DETECTOR, LOCAL_STAGE1_WORKERS, LOCAL_STAGE1_HWACCEL)
+    assert DEFAULT_STAGE1_DETECTOR == "gemini"
+    assert DEFAULT_LOCAL_STAGE1_WORKERS == 4
+    assert DEFAULT_LOCAL_STAGE1_HWACCEL == "none"
+
+    monkeypatch.setenv("STAGE1_DETECTOR", "bogus")
+    monkeypatch.setenv("LOCAL_STAGE1_WORKERS", "9999")
+    monkeypatch.setenv("LOCAL_STAGE1_HWACCEL", "cuda_invalid")
+    s_bad = get_settings()
+    assert s_bad.stage1_detector == "gemini"
+    assert s_bad.local_stage1_workers == max(1, _os.cpu_count() or 1)
+    assert s_bad.local_stage1_hwaccel == "none"
+
+    monkeypatch.setenv("STAGE1_DETECTOR", "local")
+    monkeypatch.setenv("LOCAL_STAGE1_WORKERS", "2")
+    monkeypatch.setenv("LOCAL_STAGE1_HWACCEL", "qsv")
+    s_ok = get_settings()
+    assert s_ok.stage1_detector == "local"
+    assert s_ok.local_stage1_workers == min(2, max(1, _os.cpu_count() or 1))
+    assert s_ok.local_stage1_hwaccel == "qsv"
+
+    # Reset env vars before creating test settings
+    for k in ("STAGE1_DETECTOR", "LOCAL_STAGE1_WORKERS", "LOCAL_STAGE1_HWACCEL"):
+        monkeypatch.delenv(k, raising=False)
+
+    test_settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    gcfg = resolve_two_stage_gemini_config(test_settings)
+    assert gcfg["stage1_detector"] == "gemini"
+    assert gcfg["local_stage1_hwaccel"] == "none"
+
+    # 2. Synthetic stitched timeline across TWO segments with 15s overlap (0..135, 120..260)
+    #    - Play A (t=20..28): clean SET->SNAP at 20s + strong whistle at 28s
+    #    - Play B (t=118..126): crosses the 120s segment boundary with strong whistle at 126s
+    #    - Huddle false positive (t=155..170): sustained high motion WITHOUT a preceding quiet SET
+    #    - Play C (t=195..223): long 28s un-whistled play (must NOT be cut at 18s!)
+    total_dur = 260.0
+    full_motion = np.full(int(total_dur), 1.0, dtype=np.float32)
+    full_whistle = np.full(int(total_dur / AUDIO_WINDOW_SEC), 1.2, dtype=np.float32)
+
+    # Play A: quiet SET at 17..19, burst 20..27, whistle at 28.0s
+    full_motion[17:20] = 0.8
+    full_motion[20:28] = 6.5
+    full_whistle[int(28.0 / AUDIO_WINDOW_SEC)] = 18.0
+
+    # Play B crossing 120s segment boundary: quiet SET 115..117, burst 118..125, whistle at 126.0s
+    full_motion[115:118] = 0.8
+    full_motion[118:126] = 6.2
+    full_whistle[int(126.0 / AUDIO_WINDOW_SEC)] = 17.0
+
+    # Huddle false positive: players jog in (1.25 > set_thresh, never a quiet SET) then mill around noisily (5.0)
+    full_motion[146:150] = 1.25
+    full_motion[150:170] = 5.0
+
+    # Play C: long 28s un-whistled play: quiet SET 192..194, burst 195..223 (28s), calm at 224..228
+    full_motion[192:195] = 0.8
+    full_motion[195:223] = 5.8
+    full_motion[223:230] = 0.8
+
+    seg0 = ProxySegment(index=0, path=tmp_path / "proxy_seg_000.mp4", start_offset_sec=0.0, end_offset_sec=135.0, size_bytes=1234)
+    seg1 = ProxySegment(index=1, path=tmp_path / "proxy_seg_001.mp4", start_offset_sec=120.0, end_offset_sec=260.0, size_bytes=5678)
+    seg0.path.write_bytes(b"seg0")
+    seg1.path.write_bytes(b"seg1")
+
+    def _m_slice(path: Path, hwaccel: str = "none"):
+        if path.name == "proxy_seg_000.mp4":
+            return full_motion[0:135].copy()
+        return full_motion[120:260].copy()
+
+    def _w_slice(path: Path):
+        if path.name == "proxy_seg_000.mp4":
+            return full_whistle[0 : int(135 / AUDIO_WINDOW_SEC)].copy()
+        return full_whistle[int(120 / AUDIO_WINDOW_SEC) : int(260 / AUDIO_WINDOW_SEC)].copy()
+
+    extract_calls: list[str] = []
+
+    def _tracked_m(path: Path, hwaccel: str = "none"):
+        extract_calls.append(path.name)
+        return _m_slice(path, hwaccel=hwaccel)
+
+    cache_dir = tmp_path / "proxy_cache_trial260s"
+    plays, stats = run_local_stage1_detection(
+        [seg0, seg1],
+        cache_dir=cache_dir,
+        workers=2,
+        hwaccel="none",
+        motion_extractor=_tracked_m,
+        whistle_extractor=_w_slice,
+    )
+    assert stats["cache_hit"] is False
+    assert (cache_dir / CACHE_FILENAME).is_file()
+    assert len(extract_calls) == 2
+
+    # Expect exactly 3 plays (A, B, C) — NO huddle false positive at 150..170!
+    assert len(plays) == 3, f"Expected 3 plays, got {plays}"
+    p_a, p_b, p_c = plays
+    # Play A: whistle-trimmed
+    assert p_a["detector"] == "local" and p_a["whistle_detected"] is True
+    assert 17.5 <= p_a["start_sec"] <= 19.0
+    assert 30.0 <= p_a["end_sec"] <= 32.0
+    # Play B: crosses 120s segment boundary intact + whistle-trimmed
+    assert p_b["whistle_detected"] is True
+    assert 115.5 <= p_b["start_sec"] <= 117.0
+    assert 128.0 <= p_b["end_sec"] <= 130.0
+    # Play C: long 28s un-whistled play is NOT clipped at 18s!
+    assert p_c["whistle_detected"] is False
+    assert (p_c["end_sec"] - p_c["start_sec"]) >= 28.0
+    assert p_c["end_sec"] <= 230.5
+
+    # Cache hit skips extraction entirely!
+    extract_calls.clear()
+    plays_cached, stats_cached = run_local_stage1_detection(
+        [seg0, seg1],
+        cache_dir=cache_dir,
+        workers=2,
+        hwaccel="none",
+        motion_extractor=_tracked_m,
+        whistle_extractor=_w_slice,
+    )
+    assert stats_cached["cache_hit"] is True
+    assert extract_calls == []
+    assert len(plays_cached) == 3
+
+    # Also verify stitch_segment_curves aligns peak whistle properly across overlap
+    m_st, w_st, dur_st = stitch_segment_curves([(seg0, _m_slice(seg0.path), _w_slice(seg0.path)), (seg1, _m_slice(seg1.path), _w_slice(seg1.path))])
+    assert dur_st == 260.0
+    assert w_st[int(126.0 / AUDIO_WINDOW_SEC)] >= 17.0
+    assert len(detect_plays_from_curves(m_st, w_st, dur_st)) == 3
+
+    # 3. End-to-end Stage 1 local -> Stage 2 Gemini flow (is_real_play=False dead ball + snap_in/whistle_out tightening)
+    batch_raw = _json.dumps([
+        {
+            "play_id": 1,
+            "is_real_play": False,
+            "is_dead_ball": False,
+            "phase": "Unknown",
+            "play_type": "Unknown",
+            "notes": "Huddle break no snap",
+            "confidence": 0.4,
+        },
+        {
+            "play_id": 2,
+            "is_real_play": True,
+            "snap_in_sec": 2.0,
+            "whistle_out_sec": 8.0,
+            "phase": "Offense",
+            "play_type": "Pass",
+            "formation": "Shotgun",
+            "result": "Complete",
+            "yards_gained": 9,
+            "notes": "Out route",
+            "confidence": 0.9,
+        },
+    ])
+    parsed_b, missing_b = parse_batch_clip_analysis_json(
+        batch_raw,
+        {1: {"start_sec": 10.0, "end_sec": 22.0}, 2: {"start_sec": 30.0, "end_sec": 44.0}},
+    )
+    assert not missing_b
+    assert parsed_b[1]["stage2_status"] == "dead_ball" and parsed_b[1]["needs_review"] == 1
+    assert parsed_b[2]["start_sec"] == 32.0 and parsed_b[2]["end_sec"] == 38.0
+    assert parsed_b[2]["_tightened_bounds"] is True
+
+    db = Database(test_settings.db_path)
+    g = db.create_game(title="Local Stage 1 E2E", video_path=str(cached_demo_mp4), duration_sec=60.0)
+    seen_local_calls: list[int] = []
+
+    def _local_stub(segments, cache_dir, workers=4, hwaccel="none", cancel_check=None):
+        seen_local_calls.append(len(segments))
+        return (
+            [
+                {
+                    "start_sec": 2.0, "end_sec": 14.0, "quarter": "1", "phase": "", "hash": "",
+                    "play_type": "", "formation": "", "notes": "[LOCAL Stage 1: motion]",
+                    "status": "ai_suggested", "stage2_status": "pending", "needs_review": 0,
+                    "ai_confidence": 0.62, "whistle_detected": False, "whistle_sec": None, "detector": "local",
+                },
+                {
+                    "start_sec": 20.0, "end_sec": 34.0, "quarter": "1", "phase": "", "hash": "",
+                    "play_type": "", "formation": "", "notes": "[LOCAL Stage 1: whistle]",
+                    "status": "ai_suggested", "stage2_status": "pending", "needs_review": 0,
+                    "ai_confidence": 0.85, "whistle_detected": True, "whistle_sec": 31.0, "detector": "local",
+                },
+            ],
+            {
+                "detector": "local", "cache_hit": False, "elapsed_sec": 0.42,
+                "candidate_count": 2, "whistle_trimmed_count": 1, "motion_fallback_count": 1,
+            },
+        )
+
+    def _s2_stub(entries, **_kw):
+        out = {}
+        for p, _ in entries:
+            if p["play_number"] == 1:
+                out[p["id"]] = {
+                    "play_id": p["id"], "phase": "Unknown", "play_type": "Unknown", "formation": "Shotgun",
+                    "hash": "M", "direction": "Middle", "result": "Gain", "yards_gained": 0,
+                    "notes": "Huddle break", "is_real_play": False, "ai_confidence": 0.4,
+                }
+            else:
+                out[p["id"]] = {
+                    "play_id": p["id"], "start_sec": 22.0, "end_sec": 31.0, "_tightened_bounds": True,
+                    "phase": "Offense", "play_type": "Pass", "formation": "Trips",
+                    "hash": "L", "direction": "Right", "result": "Complete", "yards_gained": 12,
+                    "notes": "Clean curl", "stage2_status": "done", "ai_confidence": 0.92,
+                }
+        return out, []
+
+    job = db.create_analysis_job(g["id"])
+    res = run_gemini_analysis_job(
+        db,
+        test_settings,
+        g["id"],
+        job["id"],
+        stage1_detector="local",
+        local_detector_fn=_local_stub,
+        batch_analyzer=_s2_stub,
+        tracker=PipelineTracker(),
+        sleep_fn=lambda _: None,
+    )
+    assert res["status"] == "completed"
+    assert seen_local_calls
+    assert "Stage 1: local" in res["message"]
+    assert "whistle=1, motion=1" in res["message"]
+
+    saved_plays = db.list_plays(g["id"])
+    assert len(saved_plays) == 2
+    # Local Stage 1 was NOT double-padded, play 1 was flagged dead_ball via is_real_play=False,
+    # and play 2 was tightened strictly inside [20.0, 34.0] -> [22.0, 31.0]!
+    assert saved_plays[0]["stage2_status"] == "dead_ball" and saved_plays[0]["needs_review"] == 1
+    assert saved_plays[0]["start_sec"] == 2.0 and saved_plays[0]["end_sec"] == 14.0
+    assert saved_plays[1]["stage2_status"] == "done" and saved_plays[1]["phase"] == "Offense"
+    assert saved_plays[1]["start_sec"] == 22.0 and saved_plays[1]["end_sec"] == 31.0
+
+
+
 
 
 

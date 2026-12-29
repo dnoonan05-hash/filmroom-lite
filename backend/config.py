@@ -20,6 +20,11 @@ DEFAULT_STAGE2_BATCH_SIZE = 3
 DEFAULT_VIDEO_PROCESSING_MODE = "static"
 VALID_VIDEO_PROCESSING_MODES = {"static", "agentic", "auto"}
 DEFAULT_MAX_TRIAL_SECONDS = 0
+DEFAULT_STAGE1_DETECTOR = "gemini"
+VALID_STAGE1_DETECTORS = {"gemini", "local"}
+DEFAULT_LOCAL_STAGE1_WORKERS = 4
+DEFAULT_LOCAL_STAGE1_HWACCEL = "none"
+VALID_LOCAL_STAGE1_HWACCELS = {"none", "vaapi", "qsv", "auto"}
 
 # Backwards-compatible aliases pointing to Stage 2 analysis model defaults
 DEFAULT_GEMINI_MODEL = DEFAULT_GEMINI_ANALYSIS_MODEL
@@ -57,6 +62,9 @@ class Settings:
     stage2_batch_size: int = DEFAULT_STAGE2_BATCH_SIZE
     video_processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE
     max_trial_seconds: int = DEFAULT_MAX_TRIAL_SECONDS
+    stage1_detector: str = DEFAULT_STAGE1_DETECTOR
+    local_stage1_workers: int = DEFAULT_LOCAL_STAGE1_WORKERS
+    local_stage1_hwaccel: str = DEFAULT_LOCAL_STAGE1_HWACCEL
 
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.videos_dir, self.clips_dir, self.proxies_dir, self.playbooks_dir):
@@ -165,6 +173,17 @@ def get_settings() -> Settings:
         max_trial_sec = max(0, int(os.getenv("MAX_TRIAL_SECONDS", str(DEFAULT_MAX_TRIAL_SECONDS))))
     except ValueError:
         max_trial_sec = DEFAULT_MAX_TRIAL_SECONDS
+    stage1_det = os.getenv("STAGE1_DETECTOR", DEFAULT_STAGE1_DETECTOR).strip().lower()
+    if stage1_det not in VALID_STAGE1_DETECTORS:
+        stage1_det = DEFAULT_STAGE1_DETECTOR
+    cpu_cap = max(1, os.cpu_count() or 1)
+    try:
+        local_workers = max(1, min(cpu_cap, int(os.getenv("LOCAL_STAGE1_WORKERS", str(DEFAULT_LOCAL_STAGE1_WORKERS)))))
+    except ValueError:
+        local_workers = max(1, min(cpu_cap, DEFAULT_LOCAL_STAGE1_WORKERS))
+    local_hw = os.getenv("LOCAL_STAGE1_HWACCEL", DEFAULT_LOCAL_STAGE1_HWACCEL).strip().lower()
+    if local_hw not in VALID_LOCAL_STAGE1_HWACCELS:
+        local_hw = DEFAULT_LOCAL_STAGE1_HWACCEL
 
     s = Settings(
         project_root=PROJECT_ROOT,
@@ -189,6 +208,9 @@ def get_settings() -> Settings:
         stage2_batch_size=batch_size,
         video_processing_mode=vproc_mode,
         max_trial_seconds=max_trial_sec,
+        stage1_detector=stage1_det,
+        local_stage1_workers=local_workers,
+        local_stage1_hwaccel=local_hw,
         proxy_segment_seconds=int(os.getenv("PROXY_SEGMENT_SECONDS", "120")),
         proxy_overlap_seconds=int(os.getenv("PROXY_OVERLAP_SECONDS", "15")),
         proxy_height=int(os.getenv("PROXY_HEIGHT", "720")),

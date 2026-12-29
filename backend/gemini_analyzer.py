@@ -23,9 +23,14 @@ from backend.config import (
     DEFAULT_GEMINI_SEGMENTATION_MODEL,
     DEFAULT_GEMINI_SEGMENTATION_THINKING_LEVEL,
     DEFAULT_GEMINI_THINKING_LEVEL,
+    DEFAULT_LOCAL_STAGE1_HWACCEL,
+    DEFAULT_LOCAL_STAGE1_WORKERS,
     DEFAULT_MAX_TRIAL_SECONDS,
+    DEFAULT_STAGE1_DETECTOR,
     DEFAULT_STAGE2_BATCH_SIZE,
     DEFAULT_VIDEO_PROCESSING_MODE,
+    VALID_LOCAL_STAGE1_HWACCELS,
+    VALID_STAGE1_DETECTORS,
     VALID_VIDEO_PROCESSING_MODES,
     Settings,
     read_dotenv_pair,
@@ -141,6 +146,9 @@ class SingleClipPlaySchema(BaseModel):
     notes: str
     confidence: float
     is_dead_ball: bool = False
+    is_real_play: bool = True
+    snap_in_sec: Optional[float] = None
+    whistle_out_sec: Optional[float] = None
 
 
 class SingleClipResponseSchema(BaseModel):
@@ -158,6 +166,18 @@ class FullPlayTagSchema(SingleClipPlaySchema):
 
 class PlayExtractionResponseSchema(BaseModel):
     plays: list[FullPlayTagSchema]
+
+
+STAGE2_LOCAL_CANDIDATE_RULES = (
+    "LOCAL CANDIDATE VERIFICATION & BOUNDARY TIGHTENING (REQUIRED): "
+    "This clip/window was detected by a fast local motion+whistle Stage 1 pass and may include dead time, "
+    "huddle breaks, timeouts, or pregame warmups. "
+    "1) Set `is_real_play`: true ONLY if a live snap, kickoff, punt, field goal, PAT, or 2-pt try occurs; "
+    "if it is a huddle break, pregame warmup, timeout, referee ball spot, or dead ball, set `is_real_play`: false "
+    "AND `is_dead_ball`: true (notes: \"DEAD BALL no snap\"). "
+    "2) Tighten `snap_in_sec` and `whistle_out_sec` (seconds relative to the START of this clip/window, inside its bounds) "
+    "to the exact snap/kickoff moment (with ~1.5s pre-snap alignment if present) through the whistle/tackle (+~1.5s)."
+)
 
 
 COMPACT_JSON_OUTPUT_RULES = (
@@ -276,13 +296,18 @@ Watch the play clip carefully and return detailed coaching tags in compact JSON:
 - jersey_number: string of ball carrier or primary pass target jersey number if visible ("" if unreadable)
 - notes: ultra-short coaching observation (max 10 words, no quotes or newlines; note kickoff, PAT, or 2-pt try)
 - confidence: float between 0.0 and 1.0
+- is_dead_ball: true if this clip has no live snap/kickoff (dead ball, huddle, timeout, ref ball spot, warmup), else false
+- is_real_play: true if a real live snap/kickoff/punt/FG/PAT occurs, false for huddle break/warmup/dead ball/timeout
+- snap_in_sec: optional float seconds from clip start to snap/kickoff (tightening inside clip window)
+- whistle_out_sec: optional float seconds from clip start to whistle/tackle (tightening inside clip window)
 
+{STAGE2_LOCAL_CANDIDATE_RULES}
 {STAGE2_SIDELINE_DD_RULES}
 {STAGE2_PLAY_TYPE_PROOF_RULES}
 {PLAYBOOK_FIRST_RULES}
 {COMPACT_JSON_OUTPUT_RULES}
 Return ONLY compact JSON matching:
-{{"play":{{"quarter":"1","jersey_check":"Green jerseys aligned over ball with QB","phase":"Offense","ai_down":null,"ai_distance":null,"ai_dd_confidence":"none","down":null,"distance":null,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91}}}}
+{{"play":{{"quarter":"1","jersey_check":"Green jerseys aligned over ball with QB","phase":"Offense","ai_down":null,"ai_distance":null,"ai_dd_confidence":"none","down":null,"distance":null,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91,"is_dead_ball":false,"is_real_play":true,"snap_in_sec":1.5,"whistle_out_sec":7.2}}}}
 """.strip()
 
 PLAY_EXTRACTION_PROMPT = f"""
@@ -730,11 +755,51 @@ def parse_stage1_segmentation_json(text: str, offset_sec: float = 0.0) -> list[d
     return results
 
 
+def _tighten_bounds_from_stage2(
+    orig_start_sec: float,
+    orig_end_sec: float,
+    raw_item: dict[str, Any] | None,
+) -> tuple[float, float] | None:
+    """If Stage 2 returned valid snap_in_sec / whistle_out_sec relative to the clip start,
+    return tightened absolute (start_sec, end_sec) strictly clamped inside [orig_start, orig_end].
+    """
+    if not raw_item:
+        return None
+    raw_in = raw_item.get("snap_in_sec")
+    raw_out = raw_item.get("whistle_out_sec")
+    if raw_in is None and raw_out is None:
+        return None
+    clip_dur = float(orig_end_sec) - float(orig_start_sec)
+    if clip_dur <= 2.0:
+        return None
+    try:
+        rel_in = float(raw_in) if raw_in is not None else 0.0
+        rel_out = float(raw_out) if raw_out is not None else clip_dur
+    except (TypeError, ValueError):
+        return None
+    rel_in = max(0.0, min(clip_dur, rel_in))
+    rel_out = max(0.0, min(clip_dur, rel_out))
+    if (rel_out - rel_in) < 2.0:
+        return None
+    new_start = round(float(orig_start_sec) + rel_in, 2)
+    new_end = round(float(orig_start_sec) + rel_out, 2)
+    if new_start >= orig_start_sec and new_end <= orig_end_sec and (new_end - new_start) >= 2.0:
+        return new_start, new_end
+    return None
+
+
 def _mark_dead_ball_if_detected(fields: dict[str, Any], raw_item: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Flag clip as needs_review=1 with a clear DEAD BALL tag when Stage 2 reports no snap / dead ball."""
+    """Flag clip as needs_review=1 with a clear DEAD BALL tag when Stage 2 reports no snap / dead ball / is_real_play=False."""
     notes = str(fields.get("notes") or "").strip()
-    explicit_flag = bool((raw_item or {}).get("is_dead_ball")) or bool(fields.get("is_dead_ball"))
+    raw = raw_item or {}
+    not_real_play = ("is_real_play" in raw and raw.get("is_real_play") is False) or (
+        "is_real_play" in fields and fields.get("is_real_play") is False
+    )
+    explicit_flag = bool(raw.get("is_dead_ball")) or bool(fields.get("is_dead_ball")) or not_real_play
     fields.pop("is_dead_ball", None)
+    fields.pop("is_real_play", None)
+    fields.pop("snap_in_sec", None)
+    fields.pop("whistle_out_sec", None)
     if explicit_flag or _DEAD_BALL_RE.search(notes):
         if "DEAD BALL" not in notes.upper():
             notes = f"[DEAD BALL] {notes}".strip()
@@ -1974,13 +2039,17 @@ For EVERY play listed above (expected play_id list: {expected_ids}), watch its e
 - notes: ultra-short coaching observation (max 10 words, no quotes or newlines; note kickoff, PAT, 2-pt try, or "DEAD BALL no snap" if no live play)
 - confidence: float between 0.0 and 1.0
 - is_dead_ball: true if this clip has no live snap/kickoff (dead ball, huddle, timeout, ref ball spot, warmup), else false
+- is_real_play: true if a real live snap/kickoff/punt/FG/PAT occurs, false for huddle break/warmup/dead ball/timeout
+- snap_in_sec: optional float seconds from the start of this play window to snap/kickoff (tightening inside window)
+- whistle_out_sec: optional float seconds from the start of this play window to whistle/tackle (tightening inside window)
 
+{STAGE2_LOCAL_CANDIDATE_RULES}
 {STAGE2_SIDELINE_DD_RULES}
 {STAGE2_PLAY_TYPE_PROOF_RULES}
 {PLAYBOOK_FIRST_RULES}
 {COMPACT_JSON_OUTPUT_RULES}
 Return ONLY a compact JSON array with EXACTLY {len(batch_manifest)} objects — one object per play_id in {expected_ids}:
-[{{"play_id":{expected_ids[0]},"quarter":"1","jersey_check":"Green jerseys aligned over ball with QB","phase":"Offense","ai_down":null,"ai_distance":null,"ai_dd_confidence":"none","down":null,"distance":null,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91,"is_dead_ball":false}}]
+[{{"play_id":{expected_ids[0]},"quarter":"1","jersey_check":"Green jerseys aligned over ball with QB","phase":"Offense","ai_down":null,"ai_distance":null,"ai_dd_confidence":"none","down":null,"distance":null,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91,"is_dead_ball":false,"is_real_play":true,"snap_in_sec":1.5,"whistle_out_sec":7.2}}]
 """.strip()
     ctx = build_team_playbook_context(team_profile, roster, playbook_files, playbook_items, game_context)
     return base_prompt + ctx
@@ -2041,6 +2110,12 @@ def parse_batch_clip_analysis_json(
         norm = normalize_play_record(candidate, offset_sec=0.0, playbook_items=playbook_items)
         if norm is not None:
             norm["play_id"] = pid
+            tightened = _tighten_bounds_from_stage2(
+                float(orig["start_sec"]), float(orig["end_sec"]), item
+            )
+            if tightened is not None:
+                norm["start_sec"], norm["end_sec"] = tightened
+                norm["_tightened_bounds"] = True
             _mark_dead_ball_if_detected(norm, raw_item=item)
             mapped[pid] = norm
 
@@ -2478,6 +2553,27 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
     except (TypeError, ValueError):
         max_trial_seconds = int(getattr(settings, "max_trial_seconds", DEFAULT_MAX_TRIAL_SECONDS) or 0)
 
+    stage1_det_raw = read_dotenv_pair(
+        env_path, "STAGE1_DETECTOR", getattr(settings, "stage1_detector", DEFAULT_STAGE1_DETECTOR)
+    ).lower()
+    stage1_detector = stage1_det_raw if stage1_det_raw in VALID_STAGE1_DETECTORS else DEFAULT_STAGE1_DETECTOR
+
+    import os as _os
+
+    cpu_cap = max(1, _os.cpu_count() or 1)
+    workers_raw = read_dotenv_pair(
+        env_path, "LOCAL_STAGE1_WORKERS", str(getattr(settings, "local_stage1_workers", DEFAULT_LOCAL_STAGE1_WORKERS))
+    )
+    try:
+        local_stage1_workers = max(1, min(cpu_cap, int(workers_raw)))
+    except (TypeError, ValueError):
+        local_stage1_workers = max(1, min(cpu_cap, DEFAULT_LOCAL_STAGE1_WORKERS))
+
+    hwaccel_raw = read_dotenv_pair(
+        env_path, "LOCAL_STAGE1_HWACCEL", getattr(settings, "local_stage1_hwaccel", DEFAULT_LOCAL_STAGE1_HWACCEL)
+    ).lower()
+    local_stage1_hwaccel = hwaccel_raw if hwaccel_raw in VALID_LOCAL_STAGE1_HWACCELS else DEFAULT_LOCAL_STAGE1_HWACCEL
+
     return {
         "segmentation_model": seg_model,
         "segmentation_thinking_level": seg_thinking,
@@ -2488,6 +2584,9 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
         "proxy_segment_seconds": proxy_segment_seconds,
         "video_processing_mode": video_processing_mode,
         "max_trial_seconds": max_trial_seconds,
+        "stage1_detector": stage1_detector,
+        "local_stage1_workers": local_stage1_workers,
+        "local_stage1_hwaccel": local_stage1_hwaccel,
     }
 
 
@@ -2513,12 +2612,14 @@ def run_gemini_analysis_job(
     segment_max_retries: int = SEGMENT_MAX_RETRIES,
     video_processing_mode: str | None = None,
     max_trial_seconds: int | None = None,
+    stage1_detector: str | None = None,
+    local_detector_fn: Callable[..., tuple[list[dict[str, Any]], dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Two-stage Gemini 3.x pipeline with per-segment checkpointing, retry, and disk proxy reuse.
 
-    Stage 1: Build (or reuse cached) 720p/5fps proxies -> detect snap-to-whistle play timestamps
-             via GEMINI_SEGMENTATION_MODEL (default models/gemini-3.8-flash, thinking_level=medium)
-             with per-segment SQLite checkpointing + up to 2 retries -> slice individual play clips via ffmpeg.
+    Stage 1: Build (or reuse cached) proxy segments -> detect snap-to-whistle play timestamps
+             via either Gemini (`STAGE1_DETECTOR=gemini`) or the zero-API-cost local motion+whistle
+             detector (`STAGE1_DETECTOR=local`) -> slice individual play clips via ffmpeg.
     Stage 2: Run detailed play/stat + playbook analysis ONLY on sliced play clips
              via GEMINI_ANALYSIS_MODEL (default models/gemini-3.8-flash, thinking_level=high)
              with <= 5 RPM rate-limit pacing + 429 exponential backoff -> run D&D + 2-pt detection.
@@ -2555,6 +2656,16 @@ def run_gemini_analysis_job(
     ana_thinking: str = gcfg["analysis_thinking_level"]
     rpm_delay_sec: float = gcfg["analysis_rpm_delay_sec"]
     stage2_batch_size: int = max(1, int(gcfg["stage2_batch_size"]))
+    raw_det = (
+        stage1_detector
+        if (stage1_detector is not None and str(stage1_detector).strip())
+        else gcfg["stage1_detector"]
+    )
+    effective_stage1_detector: str = (
+        str(raw_det).strip().lower() if str(raw_det).strip().lower() in VALID_STAGE1_DETECTORS else DEFAULT_STAGE1_DETECTOR
+    )
+    local_stage1_workers: int = int(gcfg["local_stage1_workers"])
+    local_stage1_hwaccel: str = str(gcfg["local_stage1_hwaccel"])
     effective_vproc_mode: str = normalize_video_processing_mode(
         video_processing_mode if (video_processing_mode is not None and str(video_processing_mode).strip()) else gcfg["video_processing_mode"]
     )
@@ -2693,183 +2804,257 @@ def run_gemini_analysis_job(
         )
         _raise_if_cancelled("after proxy creation")
         total_segs = max(1, len(segments))
-        stage1_model_used = seg_model if use_two_stage else ana_model
-        up_msg = (
-            f"Stage 1: Detecting play timestamps on {len(segments)} proxy segment(s) "
-            f"via {stage1_model_used} (thinking={seg_thinking if use_two_stage else ana_thinking})..."
+        stage1_model_used = (
+            "local" if (use_two_stage and effective_stage1_detector == "local") else (seg_model if use_two_stage else ana_model)
         )
-        db.update_analysis_job(
-            job_id,
-            status="uploading",
-            total_segments=len(segments),
-            completed_segments=0,
-            progress_pct=20,
-            message=up_msg,
-        )
-        if tracker:
-            tracker.update(
-                stage="uploading",
-                mark_pill_done="proxy_clip",
-                segments=(0, len(segments)),
-                progress_pct=20 if manage_tracker_lifecycle else 52,
-                message=up_msg,
-            )
+        local_stats: dict[str, Any] | None = None
 
-        # Clear previous AI-suggested plays once before checkpointing fresh segments (confirmed/manual plays are kept)
-        if replace_ai:
-            db.bulk_insert_plays(game_id, [], replace_ai=True)
-
-        max_seg_attempts = 1 + max(0, int(segment_max_retries))
-
-        for idx, seg in enumerate(segments, start=1):
-            _raise_if_cancelled(f"before Stage 1 segment {idx}/{len(segments)}")
-            base_pct = 20 + int(((idx - 1) / total_segs) * (25 if use_two_stage else 70))
-            seg_msg = (
-                f"Stage 1: Detecting plays on segment {idx} of {len(segments)} "
-                f"({seg.start_offset_sec:.0f}s–{seg.end_offset_sec:.0f}s) via {stage1_model_used}..."
-            )
-            db.update_analysis_job(job_id, status="analyzing", progress_pct=base_pct, message=seg_msg)
-            if tracker:
-                t_pct = base_pct if manage_tracker_lifecycle else (52 + int(((idx - 1) / total_segs) * 18))
-                tracker.update(
-                    stage="analyzing",
-                    segments=(idx, len(segments)),
-                    plays_detected=len(checkpointed_plays),
-                    progress_pct=t_pct,
-                    message=seg_msg,
-                )
-
-            def _on_s1_retry(attempt: int, max_attempts: int, wait_sec: float, _exc: Exception) -> None:
-                _raise_if_cancelled(f"during Stage 1 segment {idx} retry")
-                retry_msg = (
-                    f"Stage 1 rate-limited (429) on segment {idx}/{len(segments)} — "
-                    f"retrying in {wait_sec:.0f}s (attempt {attempt + 1}/{max_attempts})..."
-                )
-                db.update_analysis_job(job_id, status="analyzing", message=retry_msg)
-                if tracker:
-                    tracker.update(stage="analyzing", segments=(idx, len(segments)), message=retry_msg)
-
-            s1_kwargs: dict[str, Any] = {}
-            if use_two_stage:
-                if s1_accepts_prompt:
-                    s1_kwargs["prompt"] = PLAY_SEGMENTATION_PROMPT
-                if s1_accepts_thinking:
-                    s1_kwargs["thinking_level"] = seg_thinking
-            else:
-                if s1_accepts_prompt:
-                    s1_kwargs["prompt"] = legacy_prompt
-                if s1_accepts_playbook:
-                    s1_kwargs["playbook_files"] = playbook_files
-                if s1_accepts_thinking:
-                    s1_kwargs["thinking_level"] = ana_thinking
-            if s1_accepts_vproc:
-                s1_kwargs["video_processing_mode"] = effective_vproc_mode
-            seg_usage: dict[str, Any] = {}
-            if s1_accepts_usage:
-                s1_kwargs["usage_out"] = seg_usage
-            if s1_accepts_on_retry:
-                s1_kwargs["on_retry"] = _on_s1_retry
-            if s1_accepts_sleep:
-                s1_kwargs["sleep_fn"] = sleep_fn
-            if s1_accepts_cancel:
-                s1_kwargs["cancel_check"] = _is_job_cancelled
-
-            # Retry a failed segment (JSON parse/truncation/transient error) up to segment_max_retries times
-            seg_plays: list[dict[str, Any]] = []
-            for seg_attempt in range(1, max_seg_attempts + 1):
-                _raise_if_cancelled(f"before Stage 1 segment {idx} attempt {seg_attempt}")
-                try:
-                    seg_usage.clear()
-                    seg_plays = active_stage1_fn(seg, settings.gemini_api_key, stage1_model_used, **s1_kwargs)
-                    break
-                except _JobCancelledError:
-                    raise
-                except Exception as seg_exc:
-                    if seg_attempt >= max_seg_attempts:
-                        raise RuntimeError(
-                            f"Segment {idx}/{len(segments)} failed after {max_seg_attempts} attempt(s): {seg_exc}"
-                        ) from seg_exc
-                    wait_s = min(4.0, 1.5 * seg_attempt)
-                    err_retry_msg = (
-                        f"Stage 1: Segment {idx}/{len(segments)} error ({str(seg_exc)[:100]}) — "
-                        f"retrying (attempt {seg_attempt + 1}/{max_seg_attempts})..."
-                    )
-                    db.update_analysis_job(job_id, status="analyzing", message=err_retry_msg)
-                    if tracker:
-                        tracker.update(
-                            stage="analyzing",
-                            segments=(idx, len(segments)),
-                            plays_detected=len(checkpointed_plays),
-                            message=err_retry_msg,
-                        )
-                    _sleep_with_cancel(wait_s, sleep_fn, tracker=tracker)
-
-            _raise_if_cancelled(f"after Stage 1 segment {idx}/{len(segments)}")
-
-            if seg_usage.get("total_tokens") is not None:
-                stage1_tokens_total += int(seg_usage["total_tokens"])
-                stage1_tokens_seen = True
-
-            if use_two_stage:
-                seg_plays, dropped_plays = filter_valid_stage1_plays(seg_plays, MIN_RAW_PLAY_DURATION_SEC)
-                if dropped_plays:
-                    logger.info(
-                        "Stage 1 segment %d/%d: discarded %d invalid/short (<%.1fs) clip(s)",
-                        idx,
-                        len(segments),
-                        len(dropped_plays),
-                        MIN_RAW_PLAY_DURATION_SEC,
-                    )
-
-            seg_len = float(getattr(seg, "end_offset_sec", 0) - getattr(seg, "start_offset_sec", 0))
-            logger.info(
-                "Stage 1 segment %d/%d (%.0fs, processing=%s, %s): %d valid live play(s) detected",
-                idx,
-                len(segments),
-                seg_len,
-                effective_vproc_mode,
-                format_token_usage_log(seg_usage),
-                len(seg_plays),
-            )
-
-            # Checkpoint this segment's plays into SQLite immediately (deduplicating overlap windows)
-            for play in sorted(seg_plays, key=lambda p: (p["start_sec"], -(p.get("ai_confidence") or 0.0))):
-                overlap_match = next(
-                    (ex for ex in checkpointed_plays if abs(ex["start_sec"] - play["start_sec"]) <= 3.5),
-                    None,
-                )
-                if overlap_match is not None:
-                    if (play.get("ai_confidence") or 0.0) > (overlap_match.get("ai_confidence") or 0.0):
-                        updated_row = db.update_play(overlap_match["id"], play)
-                        if updated_row:
-                            overlap_match.update(updated_row)
-                else:
-                    created_row = db.create_play(game_id, play)
-                    checkpointed_plays.append(created_row)
-            db.renumber_plays(game_id)
-
-            done_pct = 20 + int((idx / total_segs) * (25 if use_two_stage else 70))
-            done_msg = (
-                f"Stage 1: Checkpointed segment {idx}/{len(segments)} ({len(checkpointed_plays)} plays saved in SQLite)."
+        if use_two_stage and effective_stage1_detector == "local" and segment_analyzer is None:
+            up_msg = (
+                f"Stage 1 (local): Extracting motion & whistle curves on {len(segments)} cached segment(s) "
+                f"(workers={local_stage1_workers}, hwaccel={local_stage1_hwaccel})..."
             )
             db.update_analysis_job(
                 job_id,
-                completed_segments=idx,
-                plays_detected=len(checkpointed_plays),
-                progress_pct=done_pct,
-                message=done_msg,
+                status="analyzing",
+                total_segments=len(segments),
+                completed_segments=0,
+                progress_pct=20,
+                message=up_msg,
             )
             if tracker:
-                t_pct = done_pct if manage_tracker_lifecycle else (52 + int((idx / total_segs) * 18))
                 tracker.update(
                     stage="analyzing",
-                    segments=(idx, len(segments)),
-                    plays_detected=len(checkpointed_plays),
-                    progress_pct=t_pct,
-                    message=done_msg,
+                    mark_pill_done="proxy_clip",
+                    segments=(0, len(segments)),
+                    progress_pct=20 if manage_tracker_lifecycle else 52,
+                    message=up_msg,
                 )
 
-            _raise_if_cancelled(f"end of Stage 1 segment {idx}/{len(segments)}")
+            if replace_ai:
+                db.bulk_insert_plays(game_id, [], replace_ai=True)
+
+            if local_detector_fn is None:
+                from backend.local_stage1 import run_local_stage1_detection
+
+                active_local_fn = run_local_stage1_detection
+            else:
+                active_local_fn = local_detector_fn
+
+            local_candidates, local_stats = active_local_fn(
+                segments,
+                cache_dir=proxy_dir,
+                workers=local_stage1_workers,
+                hwaccel=local_stage1_hwaccel,
+                cancel_check=_is_job_cancelled,
+            )
+            _raise_if_cancelled("after local Stage 1 detection")
+
+            for play in sorted(local_candidates, key=lambda p: (float(p["start_sec"]), float(p["end_sec"]))):
+                created_row = db.create_play(game_id, play)
+                checkpointed_plays.append(created_row)
+            db.renumber_plays(game_id)
+
+            local_done_msg = (
+                f"Stage 1 (local): {local_stats.get('candidate_count', len(checkpointed_plays))} candidate(s) "
+                f"(whistle={local_stats.get('whistle_trimmed_count', 0)}, "
+                f"motion={local_stats.get('motion_fallback_count', 0)}, "
+                f"cache_hit={local_stats.get('cache_hit', False)}, "
+                f"{float(local_stats.get('elapsed_sec', 0.0)):.2f}s)."
+            )
+            logger.info(local_done_msg)
+            db.update_analysis_job(
+                job_id,
+                completed_segments=len(segments),
+                plays_detected=len(checkpointed_plays),
+                progress_pct=45,
+                message=local_done_msg,
+            )
+            if tracker:
+                tracker.update(
+                    stage="analyzing",
+                    segments=(len(segments), len(segments)),
+                    plays_detected=len(checkpointed_plays),
+                    progress_pct=45 if manage_tracker_lifecycle else 70,
+                    message=local_done_msg,
+                )
+        else:
+            up_msg = (
+                f"Stage 1: Detecting play timestamps on {len(segments)} proxy segment(s) "
+                f"via {stage1_model_used} (thinking={seg_thinking if use_two_stage else ana_thinking})..."
+            )
+            db.update_analysis_job(
+                job_id,
+                status="uploading",
+                total_segments=len(segments),
+                completed_segments=0,
+                progress_pct=20,
+                message=up_msg,
+            )
+            if tracker:
+                tracker.update(
+                    stage="uploading",
+                    mark_pill_done="proxy_clip",
+                    segments=(0, len(segments)),
+                    progress_pct=20 if manage_tracker_lifecycle else 52,
+                    message=up_msg,
+                )
+
+            # Clear previous AI-suggested plays once before checkpointing fresh segments (confirmed/manual plays are kept)
+            if replace_ai:
+                db.bulk_insert_plays(game_id, [], replace_ai=True)
+
+            max_seg_attempts = 1 + max(0, int(segment_max_retries))
+
+            for idx, seg in enumerate(segments, start=1):
+                _raise_if_cancelled(f"before Stage 1 segment {idx}/{len(segments)}")
+                base_pct = 20 + int(((idx - 1) / total_segs) * (25 if use_two_stage else 70))
+                seg_msg = (
+                    f"Stage 1: Detecting plays on segment {idx} of {len(segments)} "
+                    f"({seg.start_offset_sec:.0f}s–{seg.end_offset_sec:.0f}s) via {stage1_model_used}..."
+                )
+                db.update_analysis_job(job_id, status="analyzing", progress_pct=base_pct, message=seg_msg)
+                if tracker:
+                    t_pct = base_pct if manage_tracker_lifecycle else (52 + int(((idx - 1) / total_segs) * 18))
+                    tracker.update(
+                        stage="analyzing",
+                        segments=(idx, len(segments)),
+                        plays_detected=len(checkpointed_plays),
+                        progress_pct=t_pct,
+                        message=seg_msg,
+                    )
+
+                def _on_s1_retry(attempt: int, max_attempts: int, wait_sec: float, _exc: Exception) -> None:
+                    _raise_if_cancelled(f"during Stage 1 segment {idx} retry")
+                    retry_msg = (
+                        f"Stage 1 rate-limited (429) on segment {idx}/{len(segments)} — "
+                        f"retrying in {wait_sec:.0f}s (attempt {attempt + 1}/{max_attempts})..."
+                    )
+                    db.update_analysis_job(job_id, status="analyzing", message=retry_msg)
+                    if tracker:
+                        tracker.update(stage="analyzing", segments=(idx, len(segments)), message=retry_msg)
+
+                s1_kwargs: dict[str, Any] = {}
+                if use_two_stage:
+                    if s1_accepts_prompt:
+                        s1_kwargs["prompt"] = PLAY_SEGMENTATION_PROMPT
+                    if s1_accepts_thinking:
+                        s1_kwargs["thinking_level"] = seg_thinking
+                else:
+                    if s1_accepts_prompt:
+                        s1_kwargs["prompt"] = legacy_prompt
+                    if s1_accepts_playbook:
+                        s1_kwargs["playbook_files"] = playbook_files
+                    if s1_accepts_thinking:
+                        s1_kwargs["thinking_level"] = ana_thinking
+                if s1_accepts_vproc:
+                    s1_kwargs["video_processing_mode"] = effective_vproc_mode
+                seg_usage: dict[str, Any] = {}
+                if s1_accepts_usage:
+                    s1_kwargs["usage_out"] = seg_usage
+                if s1_accepts_on_retry:
+                    s1_kwargs["on_retry"] = _on_s1_retry
+                if s1_accepts_sleep:
+                    s1_kwargs["sleep_fn"] = sleep_fn
+                if s1_accepts_cancel:
+                    s1_kwargs["cancel_check"] = _is_job_cancelled
+
+                # Retry a failed segment (JSON parse/truncation/transient error) up to segment_max_retries times
+                seg_plays: list[dict[str, Any]] = []
+                for seg_attempt in range(1, max_seg_attempts + 1):
+                    _raise_if_cancelled(f"before Stage 1 segment {idx} attempt {seg_attempt}")
+                    try:
+                        seg_usage.clear()
+                        seg_plays = active_stage1_fn(seg, settings.gemini_api_key, stage1_model_used, **s1_kwargs)
+                        break
+                    except _JobCancelledError:
+                        raise
+                    except Exception as seg_exc:
+                        if seg_attempt >= max_seg_attempts:
+                            raise RuntimeError(
+                                f"Segment {idx}/{len(segments)} failed after {max_seg_attempts} attempt(s): {seg_exc}"
+                            ) from seg_exc
+                        wait_s = min(4.0, 1.5 * seg_attempt)
+                        err_retry_msg = (
+                            f"Stage 1: Segment {idx}/{len(segments)} error ({str(seg_exc)[:100]}) — "
+                            f"retrying (attempt {seg_attempt + 1}/{max_seg_attempts})..."
+                        )
+                        db.update_analysis_job(job_id, status="analyzing", message=err_retry_msg)
+                        if tracker:
+                            tracker.update(
+                                stage="analyzing",
+                                segments=(idx, len(segments)),
+                                plays_detected=len(checkpointed_plays),
+                                message=err_retry_msg,
+                            )
+                        _sleep_with_cancel(wait_s, sleep_fn, tracker=tracker)
+
+                _raise_if_cancelled(f"after Stage 1 segment {idx}/{len(segments)}")
+
+                if seg_usage.get("total_tokens") is not None:
+                    stage1_tokens_total += int(seg_usage["total_tokens"])
+                    stage1_tokens_seen = True
+
+                if use_two_stage:
+                    seg_plays, dropped_plays = filter_valid_stage1_plays(seg_plays, MIN_RAW_PLAY_DURATION_SEC)
+                    if dropped_plays:
+                        logger.info(
+                            "Stage 1 segment %d/%d: discarded %d invalid/short (<%.1fs) clip(s)",
+                            idx,
+                            len(segments),
+                            len(dropped_plays),
+                            MIN_RAW_PLAY_DURATION_SEC,
+                        )
+
+                seg_len = float(getattr(seg, "end_offset_sec", 0) - getattr(seg, "start_offset_sec", 0))
+                logger.info(
+                    "Stage 1 segment %d/%d (%.0fs, processing=%s, %s): %d valid live play(s) detected",
+                    idx,
+                    len(segments),
+                    seg_len,
+                    effective_vproc_mode,
+                    format_token_usage_log(seg_usage),
+                    len(seg_plays),
+                )
+
+                # Checkpoint this segment's plays into SQLite immediately (deduplicating overlap windows)
+                for play in sorted(seg_plays, key=lambda p: (p["start_sec"], -(p.get("ai_confidence") or 0.0))):
+                    overlap_match = next(
+                        (ex for ex in checkpointed_plays if abs(ex["start_sec"] - play["start_sec"]) <= 3.5),
+                        None,
+                    )
+                    if overlap_match is not None:
+                        if (play.get("ai_confidence") or 0.0) > (overlap_match.get("ai_confidence") or 0.0):
+                            updated_row = db.update_play(overlap_match["id"], play)
+                            if updated_row:
+                                overlap_match.update(updated_row)
+                    else:
+                        created_row = db.create_play(game_id, play)
+                        checkpointed_plays.append(created_row)
+                db.renumber_plays(game_id)
+
+                done_pct = 20 + int((idx / total_segs) * (25 if use_two_stage else 70))
+                done_msg = (
+                    f"Stage 1: Checkpointed segment {idx}/{len(segments)} ({len(checkpointed_plays)} plays saved in SQLite)."
+                )
+                db.update_analysis_job(
+                    job_id,
+                    completed_segments=idx,
+                    plays_detected=len(checkpointed_plays),
+                    progress_pct=done_pct,
+                    message=done_msg,
+                )
+                if tracker:
+                    t_pct = done_pct if manage_tracker_lifecycle else (52 + int((idx / total_segs) * 18))
+                    tracker.update(
+                        stage="analyzing",
+                        segments=(idx, len(segments)),
+                        plays_detected=len(checkpointed_plays),
+                        progress_pct=t_pct,
+                        message=done_msg,
+                    )
+
+                _raise_if_cancelled(f"end of Stage 1 segment {idx}/{len(segments)}")
 
         checkpointed_ids = {p["id"] for p in checkpointed_plays}
         target_plays = sorted(
@@ -2913,14 +3098,15 @@ def run_gemini_analysis_job(
             total_clips = len(target_plays)
             sliced_entries: list[tuple[dict[str, Any], Path]] = []
 
-            # Pad every validated play window (-2.0s / +3.5s, clamped, no overlap) in chronological order
-            video_duration = max((float(sg.end_offset_sec) for sg in segments), default=0.0) or None
-            padded_by_id = {pp["id"]: pp for pp in pad_play_window(target_plays, video_duration)}
-            for tp in target_plays:
-                pp = padded_by_id.get(tp["id"])
-                if pp and (pp["start_sec"] != tp["start_sec"] or pp["end_sec"] != tp["end_sec"]):
-                    db.update_play(tp["id"], {"start_sec": pp["start_sec"], "end_sec": pp["end_sec"]})
-                    tp["start_sec"], tp["end_sec"] = pp["start_sec"], pp["end_sec"]
+            # Pad Gemini Stage 1 windows (-2.0s / +3.5s); local Stage 1 already padded (-2.0s / +3.0s whistle or +2.0s calm)
+            if local_stats is None:
+                video_duration = max((float(sg.end_offset_sec) for sg in segments), default=0.0) or None
+                padded_by_id = {pp["id"]: pp for pp in pad_play_window(target_plays, video_duration)}
+                for tp in target_plays:
+                    pp = padded_by_id.get(tp["id"])
+                    if pp and (pp["start_sec"] != tp["start_sec"] or pp["end_sec"] != tp["end_sec"]):
+                        db.update_play(tp["id"], {"start_sec": pp["start_sec"], "end_sec": pp["end_sec"]})
+                        tp["start_sec"], tp["end_sec"] = pp["start_sec"], pp["end_sec"]
             # Final sort + sequential play_number (1, 2, 3...) strictly by start_sec before slicing
             db.renumber_plays(game_id)
             target_plays = sorted(
@@ -3037,9 +3223,14 @@ def run_gemini_analysis_job(
             )
             slice_note = f", sliced in {slice_elapsed_sec:.1f}s" if target_plays else ""
             trial_done_note = f", trial={effective_max_trial}s" if effective_max_trial > 0 else ""
+            s1_label = (
+                f"local (whistle={local_stats['whistle_trimmed_count']}, motion={local_stats['motion_fallback_count']}, cache_hit={local_stats['cache_hit']})"
+                if local_stats is not None
+                else seg_model
+            )
             final_msg = (
                 f"Detected, sliced & analysed {len(deduped)} play(s) "
-                f"(Stage 1: {seg_model} → Stage 2: {ana_model}, processing={effective_vproc_mode}, "
+                f"(Stage 1: {s1_label} → Stage 2: {ana_model}, processing={effective_vproc_mode}, "
                 f"batch={stage2_batch_size}{trial_done_note}{slice_note}{combined_tokens_note}){ctx_note}{missing_note}. "
                 "Temporary proxies & batch reels cleaned up."
             )
@@ -3442,15 +3633,26 @@ def _run_stage2_analysis_entries(
 
         # Persist all mapped play_ids back to SQLite
         for pid, tagged in accumulated.items():
+            tightened_flag = bool(tagged.get("_tightened_bounds"))
             update_fields = {
                 k: v
                 for k, v in tagged.items()
-                if k not in ("play_id", "start_sec", "end_sec", "clip_path", "play_number")
+                if k not in ("play_id", "start_sec", "end_sec", "clip_path", "play_number", "_tightened_bounds")
             }
             if update_fields.get("stage2_status") not in ("dead_ball", "done"):
                 _mark_dead_ball_if_detected(update_fields, raw_item=tagged)
             if update_fields:
                 existing_row = db.get_play(pid)
+                if tightened_flag and existing_row:
+                    t_s = float(tagged.get("start_sec", existing_row["start_sec"]))
+                    t_e = float(tagged.get("end_sec", existing_row["end_sec"]))
+                    if (
+                        t_s >= float(existing_row["start_sec"])
+                        and t_e <= float(existing_row["end_sec"])
+                        and (t_e - t_s) >= 2.0
+                    ):
+                        update_fields["start_sec"] = round(t_s, 2)
+                        update_fields["end_sec"] = round(t_e, 2)
                 if existing_row and existing_row.get("dd_locked"):
                     update_fields.pop("down", None)
                     update_fields.pop("distance", None)
