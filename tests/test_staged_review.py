@@ -112,19 +112,19 @@ def test_full_pipeline_with_stubbed_model(tmp_path: Path):
         assert p["phase"] == "Offense" and p["play_type"] == "Pass" and p["result"] == "Complete"
         assert p["review_stages"] == "2,3" and p["stage2_status"] == "done"
         assert p["jersey_number"] == "7" and (p["end_sec"] - p["start_sec"]) < 12.0  # bounds tightened
-    # Verify at 2 fps on flash-lite, tag at 6 fps on 3.8-flash; no D&D yet (opt-in)
+    # Verify at 2 fps and tag at 6 fps on flash-lite by default; no D&D yet (opt-in)
     assert ("VerifySchema", settings.staged_fps_s2, "models/gemini-3.5-flash-lite") in calls
-    assert ("TagSchema", settings.staged_fps_s3, "models/gemini-3.8-flash") in calls
+    assert ("TagSchema", settings.staged_fps_s3, "models/gemini-3.5-flash-lite") in calls
     assert all(s != "DownDistanceSchema" for s, _, _ in calls)
 
-    # Pass 4 on demand, honoring dd_locked, using 3.8-flash
+    # Pass 4 on demand, honoring dd_locked, using flash-lite by default
     db.update_play(p2["id"], {"dd_locked": 1, "down": 1, "distance": 10})
     sr.run_staged_review(
         db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[4],
         model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, stage_call_fn=fake,
         sleep_fn=lambda s: None,
     )
-    assert ("DownDistanceSchema", settings.staged_fps_s4, "models/gemini-3.8-flash") in calls
+    assert ("DownDistanceSchema", settings.staged_fps_s4, "models/gemini-3.5-flash-lite") in calls
     d1, d2 = db.get_play(p1["id"]), db.get_play(p2["id"])
     assert (d1["down"], d1["distance"], d1["ai_dd_confidence"]) == (3, 6, "high")
     assert (d2["down"], d2["distance"]) == (1, 10) and d2["ai_down"] == 3  # locked D&D untouched

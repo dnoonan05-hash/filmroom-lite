@@ -714,7 +714,7 @@ def run_staged_review(
                 stop_msg = (
                     f"Pass {stage} ({label}) stopped early: daily Gemini API quota exhausted for {stage_model} "
                     f"({remaining} remaining clip(s) skipped; completed clips saved). "
-                    f"Switch STAGED_MODEL_S{stage} in .env (e.g. models/gemini-3.5-flash) or wait for daily quota reset, "
+                    f"Switch STAGED_MODEL_S{stage} in .env (e.g. models/gemini-3.5-flash-lite) or wait for daily quota reset, "
                     f"then re-run Pass {stage}."
                 )
                 logger.error("Staged pass %d aborted on play_id=%s: %s", stage, play["id"], stop_msg)
