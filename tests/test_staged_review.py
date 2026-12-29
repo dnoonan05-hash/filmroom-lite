@@ -81,6 +81,7 @@ def test_explain_stage_ineligibility():
 
 
 def test_full_pipeline_with_stubbed_model(tmp_path: Path):
+    sr.clear_model_quota_cooldowns()
     db = Database(tmp_path / "x.db")
     settings, g, entries = _mk(db, tmp_path)
     job = db.create_analysis_job(g["id"])
@@ -112,19 +113,19 @@ def test_full_pipeline_with_stubbed_model(tmp_path: Path):
         assert p["phase"] == "Offense" and p["play_type"] == "Pass" and p["result"] == "Complete"
         assert p["review_stages"] == "2,3" and p["stage2_status"] == "done"
         assert p["jersey_number"] == "7" and (p["end_sec"] - p["start_sec"]) < 12.0  # bounds tightened
-    # Verify at 2 fps and tag at 6 fps on flash-lite by default; no D&D yet (opt-in)
+    # Verify at 2 fps on flash-lite, tag at 6 fps starting on 3.8-flash (step-down chain); no D&D yet
     assert ("VerifySchema", settings.staged_fps_s2, "models/gemini-3.5-flash-lite") in calls
-    assert ("TagSchema", settings.staged_fps_s3, "models/gemini-3.5-flash-lite") in calls
+    assert ("TagSchema", settings.staged_fps_s3, "models/gemini-3.8-flash") in calls
     assert all(s != "DownDistanceSchema" for s, _, _ in calls)
 
-    # Pass 4 on demand, honoring dd_locked, using flash-lite by default
+    # Pass 4 on demand, honoring dd_locked, starting on 3.8-flash
     db.update_play(p2["id"], {"dd_locked": 1, "down": 1, "distance": 10})
     sr.run_staged_review(
         db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[4],
         model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, stage_call_fn=fake,
         sleep_fn=lambda s: None,
     )
-    assert ("DownDistanceSchema", settings.staged_fps_s4, "models/gemini-3.5-flash-lite") in calls
+    assert ("DownDistanceSchema", settings.staged_fps_s4, "models/gemini-3.8-flash") in calls
     d1, d2 = db.get_play(p1["id"]), db.get_play(p2["id"])
     assert (d1["down"], d1["distance"], d1["ai_dd_confidence"]) == (3, 6, "high")
     assert (d2["down"], d2["distance"]) == (1, 10) and d2["ai_down"] == 3  # locked D&D untouched
@@ -406,6 +407,8 @@ def test_cancel_buttons_wired_and_daily_quota_fails_fast(tmp_path: Path):
     from backend import gemini_analyzer as ga
     from backend.pipeline_status import PipelineTracker
 
+    sr.clear_model_quota_cooldowns()
+
     # 1) Frontend binds both Cancel buttons to cancelPipelineJob
     app_js = (Path(__file__).resolve().parents[1] / "static" / "app.js").read_text(encoding="utf-8")
     assert '$("btnGlobalPipelineCancel").addEventListener("click", cancelPipelineJob)' in app_js
@@ -450,9 +453,12 @@ def test_cancel_buttons_wired_and_daily_quota_fails_fast(tmp_path: Path):
         )
     assert sleeps == []
 
-    # 4) Staged review aborts remaining clips on daily quota exhaustion & preserves completed clips
+    # 4) Staged review aborts remaining clips when all models in chain hit daily quota & preserves completed clips
+    from dataclasses import replace
+
     db = Database(tmp_path / "dq.db")
     settings, g, entries = _mk(db, tmp_path, n=3)
+    settings = replace(settings, staged_model_s3="models/gemini-3.8-flash")
     for p, _ in entries:
         db.update_play(p["id"], {"review_stages": "2", "phase": "Offense"})
     job = db.create_analysis_job(g["id"])
@@ -477,6 +483,7 @@ def test_cancel_buttons_wired_and_daily_quota_fails_fast(tmp_path: Path):
     assert "Daily quota exhausted" in db.get_play(entries[1][0]["id"])["notes"]
 
     # 5) Staged review aborts mid-retry when tracker.request_cancel() is called
+    sr.clear_model_quota_cooldowns()
     tracker = PipelineTracker()
     tracker.start(job_type="staged_review", title="CancelTest", game_id=g["id"])
     retry_attempts = 0
@@ -494,3 +501,102 @@ def test_cancel_buttons_wired_and_daily_quota_fails_fast(tmp_path: Path):
             tracker=tracker, stage_call_fn=fail_transient_and_cancel, sleep_fn=lambda _: None,
         )
     assert retry_attempts == 1
+    sr.clear_model_quota_cooldowns()
+
+
+def test_model_step_down_ladder_on_quota_404_and_503(tmp_path: Path):
+    from backend import gemini_analyzer as ga
+
+    sr.clear_model_quota_cooldowns()
+    try:
+        db = Database(tmp_path / "ladder.db")
+        settings, g, entries = _mk(db, tmp_path, n=3)
+        for p, _ in entries:
+            db.update_play(p["id"], {"review_stages": "2", "phase": "Offense"})
+        job = db.create_analysis_job(g["id"])
+
+        assert sr.resolve_stage_model_chain(settings, 3, "m") == [
+            "models/gemini-3.8-flash",
+            "models/gemini-3.6-flash",
+            "models/gemini-3.5-flash-lite",
+        ]
+
+        attempts: list[tuple[str, str]] = []
+        daily_429 = RuntimeError(
+            "429 RESOURCE_EXHAUSTED: Generate content requests per day limit exceeded. Please retry in 12h30m0s."
+        )
+        not_found_404 = RuntimeError("404 NOT_FOUND: models/gemini-3.6-flash is not found for API version v1beta")
+
+        def ladder_stub(**kw):
+            stem = Path(kw["clip_path"]).stem
+            m = kw["model_name"]
+            attempts.append((stem, m))
+            if stem == "c0":
+                return {"play_type": "Run", "result": "Gain", "direction": "Middle", "yards_gained": 4, "confidence": 0.9}
+            if m == "models/gemini-3.8-flash":
+                raise daily_429
+            if m == "models/gemini-3.6-flash":
+                raise not_found_404
+            return {"play_type": "Pass", "result": "Complete", "direction": "Right", "yards_gained": 11, "confidence": 0.85}
+
+        tok: dict = {}
+        failed = sr.run_staged_review(
+            db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[3],
+            model_name="m", rpm_delay_sec=0, team_profile={}, game_context={},
+            stage_call_fn=ladder_stub, sleep_fn=lambda _: None, tokens_summary_out=tok,
+        )
+        assert failed == []
+        # c0 -> 3.8-flash ok; c1 -> 3.8-flash (429 daily) -> 3.6-flash (404) -> 3.5-flash-lite ok;
+        # c2 -> goes straight to 3.5-flash-lite (sticky step-down, no wasted calls!)
+        assert attempts == [
+            ("c0", "models/gemini-3.8-flash"),
+            ("c1", "models/gemini-3.8-flash"),
+            ("c1", "models/gemini-3.6-flash"),
+            ("c1", "models/gemini-3.5-flash-lite"),
+            ("c2", "models/gemini-3.5-flash-lite"),
+        ]
+        assert tok["models_used"][3] == ["models/gemini-3.8-flash", "models/gemini-3.5-flash-lite"]
+        assert db.get_play(entries[1][0]["id"])["play_type"] == "Pass"
+        assert db.get_play(entries[2][0]["id"])["play_type"] == "Pass"
+        assert sr.is_model_on_cooldown("models/gemini-3.8-flash")
+        assert sr.is_model_on_cooldown("models/gemini-3.6-flash")
+        assert not sr.is_model_on_cooldown("models/gemini-3.5-flash-lite")
+
+        # Subsequent job skips cooled-down 3.8-flash & 3.6-flash immediately
+        next_calls: list[str] = []
+        sr.run_staged_review(
+            db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries[:1], stages=[3],
+            model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, force=True,
+            stage_call_fn=lambda **kw: (
+                next_calls.append(kw["model_name"])
+                or {"play_type": "Run", "result": "Gain", "direction": "Left", "yards_gained": 3, "confidence": 0.8}
+            ),
+            sleep_fn=lambda _: None,
+        )
+        assert next_calls == ["models/gemini-3.5-flash-lite"]
+
+        # Transient 503 falls back for that clip only without permanently benching the primary model
+        sr.clear_model_quota_cooldowns()
+        s503_calls: list[tuple[str, str]] = []
+
+        def transient_503_stub(**kw):
+            stem = Path(kw["clip_path"]).stem
+            m = kw["model_name"]
+            s503_calls.append((stem, m))
+            if stem == "c0" and m == "models/gemini-3.8-flash":
+                raise RuntimeError("503 UNAVAILABLE")
+            return {"play_type": "Run", "result": "Gain", "direction": "Left", "yards_gained": 6, "confidence": 0.8}
+
+        failed2 = sr.run_staged_review(
+            db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries[:2], stages=[3],
+            model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, force=True,
+            stage_call_fn=transient_503_stub, sleep_fn=lambda _: None,
+        )
+        assert failed2 == []
+        # c0 fell back to 3.6-flash after 3.8-flash 503 retries; c1 returned to primary 3.8-flash
+        assert ("c0", "models/gemini-3.6-flash") in s503_calls
+        assert ("c1", "models/gemini-3.8-flash") in s503_calls
+        assert not sr.is_model_on_cooldown("models/gemini-3.8-flash")
+        assert ga.extract_daily_quota_cooldown_sec(daily_429) == 12 * 3600 + 30 * 60
+    finally:
+        sr.clear_model_quota_cooldowns()

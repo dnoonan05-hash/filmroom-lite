@@ -520,14 +520,66 @@ def explain_stage_ineligibility(
     return detail, can_force
 
 
-def resolve_stage_model(settings: Any, stage: int, fallback_model: str) -> str:
-    """Resolve the Gemini model for a specific staged pass (2/3/4), falling back to `fallback_model`."""
+_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def clear_model_quota_cooldowns() -> None:
+    """Clear in-memory model quota cooldowns (primarily for tests)."""
+    _MODEL_COOLDOWN_UNTIL.clear()
+
+
+def is_model_on_cooldown(model_name: str, *, now: float | None = None) -> bool:
+    """Return True if `model_name` is temporarily benched due to daily quota exhaustion or 404."""
+    cur = time.monotonic() if now is None else now
+    until = _MODEL_COOLDOWN_UNTIL.get(model_name)
+    if until is None:
+        return False
+    if cur >= until:
+        _MODEL_COOLDOWN_UNTIL.pop(model_name, None)
+        return False
+    return True
+
+
+def mark_model_cooldown(model_name: str, cooldown_sec: float, reason: str = "") -> None:
+    """Bench `model_name` in memory for `cooldown_sec` seconds so subsequent clips/jobs skip it."""
+    secs = max(60.0, float(cooldown_sec))
+    _MODEL_COOLDOWN_UNTIL[model_name] = time.monotonic() + secs
+    logger.warning(
+        "Staged review: benching %s for %.0fm (%s)",
+        model_name,
+        secs / 60.0,
+        reason or "quota/unavailable",
+    )
+
+
+def _normalize_model_name(name: str) -> str:
+    cleaned = str(name or "").strip()
+    if cleaned and not cleaned.startswith("models/"):
+        cleaned = f"models/{cleaned}"
+    return cleaned
+
+
+def resolve_stage_model_chain(settings: Any, stage: int, fallback_model: str) -> list[str]:
+    """Resolve the ordered fallback ladder of Gemini models for a staged pass (2/3/4)."""
     attr = {2: "staged_model_s2", 3: "staged_model_s3", 4: "staged_model_s4"}.get(stage)
     raw = str(getattr(settings, attr, "") or "").strip() if attr else ""
-    chosen = raw or str(fallback_model or "").strip()
-    if chosen and not chosen.startswith("models/"):
-        chosen = f"models/{chosen}"
-    return chosen
+    source = raw or str(fallback_model or "").strip()
+    chain: list[str] = []
+    for part in source.split(","):
+        norm = _normalize_model_name(part)
+        if norm and norm not in chain:
+            chain.append(norm)
+    if not chain:
+        fb = _normalize_model_name(fallback_model)
+        if fb:
+            chain.append(fb)
+    return chain
+
+
+def resolve_stage_model(settings: Any, stage: int, fallback_model: str) -> str:
+    """Resolve the primary Gemini model for a specific staged pass (2/3/4), falling back to `fallback_model`."""
+    chain = resolve_stage_model_chain(settings, stage, fallback_model)
+    return chain[0] if chain else ""
 
 
 def run_staged_review(
@@ -558,6 +610,7 @@ def run_staged_review(
     failed: list[int] = []
     total_tokens = 0
     tokens_seen = False
+    models_used_by_stage: dict[int, list[str]] = {}
     last_call: float | None = None
     game_row = db.get_game(game_id) if hasattr(db, "get_game") else None
     source_video_path = Path(game_row["video_path"]) if game_row and game_row.get("video_path") else None
@@ -581,7 +634,19 @@ def run_staged_review(
         logger.info("Staged review pass %d (%s): %d/%d clip(s) eligible", stage, label, len(work), len(entries))
         fps = {2: settings.staged_fps_s2, 3: settings.staged_fps_s3, 4: settings.staged_fps_s4}[stage]
         thinking = {2: settings.staged_thinking_s2, 3: settings.staged_thinking_s3, 4: settings.staged_thinking_s4}[stage]
-        stage_model = resolve_stage_model(settings, stage, model_name)
+        full_chain = resolve_stage_model_chain(settings, stage, model_name)
+        skipped_cool = [m for m in full_chain if is_model_on_cooldown(m)]
+        active_chain = [m for m in full_chain if not is_model_on_cooldown(m)] or [full_chain[-1]]
+        if skipped_cool:
+            logger.info(
+                "Staged pass %d (%s): skipping cooled-down model(s) %s; starting at %s",
+                stage,
+                label,
+                skipped_cool,
+                active_chain[0],
+            )
+        chain_idx = 0
+        used_for_stage = models_used_by_stage.setdefault(stage, [])
 
         for idx, (play, clip) in enumerate(work, start=1):
             if cancelled():
@@ -590,6 +655,7 @@ def run_staged_review(
                 wait = rpm_delay_sec - (time.monotonic() - last_call)
                 if wait > 0.05:
                     ga._sleep_with_cancel(wait, sleep_fn, tracker=tracker)
+            stage_model = active_chain[chain_idx]
             msg = f"Pass {stage} ({label}): clip {idx} of {len(work)} via {stage_model} (fps={fps}, thinking={thinking})..."
             logger.info(msg)
             pct = 55 + int((stages.index(stage) + idx / max(1, len(work))) / len(stages) * 38)
@@ -617,38 +683,82 @@ def run_staged_review(
                 ):
                     res = None
                     last_exc: Exception | None = None
-                    for attempt in range(1, STAGED_MAX_RETRIES + 2):
-                        if cancelled():
-                            raise ga._JobCancelledError("Job cancelled by user during staged review.")
-                        try:
-                            call_kwargs = dict(kwargs)
-                            if call_fn_accepts_cancel:
-                                call_kwargs["cancel_check"] = cancelled
-                            res = call_fn(
-                                api_key=settings.gemini_api_key,
-                                model_name=stage_model,
-                                clip_path=clip,
-                                prompt=prompt,
-                                schema=schema,
-                                thinking_level=thinking,
-                                fps=fps,
-                                usage_out=usage,
-                                sleep_fn=cancellable_sleep if tracker is not None else sleep_fn,
-                                **call_kwargs,
-                            )
-                            break
-                        except ga._JobCancelledError:
-                            raise
-                        except Exception as exc:  # noqa: BLE001
-                            last_exc = exc
-                            if ga.is_daily_quota_exhausted_error(exc):
-                                raise ga.DailyQuotaExhaustedError(str(exc)) from exc
-                            if attempt > STAGED_MAX_RETRIES or not ga.is_retryable_stage2_error(exc):
+                    model_idx = chain_idx
+                    while model_idx < len(active_chain):
+                        stage_model = active_chain[model_idx]
+                        step_down_reason: str | None = None
+                        for attempt in range(1, STAGED_MAX_RETRIES + 2):
+                            if cancelled():
+                                raise ga._JobCancelledError("Job cancelled by user during staged review.")
+                            try:
+                                call_kwargs = dict(kwargs)
+                                if call_fn_accepts_cancel:
+                                    call_kwargs["cancel_check"] = cancelled
+                                res = call_fn(
+                                    api_key=settings.gemini_api_key,
+                                    model_name=stage_model,
+                                    clip_path=clip,
+                                    prompt=prompt,
+                                    schema=schema,
+                                    thinking_level=thinking,
+                                    fps=fps,
+                                    usage_out=usage,
+                                    sleep_fn=cancellable_sleep if tracker is not None else sleep_fn,
+                                    **call_kwargs,
+                                )
                                 break
-                            backoff = min(30.0, 4.0 * 2 ** (attempt - 1))
-                            logger.warning("Staged pass %d play_id=%s attempt %d failed (%s); retry in %.0fs",
-                                           stage, play["id"], attempt, str(exc)[:100], backoff)
-                            ga._sleep_with_cancel(backoff, sleep_fn, tracker=tracker)
+                            except ga._JobCancelledError:
+                                raise
+                            except Exception as exc:  # noqa: BLE001
+                                last_exc = exc
+                                if ga.is_daily_quota_exhausted_error(exc):
+                                    mark_model_cooldown(
+                                        stage_model,
+                                        ga.extract_daily_quota_cooldown_sec(exc),
+                                        reason="daily quota exhausted",
+                                    )
+                                    chain_idx = max(chain_idx, model_idx + 1)
+                                    if model_idx + 1 < len(active_chain):
+                                        step_down_reason = "daily quota exhausted"
+                                        break
+                                    raise ga.DailyQuotaExhaustedError(str(exc)) from exc
+                                if ga.is_model_unavailable_error(exc):
+                                    mark_model_cooldown(stage_model, 86400.0, reason="model unavailable (404)")
+                                    chain_idx = max(chain_idx, model_idx + 1)
+                                    if model_idx + 1 < len(active_chain):
+                                        step_down_reason = "model unavailable (404)"
+                                        break
+                                    break
+                                if attempt > STAGED_MAX_RETRIES or not ga.is_retryable_stage2_error(exc):
+                                    if ga.is_retryable_stage2_error(exc) and model_idx + 1 < len(active_chain):
+                                        step_down_reason = f"transient error ({str(exc)[:60]})"
+                                    break
+                                backoff = min(30.0, 4.0 * 2 ** (attempt - 1))
+                                logger.warning("Staged pass %d play_id=%s (%s) attempt %d failed (%s); retry in %.0fs",
+                                               stage, play["id"], stage_model, attempt, str(exc)[:100], backoff)
+                                ga._sleep_with_cancel(backoff, sleep_fn, tracker=tracker)
+                        if res is not None:
+                            if stage_model not in used_for_stage:
+                                used_for_stage.append(stage_model)
+                            break
+                        if step_down_reason and model_idx + 1 < len(active_chain):
+                            next_model = active_chain[model_idx + 1]
+                            step_msg = (
+                                f"Pass {stage} ({label}): {stage_model} {step_down_reason} -> "
+                                f"stepping down to {next_model} (clip {idx}/{len(work)})..."
+                            )
+                            logger.warning(step_msg)
+                            db.update_analysis_job(job_id, status="analyzing", progress_pct=min(93, pct), message=step_msg)
+                            if tracker:
+                                tracker.update(
+                                    stage="analyzing",
+                                    clips=(idx - 1, len(work)),
+                                    plays_detected=len(entries),
+                                    message=step_msg,
+                                )
+                            model_idx += 1
+                            continue
+                        break
                     if res is None:
                         raise last_exc or RuntimeError("no result")
                 if usage.get("total_tokens") is not None:
@@ -711,16 +821,18 @@ def run_staged_review(
                     {"needs_review": 1, "notes": _append_note(str(fresh.get("notes") or ""), err),
                      **({"stage2_status": "stage2_error"} if stage == 2 else {})},
                 )
+                tried_models = " -> ".join(full_chain)
                 stop_msg = (
-                    f"Pass {stage} ({label}) stopped early: daily Gemini API quota exhausted for {stage_model} "
+                    f"Pass {stage} ({label}) stopped early: daily Gemini API quota exhausted across {tried_models} "
                     f"({remaining} remaining clip(s) skipped; completed clips saved). "
-                    f"Switch STAGED_MODEL_S{stage} in .env (e.g. models/gemini-3.5-flash-lite) or wait for daily quota reset, "
+                    f"Add another model to STAGED_MODEL_S{stage} in .env or wait for daily quota reset, "
                     f"then re-run Pass {stage}."
                 )
                 logger.error("Staged pass %d aborted on play_id=%s: %s", stage, play["id"], stop_msg)
                 if tokens_summary_out is not None:
                     tokens_summary_out["total_tokens"] = total_tokens
                     tokens_summary_out["seen"] = tokens_seen
+                    tokens_summary_out["models_used"] = models_used_by_stage
                 raise ga.DailyQuotaExhaustedError(stop_msg) from exc
             except Exception as exc:  # noqa: BLE001
                 failed.append(int(play["id"]))
@@ -736,6 +848,7 @@ def run_staged_review(
     if tokens_summary_out is not None:
         tokens_summary_out["total_tokens"] = total_tokens
         tokens_summary_out["seen"] = tokens_seen
+        tokens_summary_out["models_used"] = models_used_by_stage
     return failed
 
 
@@ -812,10 +925,18 @@ def run_staged_review_job(
 
             recompute_all_calculated_dd(db, game_id, update_unlocked_active=True)
         tok_note = f", total_tokens={tok['total_tokens']}" if tok.get("seen") else ""
+        models_used = tok.get("models_used") or {}
+
+        def _stage_model_label(st: int) -> str:
+            used = models_used.get(st) or []
+            if used:
+                return " -> ".join(used)
+            return resolve_stage_model(settings, st, gcfg["analysis_model"])
+
         model_label = (
-            resolve_stage_model(settings, stages[0], gcfg["analysis_model"])
+            _stage_model_label(stages[0])
             if len(stages) == 1
-            else ", ".join(f"S{s}={resolve_stage_model(settings, s, gcfg['analysis_model'])}" for s in stages)
+            else ", ".join(f"S{s}={_stage_model_label(s)}" for s in stages)
         )
         final = f"Pass {stage_txt} complete via {model_label}{tok_note}" + (
             f" ({len(failed)} clip(s) flagged: {failed})." if failed else "."

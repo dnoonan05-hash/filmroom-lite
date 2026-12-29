@@ -1433,9 +1433,50 @@ def is_daily_quota_exhausted_error(exc: Exception) -> bool:
     return False
 
 
+def is_model_unavailable_error(exc: Exception) -> bool:
+    """Return True when Gemini reports a model is 404 / not found / deprecated."""
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if val == 404 or str(val) == "404":
+            return True
+    resp = getattr(exc, "response", None)
+    if resp is not None and getattr(resp, "status_code", None) == 404:
+        return True
+    upper = str(exc).upper()
+    return any(
+        tok in upper
+        for tok in (
+            "404 NOT_FOUND",
+            "IS NOT FOUND FOR API VERSION",
+            "MODEL NOT FOUND",
+            "NOT SUPPORTED FOR GENERATECONTENT",
+            "NO LONGER AVAILABLE",
+            "HAS BEEN DEPRECATED",
+        )
+    )
+
+
+def extract_daily_quota_cooldown_sec(exc: Exception, default_sec: float = 3600.0) -> float:
+    """Parse hours/minutes/seconds retry delay from a daily 429 message for model cooldown."""
+    msg = str(exc)
+    m = re.search(
+        r"retry\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m(?!s))?\s*(?:(\d+(?:\.\d+)?)\s*s)?",
+        msg,
+        re.IGNORECASE,
+    )
+    if m and any(m.groups()):
+        hrs = int(m.group(1) or 0)
+        mins = int(m.group(2) or 0)
+        secs = float(m.group(3) or 0.0)
+        total = hrs * 3600.0 + mins * 60.0 + secs
+        if total >= 60.0:
+            return min(86400.0, total)
+    return float(default_sec)
+
+
 def is_retryable_stage2_error(exc: Exception) -> bool:
     """Return True for transient Stage 2 errors (timeout, 429, 503, JSON parse errors)."""
-    if is_daily_quota_exhausted_error(exc):
+    if is_daily_quota_exhausted_error(exc) or is_model_unavailable_error(exc):
         return False
     if isinstance(exc, (TimeoutError, FuturesTimeoutError, httpx.TimeoutException, json.JSONDecodeError)):
         return True
