@@ -354,12 +354,13 @@ def _has(play: dict[str, Any], stage: int) -> bool:
 
 def eligible_for_stage(play: dict[str, Any], stage: int, force: bool = False) -> bool:
     """Whether `play` should run `stage` (2 gates 3 and 4; dead balls and confirmed plays are skipped)."""
-    if str(play.get("status") or "") == "confirmed":
-        return False
+    confirmed = str(play.get("status") or "") == "confirmed"
     dead = str(play.get("stage2_status") or "").lower() == "dead_ball"
     if stage == 2:
-        return force or not _has(play, 2)
-    if not _has(play, 2) or dead:
+        # A human-confirmed play is already verified; only re-verify when forced.
+        return force or (not confirmed and not _has(play, 2))
+    # Passes 3/4: confirmed plays count as verified (and override a dead-ball tag).
+    if not confirmed and (not _has(play, 2) or dead):
         return False
     if stage == 4 and str(play.get("phase") or "") == "Special Teams":
         return False
@@ -539,8 +540,6 @@ def run_staged_review_job(
         video_path = Path(game["video_path"]) if game.get("video_path") else None
         entries: list[tuple[dict[str, Any], Path]] = []
         for play in db.list_plays(game_id):
-            if str(play.get("status") or "") == "confirmed":
-                continue
             clip = (
                 Path(play["clip_path"])
                 if play.get("clip_path")

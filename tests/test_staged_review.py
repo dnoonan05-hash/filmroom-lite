@@ -37,7 +37,12 @@ def test_eligibility_gating():
     assert not sr.eligible_for_stage({**v, "phase": "Special Teams"}, 4)
     assert not sr.eligible_for_stage({**v, "review_stages": "2,3"}, 3)
     assert sr.eligible_for_stage({**v, "review_stages": "2,3"}, 3, force=True)
-    assert not sr.eligible_for_stage({**base, "status": "confirmed"}, 2)
+    conf = {**base, "status": "confirmed"}
+    assert not sr.eligible_for_stage(conf, 2) and sr.eligible_for_stage(conf, 2, force=True)
+    # Human-confirmed plays can go straight to passes 3/4 without a Pass 2 result
+    assert sr.eligible_for_stage(conf, 3) and sr.eligible_for_stage(conf, 4)
+    assert sr.eligible_for_stage({**conf, "stage2_status": "dead_ball"}, 3)
+    assert not sr.eligible_for_stage({**conf, "review_stages": "3"}, 3)
     assert sr.parse_stages("2, 3,9") == [2, 3]
 
 
