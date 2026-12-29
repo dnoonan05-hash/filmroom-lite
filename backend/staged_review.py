@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -207,6 +208,10 @@ def build_tag_prompt(
         "   - On Kickoff, Punt, PAT, or Field Goal -> phase=\"Special Teams\".\n"
         "   - If jerseys are truly unreadable -> phase=\"Unknown\". If the opponent's jersey color snaps the ball, phase MUST be \"Defense\".\n"
         "   - Use the crisp full-resolution PRE-SNAP still (when attached) to verify jersey color of the isolated QB/RB/Punter and punter depth (8-15 yds vs 4-6 yd shotgun), and the END-OF-PLAY still to verify tackle pile / ball location / referee signal.\n"
+        "VEO CAMERA CUES (auto-panning tripod camera tracks where the ball goes — use alongside player/OL action):\n"
+        "   - Fast sustained whip-pan (30-50+ yds) with no tackle near the LOS -> strongly consider `Punt`, `Kickoff`, or `Deep Pass`.\n"
+        "   - Camera parked tight on the box / LOS -> strongly consider `Inside Run`, `Sack`, or short in-the-box action.\n"
+        "   - Immediate fast lateral pan right off the snap -> strongly consider `WR Screen`, `Swing/Flat Pass`, `Outside Toss`, or `Rollout`.\n"
         "3. SPECIAL TEAMS FIRST (check BEFORE Pass/Run!):\n"
         "   - `Kickoff`: `kickoff_line` sprinting 20+ yds downfield in coverage lanes toward deep returners. NEVER tag a kick return as `Run`.\n"
         "   - `Punt`: if `pre_snap_set=\"punt_deep\"` OR you see a long snap 12-15 yds straight back, leg swing (including "
@@ -218,9 +223,12 @@ def build_tag_prompt(
         "   - `Sack`: OL retreats to pass-block + QB drops back looking downfield to throw, and defenders tackle the QB "
         "BEHIND the original line of scrimmage before any throw -> `play_type=\"Pass\"`, `result=\"Sack\"`, negative yards (NEVER `Run`).\n"
         "   - `Incomplete Pass`: if OL pass-sets/retreats (or QB drops/rolls to throw) and NOBODY is physically tackled "
-        "downfield — players simply slow down, stop running, peel back toward the huddle/LOS, or an official waves arms "
-        "horizontally -> `play_type=\"Pass\"`, `result=\"Incomplete\"`, `yards_gained=0`. NEVER invent a 3-8 yd `Run / Gain` "
+        "downfield — players simply slow down, stop running, peel back toward the huddle/LOS, an official waves arms "
+        "horizontally, or everyone walks straight back to the exact same yard line (LOS) without chains moving -> "
+        "`play_type=\"Pass\"`, `result=\"Incomplete\"`, `yards_gained=0`. NEVER invent a 3-8 yd `Run / Gain` "
         "when no ball carrier was actually tackled!\n"
+        "   - `Turnover (INT / Fumble)`: sudden reversal of field movement followed by sidelines swapping Offense <-> Defense "
+        "on the next play; tag `INT` or `Fumble` accordingly.\n"
         "5. PERIMETER & SCREEN vs. RUN (check WHERE the tackled/chased ball carrier started):\n"
         "   - `Screen` (WR Screen): ball carrier started WIDE near the numbers/sideline (10-20 yds laterally from QB) "
         "and defenders rally to tackle THAT wide receiver upfield (other WRs stalk-block; OL may block forward/release) -> `Screen`, NEVER `Run`.\n"
@@ -228,9 +236,11 @@ def build_tag_prompt(
         "   - Decoy motion vs. Jet Sweep: if a WR motions across in front of the QB, ONLY tag `Run` (sweep) if defenders "
         "actually chase & tackle THAT motion WR on the edge; if defenders converge on an RB inside or a downfield WR, the motion was a fake.\n"
         "6. PASS vs. RPO vs. RUN:\n"
-        "   - `Pass`: OL pass-sets vertically (retreating) + WRs run routes downfield (includes play-action).\n"
+        "   - `Pass`: OL pass-sets vertically (retreating) + WRs run routes downfield (includes play-action bootleg where "
+        "the QB fakes one way and rolls hard the opposite way with eyes downfield).\n"
         "   - `RPO`: OL fires forward (run-blocking) + belly mesh, then QB pulls and throws quick (if RB keeps it = `Run`).\n"
-        "   - `Run`: RB starts in the backfield next to the QB and takes handoff/toss (or QB scrambles/keeps past LOS, "
+        "   - `Run`: interior OL pulling laterally behind the line into a hole (Power/Counter) = `Run`, NEVER `Pass`. "
+        "Also RB starts in the backfield next to the QB and takes handoff/toss (or QB scrambles/keeps past LOS, "
         "or confirmed jet sweep) and is physically tackled/pushed OOB with NO pass thrown.\n"
         "NEVER default to Run when unclear: use play_type=\"Unknown\".\n\n"
         "Then output:\n"
@@ -314,6 +324,192 @@ def extract_clip_keyframes_jpeg(clip_path: Path, clip_dur_sec: float) -> list[tu
     return stills
 
 
+def transcode_clip_for_inline_upload(
+    clip_path: Path,
+    *,
+    max_height: int = 720,
+    max_bytes: int | None = None,
+) -> Path | None:
+    """Transcode an oversized clip locally to a compact 720p temp MP4 for inline Gemini upload.
+
+    Original saved clips stay 1080p for human playback and keyframe extraction. Caps ffmpeg to
+    2 CPU threads so Home Assistant / Frigate keep headroom. Returns None if ffmpeg is unavailable,
+    fails, or the transcoded file still exceeds max_bytes.
+    """
+    if not shutil.which("ffmpeg"):
+        return None
+    src = Path(clip_path)
+    if not src.is_file() or src.stat().st_size < 1024:
+        return None
+    fd, tmp_name = tempfile.mkstemp(prefix="filmroom_inline_", suffix=".mp4")
+    tmp_path = Path(tmp_name)
+    try:
+        # Close raw fd before ffmpeg writes to the path.
+        import os
+
+        os.close(fd)
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "2",
+            "-i",
+            str(src),
+            "-vf",
+            f"scale=-2:'min(ih,{int(max_height)})'",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "28",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-movflags",
+            "+faststart",
+            str(tmp_path),
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30.0)
+        if proc.returncode != 0 or not tmp_path.is_file():
+            tmp_path.unlink(missing_ok=True)
+            return None
+        size = tmp_path.stat().st_size
+        if size < 1024 or (max_bytes is not None and size > int(max_bytes)):
+            tmp_path.unlink(missing_ok=True)
+            return None
+        return tmp_path
+    except Exception:  # noqa: BLE001
+        tmp_path.unlink(missing_ok=True)
+        return None
+
+
+def compute_horizontal_pan_metrics(frames: Any) -> dict[str, float]:
+    """Estimate horizontal camera pan from grayscale frames (N, H, W) via 1D FFT cross-correlation.
+
+    Uses the column-mean profile over the middle 70% vertically to emphasize sideline/yard-line
+    shift while resisting top-sky/bottom-turf noise. Sign convention: positive `cam_pan_dx` means
+    the camera panned RIGHT (image content shifted LEFT).
+    """
+    import numpy as np
+
+    arr = np.asarray(frames, dtype=np.float32)
+    if arr.ndim != 3 or arr.shape[0] < 2 or arr.shape[2] < 8:
+        return {"frames": float(arr.shape[0]) if arr.ndim == 3 else 0.0, "net_pan_pct": 0.0, "total_abs_pan_pct": 0.0, "max_step_pct": 0.0}
+    n_frames, height, width = arr.shape
+    y0 = int(height * 0.15)
+    y1 = max(y0 + 1, int(height * 0.85))
+    prof = arr[:, y0:y1, :].mean(axis=1)
+    prof = prof - prof.mean(axis=1, keepdims=True)
+    max_lag = max(4, width // 4)
+    pos = np.arange(0, max_lag + 1)
+    neg = np.arange(-max_lag, 0)
+    cand_idx = np.concatenate([pos, width + neg])
+    cand_lags = np.concatenate([pos, neg])
+
+    pan_steps: list[float] = []
+    for i in range(n_frames - 1):
+        p0, p1 = prof[i], prof[i + 1]
+        if float(p0.std()) < 1e-3 or float(p1.std()) < 1e-3:
+            pan_steps.append(0.0)
+            continue
+        corr = np.fft.irfft(np.fft.rfft(p1) * np.conj(np.fft.rfft(p0)), n=width)
+        best_pos = int(np.argmax(corr[cand_idx]))
+        dx = float(cand_lags[best_pos])
+        pan_steps.append(-dx / float(width))
+
+    net_pan_pct = float(sum(pan_steps))
+    total_abs_pan_pct = float(sum(abs(s) for s in pan_steps))
+    max_step_pct = float(max((abs(s) for s in pan_steps), default=0.0))
+    return {
+        "frames": float(n_frames),
+        "net_pan_pct": round(net_pan_pct, 4),
+        "total_abs_pan_pct": round(total_abs_pan_pct, 4),
+        "max_step_pct": round(max_step_pct, 4),
+    }
+
+
+def format_camera_pan_hint(metrics: dict[str, float]) -> str:
+    """Format local camera-pan telemetry into a short contextual cue for Pass 3."""
+    if not metrics or metrics.get("frames", 0.0) < 2:
+        return ""
+    net_pan = float(metrics.get("net_pan_pct", 0.0))
+    total_abs = float(metrics.get("total_abs_pan_pct", 0.0))
+    abs_net = abs(net_pan)
+    direction = "right" if net_pan > 0.08 else ("left" if net_pan < -0.08 else "minimal")
+    if abs_net >= 0.45:
+        return (
+            f"[LOCAL CAMERA PAN TELEMETRY: fast sustained pan {direction} "
+            f"(net={net_pan:+.2f}x frame width, total={total_abs:.2f}x). "
+            "Consistent with Punt, Kickoff, or Deep Pass — verify visually!]"
+        )
+    if total_abs <= 0.18:
+        return (
+            f"[LOCAL CAMERA PAN TELEMETRY: camera parked near LOS "
+            f"(net={net_pan:+.2f}x frame width, total={total_abs:.2f}x). "
+            "Consistent with Inside Run, Sack, or short/no-gain pass — verify visually!]"
+        )
+    if total_abs >= 0.28:
+        return (
+            f"[LOCAL CAMERA PAN TELEMETRY: moderate/lateral pan {direction} "
+            f"(net={net_pan:+.2f}x frame width, total={total_abs:.2f}x). "
+            "Check for WR Screen, Swing/Flat Pass, Outside Toss, or Rollout — verify visually!]"
+        )
+    return (
+        f"[LOCAL CAMERA PAN TELEMETRY: slight pan {direction} "
+        f"(net={net_pan:+.2f}x frame width, total={total_abs:.2f}x).]"
+    )
+
+
+def extract_clip_camera_pan_hint(
+    clip_path: Path,
+    *,
+    fps: int = 4,
+    width: int = 160,
+    height: int = 90,
+) -> str:
+    """Decode tiny grayscale frames locally via ffmpeg (-threads 1) and return a camera-pan cue."""
+    if not shutil.which("ffmpeg"):
+        return ""
+    path = Path(clip_path)
+    if not path.is_file() or path.stat().st_size < 1024:
+        return ""
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        "1",
+        "-i",
+        str(path),
+        "-vf",
+        f"fps={int(fps)},scale={int(width)}:{int(height)},format=gray",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10.0)
+    except Exception:  # noqa: BLE001
+        return ""
+    frame_size = int(width) * int(height)
+    if proc.returncode != 0 or len(proc.stdout) < frame_size * 2:
+        return ""
+    import numpy as np
+
+    n_frames = len(proc.stdout) // frame_size
+    raw = np.frombuffer(proc.stdout[: n_frames * frame_size], dtype=np.uint8)
+    frames = raw.reshape((n_frames, int(height), int(width)))
+    return format_camera_pan_hint(compute_horizontal_pan_metrics(frames))
+
+
 def call_stage_model(
     *,
     api_key: str,
@@ -341,6 +537,7 @@ def call_stage_model(
 
     path = Path(clip_path)
     uploaded: list[str] = []
+    temp_upload_path: Path | None = None
     try:
         vm_kwargs: dict[str, Any] = {"fps": float(fps)}
         if start_offset_sec is not None:
@@ -349,9 +546,25 @@ def call_stage_model(
             vm_kwargs["end_offset"] = f"{max(0.0, float(end_offset_sec)):.2f}s"
         meta = types.VideoMetadata(**vm_kwargs)
 
-        if path.stat().st_size <= ga.INLINE_CLIP_MAX_BYTES:
+        orig_size = path.stat().st_size
+        upload_path = path
+        if orig_size > ga.INLINE_CLIP_MAX_BYTES:
+            resized = transcode_clip_for_inline_upload(
+                path, max_height=720, max_bytes=ga.INLINE_CLIP_MAX_BYTES
+            )
+            if resized is not None:
+                temp_upload_path = resized
+                upload_path = resized
+                logger.info(
+                    "Staged review: resized %s for inline upload (%.1f MB -> %.1f MB)",
+                    path.name,
+                    orig_size / (1024 * 1024),
+                    resized.stat().st_size / (1024 * 1024),
+                )
+
+        if upload_path.stat().st_size <= ga.INLINE_CLIP_MAX_BYTES:
             video_part = types.Part(
-                inline_data=types.Blob(data=path.read_bytes(), mime_type="video/mp4"),
+                inline_data=types.Blob(data=upload_path.read_bytes(), mime_type="video/mp4"),
                 video_metadata=meta,
             )
         else:
@@ -386,14 +599,20 @@ def call_stage_model(
             max_output_tokens=STAGED_MAX_OUTPUT_TOKENS,
         )
         contents: list[Any] = []
+        prompt_to_send = prompt
         if attach_keyframes and clip_dur_sec and clip_dur_sec > 0.5:
+            # Always extract crisp 1080p stills from the original clip (not the 720p inline copy).
             stills = extract_clip_keyframes_jpeg(path, float(clip_dur_sec))
             for lbl, jpg_bytes in stills:
                 contents.append(lbl)
                 contents.append(types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"))
             if stills:
                 logger.info("Staged review: attached %d full-res JPEG keyframe(s) for %s", len(stills), path.name)
-        contents.extend([video_part, prompt])
+            pan_hint = extract_clip_camera_pan_hint(path)
+            if pan_hint:
+                prompt_to_send = f"{prompt_to_send}\n{pan_hint}"
+                logger.info("Staged review: %s %s", path.name, pan_hint)
+        contents.extend([video_part, prompt_to_send])
         t0 = time.monotonic()
         response = ga.call_with_rate_limit_backoff(
             lambda: ga._run_with_hard_timeout(
@@ -422,6 +641,11 @@ def call_stage_model(
         text = ga.strip_markdown_fences(response.text or "")
         return schema.model_validate(json.loads(text)).model_dump()
     finally:
+        if temp_upload_path is not None:
+            try:
+                temp_upload_path.unlink(missing_ok=True)
+            except Exception:
+                pass
         for name in uploaded:
             try:
                 ga.delete_gemini_file(name, api_key=api_key)

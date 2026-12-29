@@ -869,3 +869,41 @@ def test_longer_trials_orphan_whistle_presnap_set_and_drive_coherence(tmp_path: 
 
     # 7) extract_clip_keyframes_jpeg returns [] gracefully when ffmpeg is unavailable or clip missing
     assert sr.extract_clip_keyframes_jpeg(tmp_path / "missing.mp4", 10.0) == []
+
+
+def test_local_camera_pan_telemetry_inline_resize_and_extra_guidelines(tmp_path: Path, monkeypatch):
+    import numpy as np
+
+    # 1) Synthetic fast sustained pan right: vertical stripe shifts LEFT 6px/frame (camera pans RIGHT)
+    n_frames, h, w = 16, 90, 160
+    pan_frames = np.zeros((n_frames, h, w), dtype=np.float32)
+    for i in range(n_frames):
+        col = (120 - i * 6) % w
+        pan_frames[i, 15:75, col : min(w, col + 6)] = 220.0
+    m_pan = sr.compute_horizontal_pan_metrics(pan_frames)
+    assert m_pan["net_pan_pct"] > 0.45
+    h_pan = sr.format_camera_pan_hint(m_pan)
+    assert "fast sustained pan" in h_pan and "right" in h_pan and "Punt, Kickoff, or Deep Pass" in h_pan
+
+    # 2) Stationary frames: camera parked near LOS
+    still_frames = np.zeros((n_frames, h, w), dtype=np.float32)
+    still_frames[:, 15:75, 76:84] = 200.0
+    m_still = sr.compute_horizontal_pan_metrics(still_frames)
+    assert m_still["total_abs_pan_pct"] <= 0.18
+    h_still = sr.format_camera_pan_hint(m_still)
+    assert "parked near LOS" in h_still and "Inside Run, Sack" in h_still
+
+    # 3) Helpers degrade gracefully when ffmpeg is unavailable
+    monkeypatch.setattr(sr.shutil, "which", lambda _: None)
+    fake_clip = tmp_path / "big.mp4"
+    fake_clip.write_bytes(b"0" * 2048)
+    assert sr.extract_clip_camera_pan_hint(fake_clip) == ""
+    assert sr.transcode_clip_for_inline_upload(fake_clip, max_height=720, max_bytes=1024) is None
+
+    # 4) New macro football cues appear in Pass 3 prompt
+    t_prompt = sr.build_tag_prompt({}, {}, "")
+    assert "VEO CAMERA CUES" in t_prompt
+    assert "walking straight back to the exact same yard line" in t_prompt or "walks straight back to the exact same yard line" in t_prompt
+    assert "Turnover (INT / Fumble)" in t_prompt
+    assert "play-action bootleg" in t_prompt
+    assert "interior OL pulling laterally behind the line" in t_prompt
