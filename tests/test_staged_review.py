@@ -216,11 +216,11 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
     v_prompt = sr.build_verify_prompt({}, {}, 20.0)
     assert "SPECIAL TEAMS FIRST" in v_prompt and "kickoff line" in v_prompt.lower()
     assert "pre-snap penalty" in v_prompt.lower()
-    assert "10-15 yards deep" in v_prompt
+    assert "7-15 yds" in v_prompt
     t_prompt = sr.build_tag_prompt({}, {}, "Defense")
     assert "Kickoff" in t_prompt and "NEVER tag a kickoff or punt return as `Run`" in t_prompt
     assert "WR SCREEN vs. SWEEP" in t_prompt and "starts WIDE near the numbers or sideline" in t_prompt
-    assert "do NOT confuse a punt with a QB scramble/throwaway" in t_prompt
+    assert "rugby/rollout punter" in t_prompt and "swings their LEG up" in t_prompt
     assert "Unit on the ball (offense):" not in t_prompt
 
     # Pass 3 tagging Kickoff syncs phase to Special Teams even if Pass 2 mislabelled Defense
