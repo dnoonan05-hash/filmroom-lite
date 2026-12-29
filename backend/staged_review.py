@@ -97,11 +97,12 @@ def build_verify_prompt(
         f"Jersey colors: {team} (US) = {ours}; {opp} (OPPONENT) = {theirs}.\n\n"
         "Answer ONLY these questions:\n"
         "1. is_real_play: true ONLY if both units line up and a live snap, kickoff, punt, field goal or PAT actually happens "
-        "in this clip. Otherwise false.\n"
+        "in this clip. Otherwise false. If both teams line up and a referee whistle/flag stops a pre-snap penalty "
+        "(false start, offsides, delay of game), set is_real_play=false and write \"pre-snap penalty\" in notes.\n"
         "2. jersey_check (max 12 words) then phase:\n"
         "   - Check SPECIAL TEAMS FIRST: if players are spread across the full width of the field in a kickoff line "
-        "running downfield toward deep returners (NO scrimmage line / NO OL set), OR a punter/kicker kicks the ball "
-        "(kickoff, punt, FG, PAT), set phase=\"Special Teams\".\n"
+        "running downfield toward deep returners (NO scrimmage line / NO OL set, often with a fast wide camera pan "
+        "across 30+ yards following a kick), OR a punter/kicker kicks the ball (kickoff, punt, FG, PAT), set phase=\"Special Teams\".\n"
         f"   - Otherwise (scrimmage play with OL/center/QB on the ball): which jersey color is over the ball at the snap? "
         f"{ours} on the ball -> \"Offense\"; {theirs} on the ball -> \"Defense\". "
         "If the colors cannot be told apart, phase=\"Unknown\" (never default to Offense).\n"
@@ -117,20 +118,23 @@ def build_tag_prompt(team_profile: dict[str, Any] | None, game_context: dict[str
     team, ours, opp, theirs = _colors(team_profile, game_context)
     return (
         "You tag ONE already-verified live football play clip (wide-angle footage, shown at high frame rate).\n"
-        f"Unit on the ball (offense): {phase or 'Unknown'}. {team} = {ours}; {opp} = {theirs}.\n\n"
-        "Work through this visual check FIRST and write it in `visual_check` (max 20 words):\n"
-        "- SPECIAL TEAMS CHECK FIRST (even if unit above says Offense/Defense): are players spread across the full width "
-        "of the field running downfield toward a deep returner with NO line of scrimmage / OL set (Kickoff)? Or a long "
-        "snap to a punter kicking downfield (Punt), or FG/PAT kick? NEVER tag a kickoff or punt return as Run!\n"
-        "- If it IS a scrimmage play, check Offensive line first step: firing forward / down-blocking / pulling = Run; "
-        "vertical pass-set / retreating = Pass.\n"
-        "- QB/ball carrier: handoff, mesh, keeper = Run; dropback, rollout, throw, receivers running routes = Pass; "
-        "mesh then throw = RPO; ball thrown to a receiver behind the line with OL releasing = Screen.\n"
+        f"Prior unit guess (may be wrong on kicks): {phase or 'Unknown'}. {team} = {ours}; {opp} = {theirs}.\n\n"
+        "Work through this visual check in order and write it in `visual_check` (max 20 words):\n"
+        "1. SPECIAL TEAMS CHECK FIRST (override the prior unit guess if this is a kick): players spread across the full "
+        "width of the field running 20+ yards downfield in coverage lanes toward a deep returner (NO compact 5-man OL / "
+        "no line of scrimmage, often with a fast wide camera pan following a deep kick) = Kickoff; long snap to a punter "
+        "kicking downfield = Punt; FG/PAT kick = PAT or Special Teams. NEVER tag a kickoff or punt return as Run!\n"
+        "2. QB ARM & WR SCREEN CHECK BEFORE OL BLOCKING: watch the QB right after the snap! If the QB throws the ball "
+        "forward or laterally/outside to a wide receiver near or behind the line of scrimmage (WR Screen / Bubble Screen / "
+        "Now Screen) who catches it and runs upfield — even if the OL blocks forward or releases like a run — tag `Screen` "
+        "(NOT `Run`). If the QB drops back/rolls out and throws downfield = `Pass`. Mesh then throw = `RPO`.\n"
+        "3. RUN CHECK: handoff, pitch/toss to RB in the backfield, or QB keeper with OL firing forward / down-blocking / "
+        "pulling and NO pass thrown = `Run`.\n"
         "NEVER default to Run when the ball or the action is unclear: use play_type=\"Unknown\".\n\n"
         "Then output:\n"
         "- play_type: Run | Pass | RPO | Screen | Kickoff | Punt | PAT | Special Teams | Unknown\n"
         "- result: Gain | Loss | Complete | Incomplete | TD | Sack | INT | Fumble | Penalty "
-        "(runs: Gain/Loss; passes: Complete/Incomplete/Sack/INT; use TD/Fumble/Penalty only if clearly seen)\n"
+        "(runs: Gain/Loss; passes/screens: Complete/Incomplete/Sack/INT; use TD/Fumble/Penalty only if clearly seen)\n"
         "- direction: Left | Middle | Right (relative to offense), yards_gained (integer, estimate from the yard lines; 0 if unsure)\n"
         "- jersey_number: ball carrier / target number ONLY if legible, else \"\"\n"
         "- confidence 0-1, notes max 8 words.\n"
@@ -263,10 +267,20 @@ def _add_stage(existing: str, stage: int) -> str:
 
 
 _STAGE_ERR_RE = re.compile(r"\s*\[stage\d_error:[^\]]*\]")
+_LONG_CLIP_NOTE_RE = re.compile(
+    r"\s*Long clip \(>\d+s\) - (?:verify boundaries|possible merged plays)\s*\|?",
+    re.IGNORECASE,
+)
 
 
 def _strip_errors(notes: str) -> str:
     return _STAGE_ERR_RE.sub("", notes or "").strip()
+
+
+def strip_long_clip_note(notes: str) -> str:
+    cleaned = _LONG_CLIP_NOTE_RE.sub(" ", notes or "")
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" |")
+    return cleaned
 
 
 def _append_note(existing: str, note: str) -> str:
@@ -295,7 +309,9 @@ def apply_verify_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, 
         fields["stage2_status"] = "dead_ball"
         fields["needs_review"] = 1
         fields["ai_confidence"] = min(conf, 0.25)
-        fields["notes"] = _append_note(notes, "[DEAD BALL] DEAD BALL no snap")
+        reason = str(res.get("notes") or "").strip()[:80]
+        dead_tag = f"[DEAD BALL] {reason}" if reason else "[DEAD BALL] DEAD BALL no snap"
+        fields["notes"] = _append_note(notes, dead_tag)
         return fields
 
     phase = ga._pick_valid(res.get("phase"), ga.VALID_PHASES, "Unknown")
@@ -314,6 +330,8 @@ def apply_verify_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, 
     )
     if tightened:
         fields["start_sec"], fields["end_sec"] = tightened
+        if (tightened[1] - tightened[0]) <= ga.MAX_RAW_PLAY_DURATION_SEC:
+            fields["notes"] = strip_long_clip_note(fields["notes"])
     return fields
 
 
@@ -489,6 +507,7 @@ def run_staged_review(
 ) -> list[int]:
     """Run the requested passes stage-by-stage across all clips. Returns play_ids that errored."""
     from backend import gemini_analyzer as ga
+    from backend.video import slice_play_clip
 
     call_fn = stage_call_fn or call_stage_model
     stages = sorted(set(stages))
@@ -496,6 +515,8 @@ def run_staged_review(
     total_tokens = 0
     tokens_seen = False
     last_call: float | None = None
+    game_row = db.get_game(game_id) if hasattr(db, "get_game") else None
+    source_video_path = Path(game_row["video_path"]) if game_row and game_row.get("video_path") else None
 
     def cancelled() -> bool:
         return bool(tracker and hasattr(tracker, "is_cancelled") and tracker.is_cancelled())
@@ -584,6 +605,33 @@ def run_staged_review(
                 else:
                     fields = apply_dd_result(fresh, res)
                 db.update_play(play["id"], fields)
+                if stage == 2 and "start_sec" in fields and "end_sec" in fields:
+                    moved = (
+                        abs(float(fields["start_sec"]) - float(fresh["start_sec"])) > 1.5
+                        or abs(float(fields["end_sec"]) - float(fresh["end_sec"])) > 1.5
+                    )
+                    if moved and source_video_path and source_video_path.is_file():
+                        try:
+                            slice_play_clip(
+                                source_video_path,
+                                float(fields["start_sec"]),
+                                float(fields["end_sec"]),
+                                clip,
+                                accurate=False,
+                            )
+                            logger.info(
+                                "Staged pass 2 re-sliced %s to tightened %.1fs–%.1fs (%.1fs)",
+                                clip.name,
+                                float(fields["start_sec"]),
+                                float(fields["end_sec"]),
+                                float(fields["end_sec"]) - float(fields["start_sec"]),
+                            )
+                        except Exception as slice_exc:  # noqa: BLE001
+                            logger.warning(
+                                "Staged pass 2 re-slice skipped for play_id=%s: %s",
+                                play["id"],
+                                slice_exc,
+                            )
                 logger.info("Staged pass %d saved play_id=%s: %s", stage, play["id"],
                             {k: v for k, v in fields.items() if k != "review_stages"})
             except ga._JobCancelledError:

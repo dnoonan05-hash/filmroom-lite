@@ -213,8 +213,11 @@ def test_review_stage_endpoint(tmp_path: Path, caplog, monkeypatch):
 def test_kickoff_prompts_sync_phase_and_start_lead_in():
     v_prompt = sr.build_verify_prompt({}, {}, 20.0)
     assert "SPECIAL TEAMS FIRST" in v_prompt and "kickoff line" in v_prompt.lower()
+    assert "pre-snap penalty" in v_prompt.lower()
     t_prompt = sr.build_tag_prompt({}, {}, "Defense")
     assert "Kickoff" in t_prompt and "NEVER tag a kickoff or punt return as Run" in t_prompt
+    assert "WR Screen" in t_prompt and "QB ARM & WR SCREEN CHECK BEFORE OL BLOCKING" in t_prompt
+    assert "Unit on the ball (offense):" not in t_prompt
 
     # Pass 3 tagging Kickoff syncs phase to Special Teams even if Pass 2 mislabelled Defense
     tagged = sr.apply_tag_result(
@@ -224,17 +227,123 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
     assert tagged["play_type"] == "Kickoff" and tagged["phase"] == "Special Teams"
 
     # Pass 2 bound tightening applies STAGE2_START_LEAD_BUFFER_SEC (1.0s earlier, clamped at orig_start)
+    # and strips stale Long clip (>22s) note once tightened to <= 22s.
     v_fields = sr.apply_verify_result(
-        {"start_sec": 100.0, "end_sec": 120.0, "review_stages": "", "notes": "", "stage2_status": "pending"},
+        {
+            "start_sec": 100.0,
+            "end_sec": 136.0,
+            "review_stages": "",
+            "notes": "[LOCAL Stage 1: motion 2.35->4.27] Long clip (>22s) - verify boundaries",
+            "stage2_status": "pending",
+        },
         {"is_real_play": True, "phase": "Offense", "snap_in_sec": 5.0, "whistle_out_sec": 12.0, "confidence": 0.9},
     )
     assert v_fields["start_sec"] == 104.0 and v_fields["end_sec"] == 112.0
+    assert "Long clip" not in v_fields["notes"] and "[LOCAL Stage 1" in v_fields["notes"]
+
+    # Still >22s after tightening keeps the Long clip note
+    still_long = sr.apply_verify_result(
+        {
+            "start_sec": 100.0,
+            "end_sec": 140.0,
+            "review_stages": "",
+            "notes": "[LOCAL Stage 1] Long clip (>22s) - verify boundaries",
+            "stage2_status": "pending",
+        },
+        {"is_real_play": True, "phase": "Offense", "snap_in_sec": 2.0, "whistle_out_sec": 30.0, "confidence": 0.9},
+    )
+    assert "Long clip (>22s)" in still_long["notes"]
+
+    # Pre-snap penalty dead ball preserves reason note alongside [DEAD BALL]
+    dead_pen = sr.apply_verify_result(
+        {"start_sec": 552.0, "end_sec": 559.6, "review_stages": "", "notes": "", "stage2_status": "pending"},
+        {"is_real_play": False, "phase": "Unknown", "confidence": 0.8, "notes": "pre-snap penalty false start"},
+    )
+    assert dead_pen["stage2_status"] == "dead_ball"
+    assert "[DEAD BALL] pre-snap penalty false start" in dead_pen["notes"]
 
     clamped = sr.apply_verify_result(
         {"start_sec": 100.0, "end_sec": 120.0, "review_stages": "", "notes": "", "stage2_status": "pending"},
         {"is_real_play": True, "phase": "Offense", "snap_in_sec": 0.4, "whistle_out_sec": 8.0, "confidence": 0.9},
     )
     assert clamped["start_sec"] == 100.0 and clamped["end_sec"] == 108.0
+
+
+def test_long_clip_badge_suppressed_on_short_clips_and_pass2_reslices(tmp_path: Path, monkeypatch):
+    import backend.video as video_mod
+
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    app = create_app(settings=settings, seed_demo=False)
+    raw_mp4 = settings.videos_dir / "game.mp4"
+    raw_mp4.write_bytes(b"fake-raw-video")
+
+    resliced: list[tuple[float, float, Path]] = []
+
+    def fake_slice(video_path, start_sec, end_sec, out_path, accurate=False):
+        resliced.append((start_sec, end_sec, Path(out_path)))
+        Path(out_path).write_bytes(b"tightened")
+        return Path(out_path)
+
+    monkeypatch.setattr(video_mod, "slice_play_clip", fake_slice)
+
+    with TestClient(app) as c:
+        db = Database(settings.db_path)
+        g = db.create_game(title="Tighten", video_path=str(raw_mp4), duration_sec=300.0)
+        clip = tmp_path / "play_long.mp4"
+        clip.write_bytes(b"orig-37s")
+        # Short 4s play with legacy Long clip note should NOT show Long clip review badge
+        p_short = db.create_play(
+            g["id"],
+            {
+                "start_sec": 782.1,
+                "end_sec": 786.1,
+                "phase": "Offense",
+                "play_type": "Run",
+                "notes": "Long clip (>22s) - verify boundaries",
+                "stage2_status": "done",
+            },
+        )
+        # Actual 30s play SHOULD still show Long clip review badge
+        p_long = db.create_play(
+            g["id"],
+            {
+                "start_sec": 100.0,
+                "end_sec": 135.0,
+                "phase": "",
+                "notes": "[LOCAL Stage 1] Long clip (>22s) - verify boundaries",
+                "stage2_status": "pending",
+                "clip_path": str(clip),
+            },
+        )
+        plays_by_id = {p["id"]: p for p in c.get(f"/api/games/{g['id']}/plays").json()}
+        assert not any("22s" in r for r in plays_by_id[p_short["id"]]["needs_review_reasons"])
+        assert any("22s" in r for r in plays_by_id[p_long["id"]]["needs_review_reasons"])
+
+        # Pass 2 tightening p_long (35s -> 10s) strips Long clip note and re-slices clip before Pass 3
+        job = db.create_analysis_job(g["id"])
+        sr.run_staged_review(
+            db=db,
+            settings=settings,
+            game_id=g["id"],
+            job_id=job["id"],
+            entries=[(db.get_play(p_long["id"]), clip)],
+            stages=[2, 3],
+            model_name="m",
+            rpm_delay_sec=0,
+            team_profile={},
+            game_context={},
+            sleep_fn=lambda _: None,
+            stage_call_fn=lambda **kw: (
+                {"is_real_play": True, "phase": "Special Teams", "snap_in_sec": 6.0, "whistle_out_sec": 15.0, "confidence": 0.9}
+                if kw["schema"].__name__ == "VerifySchema"
+                else {"play_type": "Kickoff", "result": "Gain", "direction": "Middle", "yards_gained": 20, "confidence": 0.9}
+            ),
+        )
+        assert len(resliced) == 1 and resliced[0][0] == 105.0 and resliced[0][1] == 115.0
+        assert clip.read_bytes() == b"tightened"
+        updated = db.get_play(p_long["id"])
+        assert "Long clip" not in updated["notes"]
+        assert updated["phase"] == "Special Teams" and updated["play_type"] == "Kickoff"
 
 
 def test_clear_all_game_plays_preserves_raw_video(tmp_path: Path):

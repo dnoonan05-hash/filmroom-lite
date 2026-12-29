@@ -837,7 +837,13 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             reasons.append("stage2_error")
         if "[Stage 2 AI incomplete" in notes:
             reasons.append("Stage 2 AI incomplete")
-        if "long clip (>22s)" in notes.lower():
+        play_dur: float | None = None
+        if play.get("start_sec") is not None and play.get("end_sec") is not None:
+            try:
+                play_dur = float(play["end_sec"]) - float(play["start_sec"])
+            except (TypeError, ValueError):
+                play_dur = None
+        if "long clip (>22s)" in notes.lower() and (play_dur is None or play_dur > 22.0):
             reasons.append("Long clip (>22s) - possible merged plays")
         if (
             play.get("status") != "confirmed"
@@ -920,11 +926,17 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         if not existing:
             raise HTTPException(status_code=404, detail="Play not found")
         data = payload.model_dump(exclude_unset=True)
-        # Invalidate cached sliced clip if start/end changed
+        # Invalidate cached sliced clip if start/end changed, and clear stale Long-clip note if trimmed <= 22s
         if "start_sec" in data or "end_sec" in data:
             clip_path = cfg.clips_dir / f"game_{existing['game_id']}" / f"play_{play_id}.mp4"
             clip_path.unlink(missing_ok=True)
             data["clip_path"] = ""
+            eff_start = float(data["start_sec"]) if "start_sec" in data and data["start_sec"] is not None else float(existing["start_sec"])
+            eff_end = float(data["end_sec"]) if "end_sec" in data and data["end_sec"] is not None else float(existing["end_sec"])
+            if (eff_end - eff_start) <= 22.0 and "notes" not in data and "long clip (>22s)" in str(existing.get("notes") or "").lower():
+                from backend.staged_review import strip_long_clip_note
+
+                data["notes"] = strip_long_clip_note(str(existing.get("notes") or ""))
 
         # Auto-resolve formation_source / concept_source against Team Playbook when edited without explicit source
         if ("formation" in data and "formation_source" not in data) or ("concept" in data and "concept_source" not in data):
