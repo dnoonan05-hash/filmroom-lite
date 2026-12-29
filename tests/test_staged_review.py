@@ -118,14 +118,14 @@ def test_full_pipeline_with_stubbed_model(tmp_path: Path):
     assert ("TagSchema", settings.staged_fps_s3, "models/gemini-3.8-flash") in calls
     assert all(s != "DownDistanceSchema" for s, _, _ in calls)
 
-    # Pass 4 on demand, honoring dd_locked, starting on 3.8-flash
+    # Pass 4 on demand, honoring dd_locked, defaulting to flash-lite to protect Pass 3 quota/budget
     db.update_play(p2["id"], {"dd_locked": 1, "down": 1, "distance": 10})
     sr.run_staged_review(
         db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[4],
         model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, stage_call_fn=fake,
         sleep_fn=lambda s: None,
     )
-    assert ("DownDistanceSchema", settings.staged_fps_s4, "models/gemini-3.8-flash") in calls
+    assert ("DownDistanceSchema", settings.staged_fps_s4, "models/gemini-3.5-flash-lite") in calls
     d1, d2 = db.get_play(p1["id"]), db.get_play(p2["id"])
     assert (d1["down"], d1["distance"], d1["ai_dd_confidence"]) == (3, 6, "high")
     assert (d2["down"], d2["distance"]) == (1, 10) and d2["ai_down"] == 3  # locked D&D untouched
@@ -615,3 +615,43 @@ def test_model_step_down_ladder_on_quota_404_and_503(tmp_path: Path):
         assert ga.extract_daily_quota_cooldown_sec(daily_429) == 12 * 3600 + 30 * 60
     finally:
         sr.clear_model_quota_cooldowns()
+
+
+def test_budget_cap_and_long_clip_fps_cap(tmp_path: Path):
+    from dataclasses import replace
+
+    import pytest
+
+    sr.clear_model_quota_cooldowns()
+    db = Database(tmp_path / "budget.db")
+    settings, g, entries = _mk(db, tmp_path, n=3)
+    # Make c0 a 25s clip so Pass 3 caps FPS from 6 -> 4; cap job budget at $0.05
+    db.update_play(entries[0][0]["id"], {"start_sec": 10.0, "end_sec": 35.0, "review_stages": "2", "phase": "Offense"})
+    for p, _ in entries[1:]:
+        db.update_play(p["id"], {"review_stages": "2", "phase": "Offense"})
+    settings = replace(settings, staged_max_job_cost_usd=0.05)
+    job = db.create_analysis_job(g["id"])
+
+    seen_fps: list[tuple[str, float]] = []
+
+    def costly_stub(**kw):
+        stem = Path(kw["clip_path"]).stem
+        seen_fps.append((stem, kw["fps"]))
+        if kw.get("usage_out") is not None:
+            # 20k input ($0.03) + 4k thought/out ($0.03) = $0.06 on 3.8-flash -> crosses $0.05 cap after clip 1
+            kw["usage_out"].update({"total_tokens": 24000, "input_tokens": 20000, "output_tokens": 500, "thought_tokens": 3500})
+        return {"play_type": "Run", "result": "Gain", "direction": "Middle", "yards_gained": 4, "confidence": 0.9}
+
+    tok: dict = {}
+    with pytest.raises(sr.BudgetLimitReachedError) as exc_info:
+        sr.run_staged_review(
+            db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[3],
+            model_name="m", rpm_delay_sec=0, team_profile={}, game_context={},
+            stage_call_fn=costly_stub, sleep_fn=lambda _: None, tokens_summary_out=tok,
+        )
+    assert "budget cap" in str(exc_info.value) and "2 clip(s) left" in str(exc_info.value)
+    # Only clip 0 ran (and its 25s duration capped Pass 3 FPS to 4); clips 1 & 2 were not called
+    assert seen_fps == [("c0", 4)]
+    assert db.get_play(entries[0][0]["id"])["play_type"] == "Run"
+    assert tok["est_cost_usd"] == 0.06
+    assert round(sr.estimate_call_cost_usd("models/gemini-3.5-flash-lite", {"input_tokens": 10000, "output_tokens": 1000}), 6) == 0.0055

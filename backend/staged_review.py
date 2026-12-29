@@ -36,8 +36,33 @@ STAGED_MAX_RETRIES = 2
 STAGED_MAX_OUTPUT_TOKENS = 4096
 STAGE4_WINDOW_SEC = 8.0
 STAGE2_START_LEAD_BUFFER_SEC = 3.5
+STAGE3_LONG_CLIP_FPS_CAP_SEC = 18.0
+STAGE3_LONG_CLIP_MAX_FPS = 4
 STAGE_LABELS = {2: "Verify", 3: "Tag", 4: "Down & Distance"}
 SPECIAL_TEAMS_PLAY_TYPES = {"Special Teams", "Kickoff", "Punt", "PAT", "Kick"}
+
+
+class BudgetLimitReachedError(RuntimeError):
+    """Raised when a staged review job reaches its configured STAGED_MAX_JOB_COST_USD ceiling."""
+
+
+def estimate_call_cost_usd(model_name: str, usage: dict[str, Any] | None) -> float:
+    """Conservative estimated USD cost for one Gemini call using standard paid-tier per-1M rates."""
+    if not usage:
+        return 0.0
+    low = str(model_name or "").lower()
+    if "lite" in low:
+        in_rate, out_rate = 0.30, 2.50
+    elif "pro" in low:
+        in_rate, out_rate = 2.50, 15.00
+    else:
+        # Conservative standard-tier pricing for 3.8-flash / 3.6-flash (actual intro pricing is 50% lower)
+        in_rate, out_rate = 1.50, 7.50
+    inp = int(usage.get("input_tokens") or 0)
+    out = int(usage.get("output_tokens") or 0) + int(usage.get("thought_tokens") or 0)
+    if inp == 0 and out == 0 and usage.get("total_tokens"):
+        inp = int(usage["total_tokens"])
+    return (inp * in_rate + out * out_rate) / 1_000_000.0
 
 
 # ---------------------------------------------------------------- schemas
@@ -631,6 +656,8 @@ def run_staged_review(
     failed: list[int] = []
     total_tokens = 0
     tokens_seen = False
+    est_cost_usd = 0.0
+    max_job_cost_usd = max(0.0, float(getattr(settings, "staged_max_job_cost_usd", 0.0) or 0.0))
     models_used_by_stage: dict[int, list[str]] = {}
     last_call: float | None = None
     game_row = db.get_game(game_id) if hasattr(db, "get_game") else None
@@ -672,19 +699,39 @@ def run_staged_review(
         for idx, (play, clip) in enumerate(work, start=1):
             if cancelled():
                 raise ga._JobCancelledError("Job cancelled by user during staged review.")
+            if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
+                remaining = len(work) - idx + 1
+                stop_msg = (
+                    f"Pass {stage} ({label}) stopped at budget cap "
+                    f"(est. ${est_cost_usd:.2f} / ${max_job_cost_usd:.2f}; {remaining} clip(s) left, "
+                    f"all completed clips saved in SQLite)."
+                )
+                logger.warning("Staged review budget cap reached: %s", stop_msg)
+                if tokens_summary_out is not None:
+                    tokens_summary_out["total_tokens"] = total_tokens
+                    tokens_summary_out["seen"] = tokens_seen
+                    tokens_summary_out["models_used"] = models_used_by_stage
+                    tokens_summary_out["est_cost_usd"] = round(est_cost_usd, 4)
+                raise BudgetLimitReachedError(stop_msg)
             if last_call is not None and rpm_delay_sec > 0:
                 wait = rpm_delay_sec - (time.monotonic() - last_call)
                 if wait > 0.05:
                     ga._sleep_with_cancel(wait, sleep_fn, tracker=tracker)
+            clip_sec = max(0.5, float(play["end_sec"]) - float(play["start_sec"]))
+            clip_fps = (
+                min(fps, STAGE3_LONG_CLIP_MAX_FPS)
+                if stage == 3 and clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC
+                else fps
+            )
             stage_model = active_chain[chain_idx]
-            msg = f"Pass {stage} ({label}): clip {idx} of {len(work)} via {stage_model} (fps={fps}, thinking={thinking})..."
+            cost_tag = f", est=${est_cost_usd:.2f}" if tokens_seen else ""
+            msg = f"Pass {stage} ({label}): clip {idx} of {len(work)} via {stage_model} (fps={clip_fps}, thinking={thinking}{cost_tag})..."
             logger.info(msg)
             pct = 55 + int((stages.index(stage) + idx / max(1, len(work))) / len(stages) * 38)
             db.update_analysis_job(job_id, status="analyzing", progress_pct=min(93, pct), message=msg)
             if tracker:
                 tracker.update(stage="analyzing", clips=(idx - 1, len(work)), plays_detected=len(entries), message=msg)
 
-            clip_sec = max(0.5, float(play["end_sec"]) - float(play["start_sec"]))
             kwargs: dict[str, Any] = {}
             if stage == 2:
                 prompt = build_verify_prompt(team_profile, game_context, clip_sec)
@@ -722,7 +769,7 @@ def run_staged_review(
                                     prompt=prompt,
                                     schema=schema,
                                     thinking_level=thinking,
-                                    fps=fps,
+                                    fps=clip_fps,
                                     usage_out=usage,
                                     sleep_fn=cancellable_sleep if tracker is not None else sleep_fn,
                                     **call_kwargs,
@@ -785,6 +832,7 @@ def run_staged_review(
                 if usage.get("total_tokens") is not None:
                     total_tokens += int(usage["total_tokens"])
                     tokens_seen = True
+                est_cost_usd += estimate_call_cost_usd(stage_model, usage)
                 fresh = db.get_play(play["id"]) or play
                 if stage == 2:
                     fields = apply_verify_result(fresh, res)
@@ -824,13 +872,14 @@ def run_staged_review(
                 check_val = str(res.get(check_key) or "").strip()
                 check_log = f" [{check_key}={check_val!r}]" if check_val else ""
                 logger.info(
-                    "Staged pass %d saved play_id=%s%s: %s",
+                    "Staged pass %d saved play_id=%s (est_cost=$%.3f)%s: %s",
                     stage,
                     play["id"],
+                    est_cost_usd,
                     check_log,
                     {k: v for k, v in fields.items() if k != "review_stages"},
                 )
-            except ga._JobCancelledError:
+            except (ga._JobCancelledError, BudgetLimitReachedError):
                 raise
             except ga.DailyQuotaExhaustedError as exc:
                 failed.append(int(play["id"]))
@@ -870,6 +919,7 @@ def run_staged_review(
         tokens_summary_out["total_tokens"] = total_tokens
         tokens_summary_out["seen"] = tokens_seen
         tokens_summary_out["models_used"] = models_used_by_stage
+        tokens_summary_out["est_cost_usd"] = round(est_cost_usd, 4)
     return failed
 
 
@@ -946,6 +996,8 @@ def run_staged_review_job(
 
             recompute_all_calculated_dd(db, game_id, update_unlocked_active=True)
         tok_note = f", total_tokens={tok['total_tokens']}" if tok.get("seen") else ""
+        if tok.get("seen") and tok.get("est_cost_usd") is not None:
+            tok_note += f", est_cost=${float(tok['est_cost_usd']):.2f}"
         models_used = tok.get("models_used") or {}
 
         def _stage_model_label(st: int) -> str:

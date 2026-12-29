@@ -31,7 +31,8 @@ DEFAULT_STAGED_THINKING_S3 = "medium"
 DEFAULT_STAGED_THINKING_S4 = "medium"
 DEFAULT_STAGED_MODEL_S2 = "models/gemini-3.5-flash-lite"
 DEFAULT_STAGED_MODEL_S3 = "models/gemini-3.8-flash,models/gemini-3.6-flash,models/gemini-3.5-flash-lite"
-DEFAULT_STAGED_MODEL_S4 = "models/gemini-3.8-flash,models/gemini-3.6-flash,models/gemini-3.5-flash-lite"
+DEFAULT_STAGED_MODEL_S4 = "models/gemini-3.5-flash-lite"
+DEFAULT_STAGED_MAX_JOB_COST_USD = 4.0
 DEFAULT_STAGE1_DETECTOR = "gemini"
 VALID_STAGE1_DETECTORS = {"gemini", "local"}
 DEFAULT_LOCAL_STAGE1_WORKERS = 4
@@ -89,6 +90,7 @@ class Settings:
     staged_model_s2: str = DEFAULT_STAGED_MODEL_S2
     staged_model_s3: str = DEFAULT_STAGED_MODEL_S3
     staged_model_s4: str = DEFAULT_STAGED_MODEL_S4
+    staged_max_job_cost_usd: float = DEFAULT_STAGED_MAX_JOB_COST_USD
 
     def ensure_dirs(self) -> None:
         for d in (self.data_dir, self.videos_dir, self.clips_dir, self.proxies_dir, self.playbooks_dir):
@@ -269,6 +271,10 @@ def get_settings() -> Settings:
         staged_model_s2=os.getenv("STAGED_MODEL_S2", "").strip() or DEFAULT_STAGED_MODEL_S2,
         staged_model_s3=os.getenv("STAGED_MODEL_S3", "").strip() or DEFAULT_STAGED_MODEL_S3,
         staged_model_s4=os.getenv("STAGED_MODEL_S4", "").strip() or DEFAULT_STAGED_MODEL_S4,
+        staged_max_job_cost_usd=max(
+            0.0,
+            float(os.getenv("STAGED_MAX_JOB_COST_USD", str(DEFAULT_STAGED_MAX_JOB_COST_USD)) or DEFAULT_STAGED_MAX_JOB_COST_USD),
+        ),
         proxy_segment_seconds=int(os.getenv("PROXY_SEGMENT_SECONDS", "120")),
         proxy_overlap_seconds=int(os.getenv("PROXY_OVERLAP_SECONDS", "15")),
         proxy_height=int(os.getenv("PROXY_HEIGHT", "720")),
