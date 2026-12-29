@@ -17,6 +17,7 @@ DEFAULT_GEMINI_ANALYSIS_MODEL = "models/gemini-3.8-flash"
 DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL = "high"
 DEFAULT_GEMINI_ANALYSIS_RPM_DELAY_SEC = 13.0
 DEFAULT_STAGE2_BATCH_SIZE = 3
+DEFAULT_AGENTIC_STAGE2_BATCH_SIZE = 1
 DEFAULT_VIDEO_PROCESSING_MODE = "static"
 VALID_VIDEO_PROCESSING_MODES = {"static", "agentic", "auto"}
 DEFAULT_MAX_TRIAL_SECONDS = 0
@@ -60,6 +61,7 @@ class Settings:
     gemini_analysis_thinking_level: str = DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL
     gemini_analysis_rpm_delay_sec: float = DEFAULT_GEMINI_ANALYSIS_RPM_DELAY_SEC
     stage2_batch_size: int = DEFAULT_STAGE2_BATCH_SIZE
+    agentic_stage2_batch_size: int = DEFAULT_AGENTIC_STAGE2_BATCH_SIZE
     video_processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE
     max_trial_seconds: int = DEFAULT_MAX_TRIAL_SECONDS
     stage1_detector: str = DEFAULT_STAGE1_DETECTOR
@@ -166,6 +168,12 @@ def get_settings() -> Settings:
         batch_size = max(1, int(os.getenv("STAGE2_BATCH_SIZE", str(DEFAULT_STAGE2_BATCH_SIZE))))
     except ValueError:
         batch_size = DEFAULT_STAGE2_BATCH_SIZE
+    try:
+        agentic_batch_size = max(
+            1, int(os.getenv("AGENTIC_STAGE2_BATCH_SIZE", str(DEFAULT_AGENTIC_STAGE2_BATCH_SIZE)))
+        )
+    except ValueError:
+        agentic_batch_size = DEFAULT_AGENTIC_STAGE2_BATCH_SIZE
     vproc_mode = os.getenv("VIDEO_PROCESSING_MODE", DEFAULT_VIDEO_PROCESSING_MODE).strip().lower()
     if vproc_mode not in VALID_VIDEO_PROCESSING_MODES:
         vproc_mode = DEFAULT_VIDEO_PROCESSING_MODE
@@ -206,6 +214,7 @@ def get_settings() -> Settings:
         gemini_analysis_thinking_level=ana_thinking,
         gemini_analysis_rpm_delay_sec=rpm_delay,
         stage2_batch_size=batch_size,
+        agentic_stage2_batch_size=agentic_batch_size,
         video_processing_mode=vproc_mode,
         max_trial_seconds=max_trial_sec,
         stage1_detector=stage1_det,

@@ -2841,6 +2841,184 @@ def test_local_stage1_config_synthetic_detection_cache_and_e2e(
     assert saved_plays[1]["start_sec"] == 22.0 and saved_plays[1]["end_sec"] == 31.0
 
 
+def test_agentic_stage2_batch_size_and_timeouts(tmp_path: Path, cached_demo_mp4: Path, monkeypatch):
+    import json as _json
+    from backend.config import (
+        DEFAULT_AGENTIC_STAGE2_BATCH_SIZE,
+        DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL,
+        DEFAULT_STAGE2_BATCH_SIZE,
+        get_settings,
+    )
+    from backend.gemini_analyzer import (
+        STAGE2_AGENTIC_BATCH_TIMEOUT_SEC,
+        STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC,
+        STAGE2_BATCH_TIMEOUT_SEC,
+        _run_stage2_analysis_entries,
+        analyze_clip_batch_with_gemini,
+        resolve_two_stage_gemini_config,
+        run_gemini_analysis_job,
+    )
+    from backend.pipeline_status import PipelineTracker
+    import backend.gemini_analyzer as ga
+
+    # 1. Defaults preserve thinking_level=high, static batch=3, agentic batch=1, and 240s/300s timeouts
+    assert DEFAULT_STAGE2_BATCH_SIZE == 3
+    assert DEFAULT_AGENTIC_STAGE2_BATCH_SIZE == 1
+    assert DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL == "high"
+    assert STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC == 240
+    assert STAGE2_AGENTIC_BATCH_TIMEOUT_SEC == 300
+    assert STAGE2_BATCH_TIMEOUT_SEC == 150
+
+    s_def = get_settings()
+    assert s_def.stage2_batch_size == 3
+    assert s_def.agentic_stage2_batch_size == 1
+
+    monkeypatch.setenv("AGENTIC_STAGE2_BATCH_SIZE", "2")
+    assert get_settings().agentic_stage2_batch_size == 2
+    monkeypatch.delenv("AGENTIC_STAGE2_BATCH_SIZE", raising=False)
+
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    gcfg = resolve_two_stage_gemini_config(settings)
+    assert gcfg["stage2_batch_size"] == 3
+    assert gcfg["agentic_stage2_batch_size"] == 1
+    assert gcfg["analysis_thinking_level"] == "high"
+
+    # 2. interactions.create receives timeout=240.0 and thinking_level='high' in agentic/auto mode
+    seen_req: list[dict] = []
+    seen_inner_timeouts: list[float] = []
+    orig_hard_timeout = ga._run_with_hard_timeout
+
+    def _spy_hard_timeout(fn, timeout_sec, label="operation"):
+        seen_inner_timeouts.append(timeout_sec)
+        return orig_hard_timeout(fn, timeout_sec=timeout_sec, label=label)
+
+    monkeypatch.setattr(ga, "_run_with_hard_timeout", _spy_hard_timeout)
+
+    class _FakeUsage:
+        total_tokens = 1200
+        total_input_tokens = 1000
+        total_output_tokens = 150
+        total_thought_tokens = 50
+
+    class _FakeInteraction:
+        usage = _FakeUsage()
+        output_text = _json.dumps([{
+            "play_id": 501, "quarter": "1", "jersey_check": "White jerseys on center QB",
+            "phase": "Offense", "ai_down": None, "ai_distance": None, "ai_dd_confidence": "none",
+            "down": None, "distance": None, "hash": "M", "field_zone": "Own Half",
+            "visual_check": "OL pass set QB drops throws curl", "play_type": "Pass",
+            "formation": "Shotgun", "formation_source": "generic", "concept": "", "concept_source": "generic",
+            "direction": "Right", "result": "Complete", "yards_gained": 7, "jersey_number": "10",
+            "notes": "Curl gain", "confidence": 0.9, "is_dead_ball": False, "is_real_play": True,
+        }])
+
+    class _FakeGenaiClient:
+        def __init__(self, api_key, http_options=None):
+            class _I:
+                def create(self, **kwargs):
+                    seen_req.append(kwargs)
+                    return _FakeInteraction()
+            self.interactions = _I()
+
+    import google.genai as _genai
+    monkeypatch.setattr(_genai, "Client", _FakeGenaiClient)
+
+    mapped, missing = analyze_clip_batch_with_gemini(
+        [({"id": 501, "start_sec": 1.0, "end_sec": 7.0}, cached_demo_mp4)],
+        api_key="fake-key",
+        model_name="models/gemini-3.8-flash",
+        temp_dir=tmp_path,
+        batch_index=1,
+        thinking_level="high",
+        video_processing_mode="agentic",
+        uploader=lambda p, **kw: {"name": "files/b501", "uri": "https://files.local/b501"},
+        waiter=lambda n, **kw: {"name": n, "uri": "https://files.local/b501", "state": "ACTIVE"},
+        remote_deleter=lambda n, **kw: None,
+    )
+    assert not missing and mapped[501]["play_type"] == "Pass"
+    assert seen_req[0]["timeout"] == 240.0
+    assert seen_req[0]["generation_config"]["thinking_level"] == "high"
+    assert seen_inner_timeouts == [240]
+
+    # 3. _run_stage2_analysis_entries picks 300s wrapping timeout for agentic/auto and 150s for static
+    db = Database(settings.db_path)
+    g = db.create_game(title="Batch Size Check", video_path=str(cached_demo_mp4), duration_sec=60.0)
+    p1 = db.create_play(g["id"], {"start_sec": 1.0, "end_sec": 6.0, "stage2_status": "pending", "play_type": ""})
+    p2 = db.create_play(g["id"], {"start_sec": 10.0, "end_sec": 16.0, "stage2_status": "pending", "play_type": ""})
+    p3 = db.create_play(g["id"], {"start_sec": 20.0, "end_sec": 26.0, "stage2_status": "pending", "play_type": ""})
+    job = db.create_analysis_job(g["id"])
+
+    def _s2_batch_stub(entries, **_kw):
+        return (
+            {p["id"]: {"play_id": p["id"], "phase": "Offense", "play_type": "Run", "formation": "Shotgun", "hash": "M", "direction": "Middle", "result": "Gain", "yards_gained": 4, "notes": "ok", "ai_confidence": 0.9, "stage2_status": "done"} for p, _ in entries},
+            [],
+        )
+
+    seen_inner_timeouts.clear()
+    _run_stage2_analysis_entries(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"],
+        sliced_entries=[(p1, cached_demo_mp4)], ana_model="models/gemini-3.8-flash", ana_thinking="high",
+        rpm_delay_sec=0.0, stage2_batch_size=1, proxy_dir=tmp_path,
+        team_profile={}, roster=[], playbook_files=[], playbook_items=[], game_context={}, stage2_prompt="",
+        use_single_clip_override=False, active_stage2_clip_fn=lambda *a, **kw: {}, active_stage2_batch_fn=_s2_batch_stub,
+        s2_accepts_prompt=True, s2_accepts_playbook=True, s2_accepts_thinking=True, s2_accepts_on_retry=True, s2_accepts_sleep=True,
+        sleep_fn=lambda _: None, video_processing_mode="agentic",
+    )
+    assert seen_inner_timeouts == [300.0]
+
+    seen_inner_timeouts.clear()
+    _run_stage2_analysis_entries(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"],
+        sliced_entries=[(p1, cached_demo_mp4)], ana_model="models/gemini-3.8-flash", ana_thinking="high",
+        rpm_delay_sec=0.0, stage2_batch_size=3, proxy_dir=tmp_path,
+        team_profile={}, roster=[], playbook_files=[], playbook_items=[], game_context={}, stage2_prompt="",
+        use_single_clip_override=False, active_stage2_clip_fn=lambda *a, **kw: {}, active_stage2_batch_fn=_s2_batch_stub,
+        s2_accepts_prompt=True, s2_accepts_playbook=True, s2_accepts_thinking=True, s2_accepts_on_retry=True, s2_accepts_sleep=True,
+        sleep_fn=lambda _: None, video_processing_mode="static",
+    )
+    assert seen_inner_timeouts == [150.0]
+
+    # 4. Full job batches 1 clip per call in agentic mode vs 3 clips per call in static mode
+    def _s1_three(seg, api_key, model_name, **_kw):
+        return [
+            {"start_sec": 2.0, "end_sec": 8.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},
+            {"start_sec": 12.0, "end_sec": 18.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},
+            {"start_sec": 22.0, "end_sec": 28.0, "play_type": "", "formation": "", "hash": "", "phase": "", "stage2_status": "pending", "status": "ai_suggested", "ai_confidence": 0.9},
+        ]
+
+    batch_sizes_agentic: list[int] = []
+    batch_sizes_static: list[int] = []
+
+    def _rec_agentic(entries, **kw):
+        assert kw.get("thinking_level") == "high"
+        batch_sizes_agentic.append(len(entries))
+        return _s2_batch_stub(entries)
+
+    def _rec_static(entries, **kw):
+        assert kw.get("thinking_level") == "high"
+        batch_sizes_static.append(len(entries))
+        return _s2_batch_stub(entries)
+
+    res_a = run_gemini_analysis_job(
+        db, settings, g["id"], db.create_analysis_job(g["id"])["id"],
+        video_processing_mode="agentic", segment_analyzer=_s1_three, batch_analyzer=_rec_agentic,
+        tracker=PipelineTracker(), sleep_fn=lambda _: None,
+    )
+    assert res_a["status"] == "completed"
+    assert batch_sizes_agentic == [1, 1, 1]
+    assert "batch=1" in res_a["message"]
+
+    res_s = run_gemini_analysis_job(
+        db, settings, g["id"], db.create_analysis_job(g["id"])["id"],
+        video_processing_mode="static", segment_analyzer=_s1_three, batch_analyzer=_rec_static,
+        tracker=PipelineTracker(), sleep_fn=lambda _: None,
+    )
+    assert res_s["status"] == "completed"
+    assert batch_sizes_static == [3]
+    assert "batch=3" in res_s["message"]
+
+
+
 
 
 

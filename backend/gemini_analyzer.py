@@ -17,6 +17,7 @@ import httpx
 from pydantic import BaseModel, TypeAdapter
 
 from backend.config import (
+    DEFAULT_AGENTIC_STAGE2_BATCH_SIZE,
     DEFAULT_GEMINI_ANALYSIS_MODEL,
     DEFAULT_GEMINI_ANALYSIS_RPM_DELAY_SEC,
     DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL,
@@ -64,6 +65,8 @@ STAGE1_GENERATE_TIMEOUT_SEC = 90
 STAGE2_FILE_ACTIVE_TIMEOUT_SEC = 90
 STAGE2_GENERATE_TIMEOUT_SEC = 120
 STAGE2_BATCH_TIMEOUT_SEC = 150
+STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC = 240
+STAGE2_AGENTIC_BATCH_TIMEOUT_SEC = 300
 STAGE2_BATCH_MAX_RETRIES = 2  # Up to 2 retries (3 total attempts) on timeout/429/503/JSON errors
 GEMINI_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
 GEMINI_FILES_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -1884,19 +1887,19 @@ def analyze_clip_with_gemini(
             )
             input_items.append({"type": "text", "text": active_prompt})
 
-            http_opts = types.HttpOptions(timeout=STAGE2_GENERATE_TIMEOUT_SEC * 1000)
+            http_opts = types.HttpOptions(timeout=STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC * 1000)
             genai_client = genai.Client(api_key=api_key, http_options=http_opts)
             req_kwargs = build_interactions_request_kwargs(
                 model_name,
                 input_items,
                 thinking_level=thinking_level,
                 response_schema=SingleClipResponseSchema,
-                timeout_sec=STAGE2_GENERATE_TIMEOUT_SEC,
+                timeout_sec=STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC,
             )
             interaction = call_with_rate_limit_backoff(
                 lambda: _run_with_hard_timeout(
                     lambda: genai_client.interactions.create(**req_kwargs),
-                    timeout_sec=STAGE2_GENERATE_TIMEOUT_SEC,
+                    timeout_sec=STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC,
                     label=f"Stage 2 clip interactions.create ({mode})",
                 ),
                 sleep_fn=sleep_fn,
@@ -2289,14 +2292,14 @@ def analyze_clip_batch_with_gemini(
             )
             input_items.append({"type": "text", "text": batch_prompt})
 
-            http_opts = types.HttpOptions(timeout=STAGE2_GENERATE_TIMEOUT_SEC * 1000)
+            http_opts = types.HttpOptions(timeout=STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC * 1000)
             genai_client = genai.Client(api_key=api_key, http_options=http_opts)
             req_kwargs = build_interactions_request_kwargs(
                 model_name,
                 input_items,
                 thinking_level=thinking_level,
                 response_schema=list[BatchClipPlaySchema],
-                timeout_sec=STAGE2_GENERATE_TIMEOUT_SEC,
+                timeout_sec=STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC,
             )
             t_gen = time.monotonic()
             logger.info(
@@ -2306,12 +2309,12 @@ def analyze_clip_batch_with_gemini(
                 mode,
                 thinking_level,
                 play_ids,
-                STAGE2_GENERATE_TIMEOUT_SEC,
+                STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC,
             )
             interaction = call_with_rate_limit_backoff(
                 lambda: _run_with_hard_timeout(
                     lambda: genai_client.interactions.create(**req_kwargs),
-                    timeout_sec=STAGE2_GENERATE_TIMEOUT_SEC,
+                    timeout_sec=STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC,
                     label=f"Stage 2 batch #{batch_index} interactions.create ({mode})",
                 ),
                 max_attempts=1,  # outer batch loop handles retries with RPM pacing
@@ -2531,6 +2534,16 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
     except (TypeError, ValueError):
         stage2_batch_size = DEFAULT_STAGE2_BATCH_SIZE
 
+    agentic_batch_raw = read_dotenv_pair(
+        env_path,
+        "AGENTIC_STAGE2_BATCH_SIZE",
+        str(getattr(settings, "agentic_stage2_batch_size", DEFAULT_AGENTIC_STAGE2_BATCH_SIZE)),
+    )
+    try:
+        agentic_stage2_batch_size = max(1, int(agentic_batch_raw))
+    except (TypeError, ValueError):
+        agentic_stage2_batch_size = DEFAULT_AGENTIC_STAGE2_BATCH_SIZE
+
     seg_sec_env = read_dotenv_pair(env_path, "PROXY_SEGMENT_SECONDS", "")
     if seg_sec_env:
         try:
@@ -2581,6 +2594,7 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
         "analysis_thinking_level": ana_thinking,
         "analysis_rpm_delay_sec": rpm_delay_sec,
         "stage2_batch_size": stage2_batch_size,
+        "agentic_stage2_batch_size": agentic_stage2_batch_size,
         "proxy_segment_seconds": proxy_segment_seconds,
         "video_processing_mode": video_processing_mode,
         "max_trial_seconds": max_trial_seconds,
@@ -2655,7 +2669,6 @@ def run_gemini_analysis_job(
     ana_model: str = gcfg["analysis_model"]
     ana_thinking: str = gcfg["analysis_thinking_level"]
     rpm_delay_sec: float = gcfg["analysis_rpm_delay_sec"]
-    stage2_batch_size: int = max(1, int(gcfg["stage2_batch_size"]))
     raw_det = (
         stage1_detector
         if (stage1_detector is not None and str(stage1_detector).strip())
@@ -2668,6 +2681,12 @@ def run_gemini_analysis_job(
     local_stage1_hwaccel: str = str(gcfg["local_stage1_hwaccel"])
     effective_vproc_mode: str = normalize_video_processing_mode(
         video_processing_mode if (video_processing_mode is not None and str(video_processing_mode).strip()) else gcfg["video_processing_mode"]
+    )
+    stage2_batch_size: int = max(
+        1,
+        int(gcfg["agentic_stage2_batch_size"])
+        if effective_vproc_mode in ("agentic", "auto")
+        else int(gcfg["stage2_batch_size"]),
     )
     effective_max_trial: int = max(
         0,
@@ -3333,7 +3352,7 @@ def _run_stage2_analysis_entries(
     tracker: Any = None,
     manage_tracker_lifecycle: bool = True,
     sleep_fn: Callable[[float], None] = time.sleep,
-    batch_timeout_sec: float = STAGE2_BATCH_TIMEOUT_SEC,
+    batch_timeout_sec: float | None = None,
     batch_max_retries: int = STAGE2_BATCH_MAX_RETRIES,
     video_processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE,
     tokens_summary_out: dict[str, Any] | None = None,
@@ -3342,6 +3361,15 @@ def _run_stage2_analysis_entries(
     import inspect
 
     mode = normalize_video_processing_mode(video_processing_mode)
+    effective_batch_timeout_sec = (
+        float(batch_timeout_sec)
+        if batch_timeout_sec is not None
+        else float(
+            STAGE2_AGENTIC_BATCH_TIMEOUT_SEC
+            if mode in ("agentic", "auto")
+            else STAGE2_BATCH_TIMEOUT_SEC
+        )
+    )
     stage2_tokens_total = 0
     stage2_tokens_seen = False
     total_clips = len(sliced_entries)
@@ -3553,7 +3581,7 @@ def _run_stage2_analysis_entries(
                         sleep_fn=sleep_fn,
                         **extra_b,
                     ),
-                    timeout_sec=batch_timeout_sec,
+                    timeout_sec=effective_batch_timeout_sec,
                     label=f"Stage 2 {batch_label}",
                 )
                 if batch_usage.get("total_tokens") is not None:
@@ -3770,9 +3798,14 @@ def run_resume_stage2_job(
     ana_model: str = gcfg["analysis_model"]
     ana_thinking: str = gcfg["analysis_thinking_level"]
     rpm_delay_sec: float = gcfg["analysis_rpm_delay_sec"]
-    stage2_batch_size: int = max(1, int(gcfg["stage2_batch_size"]))
     effective_vproc_mode: str = normalize_video_processing_mode(
         video_processing_mode if (video_processing_mode is not None and str(video_processing_mode).strip()) else gcfg["video_processing_mode"]
+    )
+    stage2_batch_size: int = max(
+        1,
+        int(gcfg["agentic_stage2_batch_size"])
+        if effective_vproc_mode in ("agentic", "auto")
+        else int(gcfg["stage2_batch_size"]),
     )
     stage2_tokens_summary: dict[str, Any] = {"total_tokens": 0, "seen": False}
 

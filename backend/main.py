@@ -365,6 +365,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             "gemini_analysis_thinking_level": gcfg["analysis_thinking_level"],
             "gemini_analysis_rpm_delay_sec": gcfg["analysis_rpm_delay_sec"],
             "gemini_stage2_batch_size": gcfg["stage2_batch_size"],
+            "gemini_agentic_stage2_batch_size": gcfg["agentic_stage2_batch_size"],
             "stage1_detector": gcfg["stage1_detector"],
             "local_stage1_workers": gcfg["local_stage1_workers"],
             "local_stage1_hwaccel": gcfg["local_stage1_hwaccel"],
