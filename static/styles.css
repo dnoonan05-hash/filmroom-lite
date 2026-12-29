@@ -1526,6 +1526,7 @@ kbd {
 .toast.show {
   opacity: 1;
   transform: translateY(0);
+  pointer-events: auto;
 }
 
 .toast.error {
@@ -2404,6 +2405,41 @@ kbd {
 
 .toast-undo-btn:hover {
   background: rgba(255, 255, 255, 0.28);
+}
+
+.review-force-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  margin-left: 2px;
+}
+
+.review-stage-alert {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fecaca;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.review-stage-alert-text {
+  flex: 1 1 240px;
+  line-height: 1.4;
+}
+
+.review-stage-alert-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 /* Mobile 390x844 Zero Horizontal Clipping Safeguards */

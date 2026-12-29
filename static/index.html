@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261228f" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261229a" />
 </head>
 <body>
   <header class="topbar">
@@ -764,7 +764,12 @@
             <button class="btn btn-secondary btn-review-stage" data-stage="2" title="Is it a real play? Offense/Defense?">Pass 2: Verify</button>
             <button class="btn btn-secondary btn-review-stage" data-stage="3" title="Run/Pass + result on verified plays">Pass 3: Run/Pass</button>
             <button class="btn btn-secondary btn-review-stage" data-stage="4" title="Read down &amp; distance from sideline markers">Pass 4: Down &amp; Dist</button>
+            <label class="switch-label review-force-toggle" title="Re-run Pass 2/3/4 even on clips that already completed that pass (or confirmed clips for Pass 2)">
+              <input type="checkbox" id="chkReviewStageForce" />
+              <span>Force re-run</span>
+            </label>
           </div>
+          <div id="reviewStageAlert" class="review-stage-alert hidden" role="alert"></div>
           <div id="importJobStatus" class="muted mono small-gap"></div>
 
           <hr class="divider" />
@@ -1140,7 +1145,7 @@
     </div>
   </div>
 
-  <script src="/static/charts.js?v=20261228f"></script>
-  <script src="/static/app.js?v=20261228f"></script>
+  <script src="/static/charts.js?v=20261229a"></script>
+  <script src="/static/app.js?v=20261229a"></script>
 </body>
 </html>

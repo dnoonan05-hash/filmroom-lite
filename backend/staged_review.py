@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -22,6 +23,13 @@ from typing import Any, Callable, Optional
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
+if not logger.handlers:
+    _handler = logging.StreamHandler(sys.stderr)
+    _handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    )
+    logger.addHandler(_handler)
+logger.setLevel(logging.INFO)
 
 STAGED_GENERATE_TIMEOUT_SEC = 120.0
 STAGED_MAX_RETRIES = 2
@@ -285,6 +293,8 @@ def apply_verify_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, 
     fields["notes"] = notes
     fields["phase"] = phase
     fields["ai_confidence"] = conf
+    if str(play.get("stage2_status") or "").strip().lower() in ("", "stage2_error", "dead_ball"):
+        fields["stage2_status"] = "pending"
     if phase == "Unknown":
         fields["needs_review"] = 1
     tightened = ga._tighten_bounds_from_stage2(play["start_sec"], play["end_sec"], res)
@@ -352,19 +362,92 @@ def _has(play: dict[str, Any], stage: int) -> bool:
     return str(stage) in {t.strip() for t in str(play.get("review_stages") or "").split(",")}
 
 
-def eligible_for_stage(play: dict[str, Any], stage: int, force: bool = False) -> bool:
-    """Whether `play` should run `stage` (2 gates 3 and 4; dead balls and confirmed plays are skipped)."""
-    confirmed = str(play.get("status") or "") == "confirmed"
-    dead = str(play.get("stage2_status") or "").lower() == "dead_ball"
+def _stage_skip_reason(play: dict[str, Any], stage: int, force: bool = False) -> str | None:
+    """Return None if `play` is eligible for `stage`, otherwise a machine-readable reason."""
+    confirmed = str(play.get("status") or "").strip().lower() == "confirmed"
+    s2_status = str(play.get("stage2_status") or "").strip().lower()
+    dead = s2_status == "dead_ball"
+    errored = s2_status == "stage2_error"
+    has_stage = _has(play, stage)
+    # A play counts as verified for Passes 3/4 if human-confirmed, Pass 2 succeeded, or legacy Stage 2 completed.
+    verified = confirmed or _has(play, 2) or s2_status == "done"
+
     if stage == 2:
-        # A human-confirmed play is already verified; only re-verify when forced.
-        return force or (not confirmed and not _has(play, 2))
+        if force or errored:
+            return None
+        if confirmed:
+            return "confirmed"
+        if has_stage:
+            return "already_done"
+        return None
+
     # Passes 3/4: confirmed plays count as verified (and override a dead-ball tag).
-    if not confirmed and (not _has(play, 2) or dead):
-        return False
-    if stage == 4 and str(play.get("phase") or "") == "Special Teams":
-        return False
-    return force or not _has(play, stage)
+    if not confirmed:
+        if dead:
+            return "dead_ball"
+        if not verified:
+            return "needs_pass2"
+    if stage == 4 and str(play.get("phase") or "").strip().lower() == "special teams":
+        return "special_teams"
+    if not force and has_stage:
+        return "already_done"
+    return None
+
+
+def eligible_for_stage(play: dict[str, Any], stage: int, force: bool = False) -> bool:
+    """Whether `play` should run `stage` (2 gates 3 and 4; dead balls skipped unless confirmed)."""
+    return _stage_skip_reason(play, stage, force=force) is None
+
+
+def explain_stage_ineligibility(
+    plays: list[dict[str, Any]], stage: int, force: bool = False
+) -> tuple[str, bool]:
+    """Build a clear human-readable explanation for why 0 clips are eligible for `stage`.
+
+    Returns `(detail_message, can_force_rerun)`.
+    """
+    label = STAGE_LABELS.get(stage, f"Stage {stage}")
+    if not plays:
+        return (
+            f"No clips eligible for Pass {stage} ({label}): this game has 0 plays. "
+            "Run Stage 1 analysis or add plays first.",
+            False,
+        )
+
+    counts: dict[str, int] = {}
+    for p in plays:
+        reason = _stage_skip_reason(p, stage, force=force)
+        if reason:
+            counts[reason] = counts.get(reason, 0) + 1
+
+    reason_labels = {
+        "already_done": f"already completed Pass {stage}",
+        "confirmed": "already human-confirmed",
+        "needs_pass2": "need Pass 2 (Verify) first",
+        "dead_ball": "marked dead_ball (confirm to override)",
+        "special_teams": "Special Teams (no down & distance)",
+    }
+    parts = [
+        f"{counts[k]} {reason_labels[k]}"
+        for k in ("already_done", "confirmed", "needs_pass2", "dead_ball", "special_teams")
+        if counts.get(k)
+    ]
+    breakdown = ", ".join(parts) if parts else "none matched eligibility rules"
+
+    can_force = (not force) and any(eligible_for_stage(p, stage, force=True) for p in plays)
+    if can_force:
+        hint = "Enable 'Force re-run' (force=true) to re-run."
+    elif counts.get("needs_pass2"):
+        hint = "Run Pass 2 first or confirm the plays you want to tag."
+    elif counts.get("dead_ball"):
+        hint = "Confirm plays in Review to override dead-ball status."
+    elif counts.get("special_teams"):
+        hint = "Pass 4 only applies to Offense/Defense plays."
+    else:
+        hint = "Use force=true to re-run."
+
+    detail = f"No clips eligible for Pass {stage} ({label}) out of {len(plays)} play(s): {breakdown}. {hint}"
+    return detail, can_force
 
 
 def run_staged_review(
@@ -553,7 +636,11 @@ def run_staged_review_job(
             entries.append((play, clip))
         todo = {s: sum(1 for p, _ in entries if eligible_for_stage(p, s, force)) for s in stages}
         if not any(todo.values()):
-            msg = f"Pass {stage_txt}: nothing eligible (run Pass 2 first, or use force)."
+            if len(stages) == 1:
+                msg, _ = explain_stage_ineligibility([p for p, _ in entries], stages[0], force=force)
+            else:
+                msg = f"Pass {stage_txt}: nothing eligible (run Pass 2 first, or use force=true)."
+            logger.warning("Staged review job #%d game_id=%s skipped: %s", job_id, game_id, msg)
             db.update_analysis_job(job_id, status="completed", progress_pct=100, message=msg)
             if tracker and manage_tracker_lifecycle:
                 tracker.complete(message=msg, plays_detected=len(entries))

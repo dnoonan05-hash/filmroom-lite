@@ -112,7 +112,7 @@
     clearTimeout(el._t);
     el._t = setTimeout(() => {
       el.className = "toast";
-    }, undoOpts ? 7000 : 3200);
+    }, undoOpts ? 7000 : isError ? 6500 : 3200);
   }
 
   let _confirmResolver = null;
@@ -143,10 +143,23 @@
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {
-        const err = await res.json();
-        detail = err.detail || detail;
+        const ct = res.headers.get("content-type") || "";
+        if (ct.includes("application/json")) {
+          const err = await res.json();
+          if (typeof err?.detail === "string" && err.detail.trim()) {
+            detail = err.detail;
+          } else if (err?.detail != null) {
+            detail = JSON.stringify(err.detail);
+          }
+        } else {
+          const txt = (await res.text()).trim();
+          if (txt) detail = txt.slice(0, 300);
+        }
       } catch (_) {}
-      throw new Error(detail);
+      const error = new Error(detail);
+      error.status = res.status;
+      error.detail = detail;
+      throw error;
     }
     const ct = res.headers.get("content-type") || "";
     if (ct.includes("application/json")) return res.json();
@@ -619,6 +632,7 @@
   async function selectGame(gameId) {
     clearInterval(state.jobPollTimer);
     state.jobPollTimer = null;
+    clearReviewStageAlert();
     state.activePlaylist = null;
     state.activeGameId = Number(gameId);
     state.activeGame = state.games.find((g) => g.id === state.activeGameId) || (await api(`/api/games/${gameId}`));
@@ -2289,18 +2303,72 @@
     }
   }
 
-  async function runReviewStage(stage) {
-    if (!state.activeGameId) return;
+  function clearReviewStageAlert() {
+    const box = $("reviewStageAlert");
+    if (!box) return;
+    box.innerHTML = "";
+    box.classList.add("hidden");
+  }
+
+  function showReviewStageAlert(message, { stage = null, canForce = false } = {}) {
+    const box = $("reviewStageAlert");
+    if (!box) return;
+    box.innerHTML = "";
+    const msgEl = document.createElement("span");
+    msgEl.className = "review-stage-alert-text";
+    msgEl.textContent = message;
+    box.appendChild(msgEl);
+
+    const actions = document.createElement("div");
+    actions.className = "review-stage-alert-actions";
+    if (canForce && stage != null) {
+      const btnForce = document.createElement("button");
+      btnForce.type = "button";
+      btnForce.className = "btn btn-secondary btn-xs";
+      btnForce.textContent = `Force re-run Pass ${stage}`;
+      btnForce.addEventListener("click", () => runReviewStage(stage, true));
+      actions.appendChild(btnForce);
+    }
+    const btnClose = document.createElement("button");
+    btnClose.type = "button";
+    btnClose.className = "btn btn-ghost btn-xs";
+    btnClose.setAttribute("aria-label", "Dismiss error");
+    btnClose.textContent = "×";
+    btnClose.addEventListener("click", clearReviewStageAlert);
+    actions.appendChild(btnClose);
+
+    box.appendChild(actions);
+    box.classList.remove("hidden");
+  }
+
+  async function runReviewStage(stage, forceOverride = null) {
+    clearReviewStageAlert();
+    if (!state.activeGameId) {
+      const msg = "Select a game first before running a review pass.";
+      showReviewStageAlert(msg);
+      showToast(msg, true);
+      return;
+    }
+    const force =
+      forceOverride !== null
+        ? Boolean(forceOverride)
+        : Boolean($("chkReviewStageForce")?.checked);
+    const qs = force ? "?force=true" : "";
     try {
-      const job = await api(`/api/games/${state.activeGameId}/review-stage/${stage}`, { method: "POST" });
-      showToast(`Pass ${stage} started on ${job.eligible_count} clip(s)...`);
+      const job = await api(`/api/games/${state.activeGameId}/review-stage/${stage}${qs}`, { method: "POST" });
+      showToast(`Pass ${stage} started on ${job.eligible_count} clip(s)${force ? " (force)" : ""}...`);
       state.wasPipelineActive = true;
       updateAnalysisBanner(job);
       startPipelinePolling();
       startJobPolling();
       await pollPipelineStatusOnce();
     } catch (err) {
-      showToast(err.message, true);
+      const detail = err?.detail || err?.message || `Pass ${stage} request failed`;
+      const prefix = err?.status ? `Pass ${stage} (${err.status}): ` : `Pass ${stage}: `;
+      console.error("Review stage request failed:", { stage, force, status: err?.status, detail });
+      const canForce = !force && /force/i.test(detail);
+      showReviewStageAlert(`${prefix}${detail}`, { stage, canForce });
+      showToast(detail, true);
     }
   }
 

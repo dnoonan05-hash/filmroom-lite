@@ -43,7 +43,41 @@ def test_eligibility_gating():
     assert sr.eligible_for_stage(conf, 3) and sr.eligible_for_stage(conf, 4)
     assert sr.eligible_for_stage({**conf, "stage2_status": "dead_ball"}, 3)
     assert not sr.eligible_for_stage({**conf, "review_stages": "3"}, 3)
+    assert sr.eligible_for_stage({**conf, "review_stages": "3"}, 3, force=True)
+    # Legacy/completed Stage 2 plays (stage2_status='done', review_stages='') are eligible for passes 3/4
+    legacy_done = {**base, "stage2_status": "done", "review_stages": ""}
+    assert sr.eligible_for_stage(legacy_done, 3) and sr.eligible_for_stage(legacy_done, 4)
+    # Plays that errored in Stage 2 (even if confirmed or marked with review_stages='2') stay eligible for Pass 2
+    err_play = {**conf, "stage2_status": "stage2_error", "review_stages": "2", "phase": ""}
+    assert sr.eligible_for_stage(err_play, 2)
+    assert sr.eligible_for_stage(err_play, 3)
+    # Successful Pass 2 clears stale stage2_error/dead_ball status
+    cleared = sr.apply_verify_result(
+        {**err_play, "start_sec": 10.0, "end_sec": 20.0},
+        {"is_real_play": True, "phase": "Offense", "confidence": 0.8},
+    )
+    assert cleared["stage2_status"] == "pending" and cleared["phase"] == "Offense"
     assert sr.parse_stages("2, 3,9") == [2, 3]
+
+
+def test_explain_stage_ineligibility():
+    msg_empty, can_force = sr.explain_stage_ineligibility([], 3)
+    assert "0 plays" in msg_empty and not can_force
+
+    need_p2 = [{"status": "ai_suggested", "review_stages": "", "stage2_status": "pending", "phase": ""}]
+    msg_p2, can_force_p2 = sr.explain_stage_ineligibility(need_p2, 3)
+    assert "Pass 2" in msg_p2 and not can_force_p2
+
+    done_p3 = [
+        {"status": "confirmed", "review_stages": "2,3", "stage2_status": "done", "phase": "Offense"},
+        {"status": "confirmed", "review_stages": "2,3", "stage2_status": "done", "phase": "Special Teams"},
+    ]
+    msg_done, can_force_done = sr.explain_stage_ineligibility(done_p3, 3)
+    assert "2 already completed Pass 3" in msg_done and "force=true" in msg_done and can_force_done
+
+    st_only = [{"status": "confirmed", "review_stages": "2,3", "stage2_status": "done", "phase": "Special Teams"}]
+    msg_st, can_force_st = sr.explain_stage_ineligibility(st_only, 4)
+    assert "Special Teams" in msg_st and not can_force_st
 
 
 def test_full_pipeline_with_stubbed_model(tmp_path: Path):
@@ -127,13 +161,49 @@ def test_error_flags_play_and_resume_picks_it_up(tmp_path: Path):
     assert db.list_unanalyzed_stage2_plays(g["id"]) == []
 
 
-def test_review_stage_endpoint(tmp_path: Path):
+def test_review_stage_endpoint(tmp_path: Path, caplog, monkeypatch):
+    import logging
+
     settings = make_test_settings(tmp_path, gemini_key="fake-key")
     app = create_app(settings=settings, seed_demo=False)
-    with TestClient(app) as c:
-        db = Database(settings.db_path)
-        g = db.create_game(title="E", video_path="", duration_sec=60.0)
-        db.create_play(g["id"], {"start_sec": 1.0, "end_sec": 9.0})
-        assert c.post(f"/api/games/{g['id']}/review-stage/7").status_code == 400
-        r = c.post(f"/api/games/{g['id']}/review-stage/3")  # nothing verified yet
-        assert r.status_code == 400 and "Pass 2" in r.json()["detail"]
+    monkeypatch.setattr(sr, "run_staged_review_job", lambda *a, **kw: {"status": "completed"})
+
+    with caplog.at_level(logging.WARNING, logger="backend.main"):
+        with TestClient(app) as c:
+            db = Database(settings.db_path)
+            g = db.create_game(title="E", video_path="", duration_sec=60.0)
+            p1 = db.create_play(g["id"], {"start_sec": 1.0, "end_sec": 9.0})
+            assert c.post(f"/api/games/{g['id']}/review-stage/7").status_code == 400
+            r = c.post(f"/api/games/{g['id']}/review-stage/3")  # nothing verified yet
+            assert r.status_code == 400 and "Pass 2" in r.json()["detail"]
+            assert any("rejected (400)" in rec.message and "Pass 2" in rec.message for rec in caplog.records)
+
+            # Game 4 scenario: confirmed plays with 2 stage2_error (review_stages='2') and 3 completed ('2,3')
+            db.update_play(p1["id"], {"status": "confirmed", "stage2_status": "done", "review_stages": "2,3", "phase": "Offense"})
+            p2 = db.create_play(
+                g["id"],
+                {"start_sec": 15.0, "end_sec": 24.0, "status": "confirmed", "stage2_status": "stage2_error", "review_stages": "2", "phase": ""},
+            )
+            # Pass 2 picks up the errored play; Pass 3 picks up the play missing Pass 3
+            r2 = c.post(f"/api/games/{g['id']}/review-stage/2")
+            assert r2.status_code == 200 and r2.json()["eligible_count"] == 1
+            r3 = c.post(f"/api/games/{g['id']}/review-stage/3")
+            assert r3.status_code == 200 and r3.json()["eligible_count"] == 1
+
+            # Once all plays completed Pass 3, non-forced Pass 3 returns detailed 400 + logs warning,
+            # while ?force=true re-runs cleanly on all eligible plays.
+            db.update_play(p2["id"], {"stage2_status": "done", "review_stages": "2,3", "phase": "Offense"})
+            caplog.clear()
+            r3_done = c.post(f"/api/games/{g['id']}/review-stage/3")
+            assert r3_done.status_code == 400
+            detail = r3_done.json()["detail"]
+            assert "2 already completed Pass 3" in detail and "force=true" in detail
+            assert any("2 already completed Pass 3" in rec.message for rec in caplog.records)
+
+            r3_force = c.post(f"/api/games/{g['id']}/review-stage/3?force=true")
+            assert r3_force.status_code == 200 and r3_force.json()["eligible_count"] == 2
+
+            # Frontend HTML exposes force toggle and inline error alert container
+            html = c.get("/").text
+            assert 'id="chkReviewStageForce"' in html
+            assert 'id="reviewStageAlert"' in html

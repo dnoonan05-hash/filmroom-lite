@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -57,6 +59,15 @@ ALLOWED_PLAYBOOK_MIME: dict[str, str] = {
     ".webp": "image/webp",
     ".txt": "text/plain",
 }
+
+logger = logging.getLogger(__name__)
+if not logger.handlers:
+    _handler = logging.StreamHandler(sys.stderr)
+    _handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    )
+    logger.addHandler(_handler)
+logger.setLevel(logging.INFO)
 
 
 class LocalGameImport(BaseModel):
@@ -1293,19 +1304,44 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         force: bool = Query(default=False),
     ) -> dict[str, Any]:
         """Run ONE staged AI pass: 2=verify (real play + offense/defense), 3=run/pass + result, 4=down & distance."""
-        from backend.staged_review import STAGE_LABELS, eligible_for_stage, run_staged_review_job
+        from backend.staged_review import (
+            STAGE_LABELS,
+            eligible_for_stage,
+            explain_stage_ineligibility,
+            run_staged_review_job,
+        )
 
         if stage not in STAGE_LABELS:
-            raise HTTPException(status_code=400, detail="stage must be 2, 3, or 4")
+            detail = f"Invalid stage {stage}: stage must be 2, 3, or 4."
+            logger.warning("POST /api/games/%s/review-stage/%s rejected (400): %s", game_id, stage, detail)
+            raise HTTPException(status_code=400, detail=detail)
         game = db.get_game(game_id)
         if not game:
             raise HTTPException(status_code=404, detail="Game not found")
         if not cfg.gemini_api_key:
-            raise HTTPException(status_code=400, detail="GEMINI_API_KEY is not set in .env.")
-        eligible = [p for p in db.list_plays(game_id) if eligible_for_stage(p, stage, force)]
+            detail = "GEMINI_API_KEY is not set in .env."
+            logger.warning("POST /api/games/%s/review-stage/%s rejected (400): %s", game_id, stage, detail)
+            raise HTTPException(status_code=400, detail=detail)
+        plays = db.list_plays(game_id)
+        eligible = [p for p in plays if eligible_for_stage(p, stage, force)]
         if not eligible:
-            hint = "Run Pass 2 first." if stage > 2 else "Use force to re-run."
-            raise HTTPException(status_code=400, detail=f"No clips eligible for Pass {stage}. {hint}")
+            detail, _ = explain_stage_ineligibility(plays, stage, force=force)
+            logger.warning(
+                "POST /api/games/%s/review-stage/%s?force=%s rejected (400): %s",
+                game_id,
+                stage,
+                str(force).lower(),
+                detail,
+            )
+            raise HTTPException(status_code=400, detail=detail)
+        logger.info(
+            "POST /api/games/%s/review-stage/%s?force=%s queued %d/%d eligible clip(s)",
+            game_id,
+            stage,
+            str(force).lower(),
+            len(eligible),
+            len(plays),
+        )
         queue_msg = f"Queued Pass {stage} ({STAGE_LABELS[stage]}) for {len(eligible)} clip(s)..."
         job = db.create_analysis_job(game_id, message=queue_msg)
         tracker.start(
