@@ -37,6 +37,7 @@
       jersey: "",
     },
     jobPollTimer: null,
+    jobPollInFlight: false,
     noteSaveTimer: null,
     veoRecordings: [],
     veoSelectedIds: new Set(),
@@ -44,6 +45,7 @@
     veoSyncPollTimer: null,
     pipeline: null,
     pipelinePollTimer: null,
+    pipelinePollInFlight: false,
     pipelineElapsedTimer: null,
     pipelineAnchorElapsed: 0,
     pipelineAnchorTime: 0,
@@ -630,8 +632,7 @@
   }
 
   async function selectGame(gameId) {
-    clearInterval(state.jobPollTimer);
-    state.jobPollTimer = null;
+    stopJobPolling();
     clearReviewStageAlert();
     state.activePlaylist = null;
     state.activeGameId = Number(gameId);
@@ -2218,12 +2219,21 @@
     }
   }
 
+  function stopJobPolling() {
+    if (state.jobPollTimer) {
+      clearInterval(state.jobPollTimer);
+      state.jobPollTimer = null;
+    }
+  }
+
   function startPipelinePolling() {
     if (state.pipelinePollTimer) return;
     state.pipelinePollTimer = setInterval(pollPipelineStatusOnce, 2000);
   }
 
   async function pollPipelineStatusOnce() {
+    if (state.pipelinePollInFlight) return;
+    state.pipelinePollInFlight = true;
     try {
       let p = await api("/api/pipeline/status");
       if (!p.active && p.state === "idle" && state.activeGameId) {
@@ -2251,6 +2261,7 @@
       } else {
         stopPipelinePolling();
         if (prevActive) {
+          stopJobPolling();
           await loadGames(p.game_id || state.activeGameId);
           await loadHealthAndAutomation();
           await loadCachedVeoRecordings();
@@ -2261,7 +2272,10 @@
           }
         }
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      state.pipelinePollInFlight = false;
+    }
   }
 
   async function dismissPipelineStatus() {
@@ -2579,29 +2593,63 @@
     } catch (_) {}
   }
 
+  async function clearAllPlaysForActiveGame() {
+    clearReviewStageAlert();
+    if (!state.activeGameId) {
+      showToast("Select a game first.", true);
+      return;
+    }
+    const title = state.activeGame?.title || `Game #${state.activeGameId}`;
+    const ok = await confirmDialog({
+      title: "Clear All Plays & Temp Clips?",
+      message: `Delete ALL plays (including confirmed plays), sliced clips, and temporary Stage 1 proxy/cache files for "${title}"? Your raw full-game MP4 video will NOT be deleted.`,
+      confirmLabel: "Clear All Plays",
+    });
+    if (!ok) return;
+    try {
+      const res = await api(`/api/games/${state.activeGameId}/plays`, { method: "DELETE" });
+      const freedTxt = res.bytes_freed ? ` (${fmtBytes(res.bytes_freed)} freed)` : "";
+      showToast(`Cleared ${res.deleted_count} play(s) and temp clips${freedTxt}. Raw MP4 kept.`);
+      await loadGames(state.activeGameId);
+      await loadHealthAndAutomation();
+    } catch (err) {
+      const detail = err?.detail || err?.message || "Failed to clear plays";
+      showReviewStageAlert(`Clear plays: ${detail}`);
+      showToast(detail, true);
+    }
+  }
+
   function startJobPolling() {
-    clearInterval(state.jobPollTimer);
+    if (state.jobPollTimer) return;
     state.jobPollTimer = setInterval(async () => {
-      if (!state.activeGameId) return;
+      if (!state.activeGameId || state.jobPollInFlight) return;
+      state.jobPollInFlight = true;
       try {
         const job = await api(`/api/games/${state.activeGameId}/analysis-job`);
         updateAnalysisBanner(job);
         if (job.status === "completed") {
-          clearInterval(state.jobPollTimer);
-          showToast(job.message || "Gemini pre-tagging complete!");
-          await loadGames(state.activeGameId);
-          await loadHealthAndAutomation();
-          await pollPipelineStatusOnce();
+          stopJobPolling();
+          if (state.wasPipelineActive) {
+            await pollPipelineStatusOnce();
+          } else {
+            showToast(job.message || "Gemini pre-tagging complete!");
+            await loadGames(state.activeGameId);
+            await loadHealthAndAutomation();
+          }
         } else if (job.status === "failed") {
-          clearInterval(state.jobPollTimer);
-          state.jobPollTimer = null;
-          showToast(job.error || "Gemini analysis failed", true);
-          await pollPipelineStatusOnce();
-        } else if (job.status === "idle" && !job.pipeline?.active) {
-          clearInterval(state.jobPollTimer);
-          state.jobPollTimer = null;
+          stopJobPolling();
+          if (state.wasPipelineActive) {
+            await pollPipelineStatusOnce();
+          } else {
+            showToast(job.error || "Gemini analysis failed", true);
+          }
+        } else if (job.status === "cancelled" || (job.status === "idle" && !job.pipeline?.active)) {
+          stopJobPolling();
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        state.jobPollInFlight = false;
+      }
     }, 2000);
   }
 
@@ -3021,6 +3069,9 @@
     });
     if ($("btnResumeStage2")) {
       $("btnResumeStage2").addEventListener("click", resumeStage2Analysis);
+    }
+    if ($("btnClearAllPlays")) {
+      $("btnClearAllPlays").addEventListener("click", clearAllPlaysForActiveGame);
     }
     if ($("selProxySegDuration")) {
       $("selProxySegDuration").addEventListener("change", (e) => {

@@ -638,6 +638,18 @@ class Database:
             self.renumber_plays(game_id)
         return deleted
 
+    def delete_all_plays(self, game_id: int) -> list[dict[str, Any]]:
+        """Delete ALL plays (including confirmed) for a game and return the deleted rows."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM plays WHERE game_id = ? ORDER BY play_number ASC, id ASC",
+                (game_id,),
+            ).fetchall()
+            deleted = [dict(r) for r in rows]
+            if deleted:
+                conn.execute("DELETE FROM plays WHERE game_id = ?", (game_id,))
+        return deleted
+
     def renumber_plays(self, game_id: int) -> None:
         with self.connect() as conn:
             rows = conn.execute(

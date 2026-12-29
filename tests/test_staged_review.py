@@ -203,7 +203,70 @@ def test_review_stage_endpoint(tmp_path: Path, caplog, monkeypatch):
             r3_force = c.post(f"/api/games/{g['id']}/review-stage/3?force=true")
             assert r3_force.status_code == 200 and r3_force.json()["eligible_count"] == 2
 
-            # Frontend HTML exposes force toggle and inline error alert container
+            # Frontend HTML exposes force toggle, inline error alert, and clear-all-plays button
             html = c.get("/").text
             assert 'id="chkReviewStageForce"' in html
             assert 'id="reviewStageAlert"' in html
+            assert 'id="btnClearAllPlays"' in html
+
+
+def test_kickoff_prompts_sync_phase_and_start_lead_in():
+    v_prompt = sr.build_verify_prompt({}, {}, 20.0)
+    assert "SPECIAL TEAMS FIRST" in v_prompt and "kickoff line" in v_prompt.lower()
+    t_prompt = sr.build_tag_prompt({}, {}, "Defense")
+    assert "Kickoff" in t_prompt and "NEVER tag a kickoff or punt return as Run" in t_prompt
+
+    # Pass 3 tagging Kickoff syncs phase to Special Teams even if Pass 2 mislabelled Defense
+    tagged = sr.apply_tag_result(
+        {"phase": "Defense", "review_stages": "2", "notes": ""},
+        {"play_type": "Kickoff", "result": "Gain", "direction": "Middle", "yards_gained": 25, "confidence": 0.9},
+    )
+    assert tagged["play_type"] == "Kickoff" and tagged["phase"] == "Special Teams"
+
+    # Pass 2 bound tightening applies STAGE2_START_LEAD_BUFFER_SEC (1.0s earlier, clamped at orig_start)
+    v_fields = sr.apply_verify_result(
+        {"start_sec": 100.0, "end_sec": 120.0, "review_stages": "", "notes": "", "stage2_status": "pending"},
+        {"is_real_play": True, "phase": "Offense", "snap_in_sec": 5.0, "whistle_out_sec": 12.0, "confidence": 0.9},
+    )
+    assert v_fields["start_sec"] == 104.0 and v_fields["end_sec"] == 112.0
+
+    clamped = sr.apply_verify_result(
+        {"start_sec": 100.0, "end_sec": 120.0, "review_stages": "", "notes": "", "stage2_status": "pending"},
+        {"is_real_play": True, "phase": "Offense", "snap_in_sec": 0.4, "whistle_out_sec": 8.0, "confidence": 0.9},
+    )
+    assert clamped["start_sec"] == 100.0 and clamped["end_sec"] == 108.0
+
+
+def test_clear_all_game_plays_preserves_raw_video(tmp_path: Path):
+    settings = make_test_settings(tmp_path, gemini_key="fake-key")
+    app = create_app(settings=settings, seed_demo=False)
+    raw_mp4 = settings.videos_dir / "full_game.mp4"
+    raw_mp4.write_bytes(b"raw-full-game-video")
+
+    with TestClient(app) as c:
+        db = Database(settings.db_path)
+        g = db.create_game(title="ClearTest", video_path=str(raw_mp4), duration_sec=300.0)
+        clip_dir = settings.clips_dir / f"game_{g['id']}"
+        clip_dir.mkdir(parents=True, exist_ok=True)
+        clip_file = clip_dir / "play_1.mp4"
+        clip_file.write_bytes(b"clip-bytes")
+        proxy_dir = settings.proxies_dir / f"seg_game_{g['id']}"
+        proxy_dir.mkdir(parents=True, exist_ok=True)
+        (proxy_dir / "local_stage1_curves_v2.npz").write_bytes(b"npz-cache")
+
+        db.create_play(g["id"], {"start_sec": 10.0, "end_sec": 20.0, "status": "confirmed", "clip_path": str(clip_file)})
+        db.create_play(g["id"], {"start_sec": 30.0, "end_sec": 40.0, "status": "ai_suggested"})
+
+        res = c.delete(f"/api/games/{g['id']}/plays")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["deleted_count"] == 2
+        assert body["clips_removed"] is True
+        assert body["proxies_removed"] == 1
+        assert body["plays"] == []
+        assert db.list_plays(g["id"]) == []
+        assert not clip_dir.exists()
+        assert not proxy_dir.exists()
+        # Raw full-game MP4 and game record are preserved
+        assert raw_mp4.is_file()
+        assert db.get_game(g["id"]) is not None

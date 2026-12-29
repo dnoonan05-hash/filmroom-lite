@@ -35,7 +35,9 @@ STAGED_GENERATE_TIMEOUT_SEC = 120.0
 STAGED_MAX_RETRIES = 2
 STAGED_MAX_OUTPUT_TOKENS = 4096
 STAGE4_WINDOW_SEC = 8.0
+STAGE2_START_LEAD_BUFFER_SEC = 1.0
 STAGE_LABELS = {2: "Verify", 3: "Tag", 4: "Down & Distance"}
+SPECIAL_TEAMS_PLAY_TYPES = {"Special Teams", "Kickoff", "Punt", "PAT", "Kick"}
 
 
 # ---------------------------------------------------------------- schemas
@@ -96,11 +98,15 @@ def build_verify_prompt(
         "Answer ONLY these questions:\n"
         "1. is_real_play: true ONLY if both units line up and a live snap, kickoff, punt, field goal or PAT actually happens "
         "in this clip. Otherwise false.\n"
-        f"2. jersey_check (max 12 words) then phase: which jersey color is lined up over the ball / center / QB at the snap? "
-        f"{ours} on the ball -> \"Offense\"; {theirs} on the ball -> \"Defense\"; kick/punt/FG/PAT -> \"Special Teams\". "
+        "2. jersey_check (max 12 words) then phase:\n"
+        "   - Check SPECIAL TEAMS FIRST: if players are spread across the full width of the field in a kickoff line "
+        "running downfield toward deep returners (NO scrimmage line / NO OL set), OR a punter/kicker kicks the ball "
+        "(kickoff, punt, FG, PAT), set phase=\"Special Teams\".\n"
+        f"   - Otherwise (scrimmage play with OL/center/QB on the ball): which jersey color is over the ball at the snap? "
+        f"{ours} on the ball -> \"Offense\"; {theirs} on the ball -> \"Defense\". "
         "If the colors cannot be told apart, phase=\"Unknown\" (never default to Offense).\n"
-        "3. snap_in_sec and whistle_out_sec: seconds from the START of this clip (snap/kick moment minus ~1.5s lead, "
-        "whistle/tackle plus ~1.5s). Use null if not a real play or unsure.\n"
+        "3. snap_in_sec and whistle_out_sec: seconds from the START of this clip (snap/kick moment minus ~2.0s lead so "
+        "the pre-snap/kickoff set is clearly visible, whistle/tackle plus ~1.5s). Use null if not a real play or unsure.\n"
         "4. confidence 0-1 and notes (max 8 words).\n"
         "Do not invent plays. If unsure whether a snap occurred, say is_real_play=false with low confidence.\n"
         "Return compact JSON only."
@@ -113,13 +119,16 @@ def build_tag_prompt(team_profile: dict[str, Any] | None, game_context: dict[str
         "You tag ONE already-verified live football play clip (wide-angle footage, shown at high frame rate).\n"
         f"Unit on the ball (offense): {phase or 'Unknown'}. {team} = {ours}; {opp} = {theirs}.\n\n"
         "Work through this visual check FIRST and write it in `visual_check` (max 20 words):\n"
-        "- Offensive line first step: firing forward / down-blocking / pulling = Run; vertical pass-set / retreating = Pass.\n"
+        "- SPECIAL TEAMS CHECK FIRST (even if unit above says Offense/Defense): are players spread across the full width "
+        "of the field running downfield toward a deep returner with NO line of scrimmage / OL set (Kickoff)? Or a long "
+        "snap to a punter kicking downfield (Punt), or FG/PAT kick? NEVER tag a kickoff or punt return as Run!\n"
+        "- If it IS a scrimmage play, check Offensive line first step: firing forward / down-blocking / pulling = Run; "
+        "vertical pass-set / retreating = Pass.\n"
         "- QB/ball carrier: handoff, mesh, keeper = Run; dropback, rollout, throw, receivers running routes = Pass; "
-        "mesh then throw = RPO; ball thrown to a receiver behind the line with OL releasing = Screen; "
-        "punt/kickoff/FG/PAT = Special Teams.\n"
+        "mesh then throw = RPO; ball thrown to a receiver behind the line with OL releasing = Screen.\n"
         "NEVER default to Run when the ball or the action is unclear: use play_type=\"Unknown\".\n\n"
         "Then output:\n"
-        "- play_type: Run | Pass | RPO | Screen | Special Teams | Unknown\n"
+        "- play_type: Run | Pass | RPO | Screen | Kickoff | Punt | PAT | Special Teams | Unknown\n"
         "- result: Gain | Loss | Complete | Incomplete | TD | Sack | INT | Fumble | Penalty "
         "(runs: Gain/Loss; passes: Complete/Incomplete/Sack/INT; use TD/Fumble/Penalty only if clearly seen)\n"
         "- direction: Left | Middle | Right (relative to offense), yards_gained (integer, estimate from the yard lines; 0 if unsure)\n"
@@ -297,7 +306,12 @@ def apply_verify_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, 
         fields["stage2_status"] = "pending"
     if phase == "Unknown":
         fields["needs_review"] = 1
-    tightened = ga._tighten_bounds_from_stage2(play["start_sec"], play["end_sec"], res)
+    tightened = ga._tighten_bounds_from_stage2(
+        play["start_sec"],
+        play["end_sec"],
+        res,
+        start_lead_buffer_sec=STAGE2_START_LEAD_BUFFER_SEC,
+    )
     if tightened:
         fields["start_sec"], fields["end_sec"] = tightened
     return fields
@@ -323,7 +337,11 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
     }
     note = str(res.get("notes") or "").strip()[:120]
     fields["notes"] = _append_note(_strip_errors(str(play.get("notes") or "")), note)
-    if play_type == "Unknown" or str(play.get("phase") or "").strip().lower() == "unknown":
+    if play_type in SPECIAL_TEAMS_PLAY_TYPES:
+        fields["phase"] = "Special Teams"
+    if play_type == "Unknown" or (
+        fields.get("phase") != "Special Teams" and str(play.get("phase") or "").strip().lower() == "unknown"
+    ):
         fields["needs_review"] = 1
     return fields
 

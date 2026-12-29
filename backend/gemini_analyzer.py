@@ -763,9 +763,12 @@ def _tighten_bounds_from_stage2(
     orig_start_sec: float,
     orig_end_sec: float,
     raw_item: dict[str, Any] | None,
+    start_lead_buffer_sec: float = 0.0,
 ) -> tuple[float, float] | None:
     """If Stage 2 returned valid snap_in_sec / whistle_out_sec relative to the clip start,
     return tightened absolute (start_sec, end_sec) strictly clamped inside [orig_start, orig_end].
+    Optional `start_lead_buffer_sec` shifts `snap_in_sec` earlier (clamped to clip start) so
+    plays do not clip onto the snap/kick when low-fps estimates lag slightly.
     """
     if not raw_item:
         return None
@@ -781,6 +784,8 @@ def _tighten_bounds_from_stage2(
         rel_out = float(raw_out) if raw_out is not None else clip_dur
     except (TypeError, ValueError):
         return None
+    if raw_in is not None and start_lead_buffer_sec > 0:
+        rel_in -= float(start_lead_buffer_sec)
     rel_in = max(0.0, min(clip_dur, rel_in))
     rel_out = max(0.0, min(clip_dur, rel_out))
     if (rel_out - rel_in) < 2.0:

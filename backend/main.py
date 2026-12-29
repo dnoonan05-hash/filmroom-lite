@@ -986,6 +986,60 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         updated = db.get_play(play_id)
         return _enrich_play_response(updated)  # type: ignore[arg-type]
 
+    @app.delete("/api/games/{game_id}/plays")
+    def clear_all_game_plays_route(game_id: int) -> dict[str, Any]:
+        """Delete all plays (including confirmed), sliced clips, and Stage 1 proxy/cache dirs for a game.
+
+        Preserves the game record and raw full-game MP4 video in data/videos/.
+        """
+        if not db.get_game(game_id):
+            raise HTTPException(status_code=404, detail="Game not found")
+        deleted_rows = db.delete_all_plays(game_id)
+        bytes_freed = 0
+        clips_removed = False
+        proxies_removed = 0
+
+        clips_dir = cfg.clips_dir / f"game_{game_id}"
+        if clips_dir.is_dir():
+            bytes_freed += _dir_size_bytes(clips_dir)
+            shutil.rmtree(clips_dir, ignore_errors=True)
+            clips_removed = True
+
+        for row in deleted_rows:
+            if row.get("clip_path"):
+                cp = Path(row["clip_path"])
+                if cp.is_file():
+                    try:
+                        bytes_freed += cp.stat().st_size
+                    except OSError:
+                        pass
+                    cp.unlink(missing_ok=True)
+                    clips_removed = True
+
+        if cfg.proxies_dir.is_dir():
+            for proxy_subdir in list(cfg.proxies_dir.glob(f"*_game_{game_id}")):
+                if proxy_subdir.is_dir():
+                    bytes_freed += _dir_size_bytes(proxy_subdir)
+                    shutil.rmtree(proxy_subdir, ignore_errors=True)
+                    proxies_removed += 1
+
+        logger.info(
+            "DELETE /api/games/%s/plays cleared %d play(s), clips_removed=%s, proxies_removed=%d, bytes_freed=%d",
+            game_id,
+            len(deleted_rows),
+            clips_removed,
+            proxies_removed,
+            bytes_freed,
+        )
+        return {
+            "deleted_count": len(deleted_rows),
+            "deleted_ids": [int(r["id"]) for r in deleted_rows],
+            "clips_removed": clips_removed,
+            "proxies_removed": proxies_removed,
+            "bytes_freed": bytes_freed,
+            "plays": [],
+        }
+
     @app.delete("/api/games/{game_id}/plays/dead-ball")
     def delete_dead_ball_plays_route(game_id: int) -> dict[str, Any]:
         """Bulk-delete all non-confirmed plays tagged DEAD BALL and remove their sliced clip files."""
