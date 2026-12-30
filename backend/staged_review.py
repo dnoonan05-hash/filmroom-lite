@@ -265,7 +265,9 @@ def build_tag_prompt(
         "- result: Gain | Loss | Complete | Incomplete | TD | Sack | INT | Fumble | Penalty\n"
         "  (Use ref signals & convergence: no tackle / horizontal arm-wave / players peeling back to LOS = Incomplete & yards_gained=0; "
         "receiver tackled/pushed OOB downfield = Complete; opposite-jersey defender catches & reverses field = INT; "
-        "QB tackled behind LOS = Sack; ref both arms straight up / endzone celebration = TD; yellow flag = Penalty.)\n"
+        "QB tackled behind LOS = Sack; ONLY tag TD if you clearly see BOTH a catch/crossing into the endzone AND an official "
+        "raising BOTH arms straight up vertically (or unmistakable TD celebration) — a deep pass falling in the endzone without "
+        "a clear catch and ref TD signal is Incomplete (yards_gained=0); yellow flag = Penalty.)\n"
         "- direction: Left | Middle | Right RELATIVE TO OFFENSE (check driving direction on screen first: if offense "
         "drives left-to-right, Left=top/far sideline & Right=bottom/near sideline; if right-to-left, Left=bottom/near & Right=top/far).\n"
         "- yards_gained: integer estimated from yard lines (MUST be 0 if Incomplete; negative if Sack/Loss); jersey_number: ONLY if legible, else \"\"\n"
@@ -684,6 +686,7 @@ def call_stage_model(
             thinking_level=thinking_level,
             response_schema=schema,
             max_output_tokens=STAGED_MAX_OUTPUT_TOKENS,
+            model_name=model_name,
         )
         contents: list[Any] = []
         prompt_to_send = prompt
@@ -755,6 +758,7 @@ _STAGE_ERR_RE = re.compile(r"\s*\[stage\d_error:[^\]]*\]")
 _DEAD_BALL_NOTE_RE = re.compile(r"\s*\[DEAD BALL\][^\n\[]*", re.IGNORECASE)
 _CHECK_OFF_DEF_RE = re.compile(r"\s*\[Check Off/Def:[^\]]*\]", re.IGNORECASE)
 _CHECK_POSS_FLIP_RE = re.compile(r"\s*\[Check possession flip:[^\]]*\]", re.IGNORECASE)
+_CHECK_TD_RE = re.compile(r"\s*\[Check TD:[^\]]*\]", re.IGNORECASE)
 _LONG_CLIP_NOTE_RE = re.compile(
     r"\s*Long clip \(>\d+s\) - (?:verify boundaries|possible merged plays)\s*\|?",
     re.IGNORECASE,
@@ -775,6 +779,10 @@ def _strip_check_off_def_note(notes: str) -> str:
 
 def _strip_check_poss_flip_note(notes: str) -> str:
     return re.sub(r"\s{2,}", " ", _CHECK_POSS_FLIP_RE.sub(" ", notes or "")).strip()
+
+
+def _strip_check_td_note(notes: str) -> str:
+    return re.sub(r"\s{2,}", " ", _CHECK_TD_RE.sub(" ", notes or "")).strip()
 
 
 def strip_long_clip_note(notes: str) -> str:
@@ -917,7 +925,7 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
         fields["formation"] = pre_set_map[pre_set]
         fields["formation_source"] = "generic"
 
-    clean_existing = _strip_check_poss_flip_note(_strip_check_off_def_note(_strip_dead_ball_note(existing_notes)))
+    clean_existing = _strip_check_td_note(_strip_check_poss_flip_note(_strip_check_off_def_note(_strip_dead_ball_note(existing_notes))))
     if _has(play, 3):
         # On Force re-run, keep Stage 1 / system bracket tags and long-clip notice, replacing the stale Pass 3 text.
         prefixes = re.findall(r"\[[^\]]+\]", clean_existing)
@@ -1142,9 +1150,9 @@ def resolve_tag_mode_config(mode: str | None, settings: Any) -> dict[str, Any]:
     if norm == "hybrid":
         return {"mode": norm, "fps_s3": 2, "keyframe_count": 5, "use_pro_escalation": False, "use_batch_api": False}
     if norm == "hybrid_pro":
-        return {"mode": norm, "fps_s3": 2, "keyframe_count": 5, "use_pro_escalation": True, "use_batch_api": False}
+        return {"mode": norm, "fps_s3": base_fps, "keyframe_count": 2, "use_pro_escalation": True, "use_batch_api": False}
     if norm == "hybrid_pro_batch":
-        return {"mode": norm, "fps_s3": 2, "keyframe_count": 5, "use_pro_escalation": True, "use_batch_api": True}
+        return {"mode": norm, "fps_s3": base_fps, "keyframe_count": 2, "use_pro_escalation": True, "use_batch_api": True}
     return {"mode": "baseline", "fps_s3": base_fps, "keyframe_count": 2, "use_pro_escalation": False, "use_batch_api": False}
 
 
@@ -1365,6 +1373,7 @@ def run_stage3_batch_pass(
                 thinking_level=thinking_level,
                 response_schema=TagSchema,
                 max_output_tokens=STAGED_MAX_OUTPUT_TOKENS,
+                model_name=batch_model,
             )
             lines_written = 0
             with jsonl_path.open("w", encoding="utf-8") as fh:
@@ -1544,6 +1553,61 @@ def run_stage3_batch_pass(
                     ga.delete_gemini_file(fname, api_key=settings.gemini_api_key)
                 except Exception:  # noqa: BLE001
                     pass
+
+
+def find_unverified_td_candidates(
+    plays: list[dict[str, Any]],
+    *,
+    max_gap_sec: float = 150.0,
+    exclude_ids: set[int] | None = None,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Find unconfirmed TD tags NOT followed by a PAT, 2-pt try, or Kickoff (likely endzone Incomplete)."""
+    skip = exclude_ids or set()
+    live = sorted(
+        [
+            p
+            for p in plays
+            if str(p.get("stage2_status") or "").strip().lower() != "dead_ball"
+            and str(p.get("phase") or "").strip() in ("Offense", "Defense", "Special Teams")
+        ],
+        key=lambda x: (float(x.get("start_sec") or 0.0), int(x.get("id") or 0)),
+    )
+    candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for i in range(len(live) - 1):
+        cur_p, next_p = live[i], live[i + 1]
+        cid = int(cur_p.get("id") or 0)
+        if cid in skip:
+            continue
+        if str(cur_p.get("status") or "").strip().lower() == "confirmed":
+            continue
+        if str(cur_p.get("result") or "").strip() != "TD":
+            continue
+        gap = float(next_p.get("start_sec") or 0.0) - float(cur_p.get("end_sec") or 0.0)
+        if gap > max_gap_sec:
+            continue
+        next_ptype = str(next_p.get("play_type") or "").strip()
+        next_phase = str(next_p.get("phase") or "").strip()
+        if next_ptype not in SPECIAL_TEAMS_PLAY_TYPES and next_phase in ("Offense", "Defense"):
+            candidates.append((cur_p, next_p))
+    return candidates
+
+
+def build_unverified_td_addendum(cur_p: dict[str, Any], next_p: dict[str, Any]) -> str:
+    """Build a targeted Pass 3 re-check addendum when a TD is followed by a regular scrimmage play."""
+    cur_phase = str(cur_p.get("phase") or "Unknown")
+    cur_ptype = str(cur_p.get("play_type") or "Pass")
+    next_phase = str(next_p.get("phase") or "Unknown")
+    next_ptype = str(next_p.get("play_type") or "Unknown")
+    return (
+        f"UNVERIFIED TD RE-CHECK (CRITICAL): This play was tagged `{cur_phase} / {cur_ptype} / TD`, "
+        f"yet the very next live play is a regular scrimmage play (`{next_phase} / {next_ptype}`) with NO PAT or Kickoff in between! "
+        "In football, a real TD is followed by a PAT/2-pt try or Kickoff — NOT a normal scrimmage snap.\n"
+        "Re-examine the end of this clip carefully:\n"
+        "1. Was this actually an INCOMPLETE pass in the endzone (no clear catch, no ref raising BOTH arms straight up, "
+        "or ref waving arms horizontally)? If so, set play_type=\"Pass\", result=\"Incomplete\", yards_gained=0.\n"
+        "2. Was the ball carrier tackled short of the goal line (Complete/Gain, not TD)?\n"
+        "3. Only keep result=\"TD\" if you unmistakably see the ball caught/carried into the endzone AND the referee signaling TD."
+    )
 
 
 def find_possession_flip_candidates(
@@ -2379,6 +2443,114 @@ def run_staged_review(
                             "Staged pass 3 possession-flip re-check skipped on play_id=%s: %s",
                             cid,
                             str(re_exc)[:120],
+                        )
+
+                td_candidates = find_unverified_td_candidates(
+                    db.list_plays(game_id), exclude_ids=rechecked_ids
+                )
+                for cur_p, next_p in td_candidates:
+                    tid = int(cur_p["id"])
+                    if tid not in processed_ids or tid not in clip_by_id:
+                        continue
+                    if cancelled():
+                        raise ga._JobCancelledError("Job cancelled by user during unverified-TD re-check.")
+                    if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
+                        logger.warning(
+                            "Staged pass 3 unverified-TD re-check skipped play_id=%s (budget cap reached)",
+                            tid,
+                        )
+                        break
+                    if last_call is not None and rpm_delay_sec > 0:
+                        w_sec = rpm_delay_sec - (time.monotonic() - last_call)
+                        if w_sec > 0.05:
+                            ga._sleep_with_cancel(w_sec, sleep_fn, tracker=tracker)
+                    fresh = db.get_play(tid) or cur_p
+                    old_phase = str(fresh.get("phase") or "")
+                    old_ptype = str(fresh.get("play_type") or "")
+                    old_res = str(fresh.get("result") or "")
+                    clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
+                    td_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
+                    td_prompt = (
+                        build_tag_prompt(team_profile, game_context, old_phase)
+                        + "\n\n"
+                        + build_unverified_td_addendum(fresh, next_p)
+                    )
+                    td_kwargs: dict[str, Any] = {}
+                    if call_fn_accepts_cancel:
+                        td_kwargs = {"attach_keyframes": True, "keyframe_count": keyframe_count, "clip_dur_sec": clip_sec}
+                    elif call_fn_accepts_keyframe_count:
+                        td_kwargs = {"keyframe_count": keyframe_count}
+                    td_usage: dict[str, Any] = {}
+                    last_call = time.monotonic()
+                    try:
+                        if mode_cfg["use_pro_escalation"]:
+                            td_res, used_td_model, esc_chain_idx = _call_with_model_ladder(
+                                chain=esc_active_chain,
+                                start_idx=esc_chain_idx,
+                                clip_path=clip_by_id[tid],
+                                prompt_txt=td_prompt,
+                                schema_cls=TagSchema,
+                                thinking_lvl=thinking,
+                                fps_val=td_fps,
+                                usage_dict=td_usage,
+                                extra_kwargs=td_kwargs,
+                                stage_num=3,
+                                stage_label="TD-Escalate",
+                                play_id=tid,
+                                progress_pct=91,
+                                clip_idx_label=f"td play_id={tid}",
+                                used_list=used_for_stage,
+                            )
+                        else:
+                            td_res, used_td_model, chain_idx = _call_with_model_ladder(
+                                chain=active_chain,
+                                start_idx=chain_idx,
+                                clip_path=clip_by_id[tid],
+                                prompt_txt=td_prompt,
+                                schema_cls=TagSchema,
+                                thinking_lvl=thinking,
+                                fps_val=td_fps,
+                                usage_dict=td_usage,
+                                extra_kwargs=td_kwargs,
+                                stage_num=3,
+                                stage_label="TD-Recheck",
+                                play_id=tid,
+                                progress_pct=91,
+                                clip_idx_label=f"td play_id={tid}",
+                                used_list=used_for_stage,
+                            )
+                        rechecked_ids.add(tid)
+                        if td_usage.get("total_tokens") is not None:
+                            total_tokens += int(td_usage["total_tokens"])
+                            tokens_seen = True
+                        est_cost_usd += estimate_call_cost_usd(used_td_model, td_usage)
+                        fields = apply_tag_result(fresh, td_res)
+                        if str(fields.get("result") or "") == "TD":
+                            fields["needs_review"] = 1
+                            fields["notes"] = _append_note(
+                                str(fields.get("notes") or ""),
+                                "[Check TD: no PAT/Kickoff followed]",
+                            )
+                        db.update_play(tid, fields)
+                        logger.info(
+                            "Staged pass 3 unverified-TD re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
+                            tid,
+                            used_td_model,
+                            est_cost_usd,
+                            old_phase,
+                            old_ptype,
+                            old_res,
+                            fields.get("phase") or old_phase,
+                            fields.get("play_type") or "",
+                            fields.get("result") or "",
+                        )
+                    except (ga._JobCancelledError, ga.DailyQuotaExhaustedError):
+                        raise
+                    except Exception as td_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Staged pass 3 unverified-TD re-check skipped on play_id=%s: %s",
+                            tid,
+                            str(td_exc)[:120],
                         )
 
                 if mode_cfg["use_pro_escalation"]:

@@ -851,11 +851,11 @@ def test_longer_trials_orphan_whistle_presnap_set_and_drive_coherence(tmp_path: 
     )
     assert len(subset_prompts) == 1 and "Previous live play context" not in subset_prompts[0]
 
-    # 5) Speed buttons include 2x, 3x, 4x; cache-buster bumped to 20261230a
+    # 5) Speed buttons include 2x, 3x, 4x; cache-buster bumped to 20261230b
     assert 'data-speed="2">2x<' in html
     assert 'data-speed="3">3x<' in html
     assert 'data-speed="4">4x<' in html
-    assert "?v=20261230a" in html
+    assert "?v=20261230b" in html
 
     # 6) Calm-rewind catches a real snap burst occurring 2.0s after a huddle-break clip settles into calm
     diffs_h = np.full(40 * fps, 2.0, dtype=np.float32)  # calm baseline = 2.0
@@ -1007,9 +1007,21 @@ def test_staged_tag_modes_hybrid_pro_and_overnight_batch(tmp_path: Path, monkeyp
         "mode": "hybrid", "fps_s3": 2, "keyframe_count": 5,
         "use_pro_escalation": False, "use_batch_api": False,
     }
-    assert sr.resolve_tag_mode_config("hybrid_pro", settings_base)["use_pro_escalation"] is True
-    assert sr.resolve_tag_mode_config("hybrid_pro", settings_base)["use_batch_api"] is False
-    assert sr.resolve_tag_mode_config("hybrid_pro_batch", settings_base)["use_batch_api"] is True
+    assert sr.resolve_tag_mode_config("hybrid_pro", settings_base) == {
+        "mode": "hybrid_pro", "fps_s3": settings_base.staged_fps_s3, "keyframe_count": 2,
+        "use_pro_escalation": True, "use_batch_api": False,
+    }
+    assert sr.resolve_tag_mode_config("hybrid_pro_batch", settings_base) == {
+        "mode": "hybrid_pro_batch", "fps_s3": settings_base.staged_fps_s3, "keyframe_count": 2,
+        "use_pro_escalation": True, "use_batch_api": True,
+    }
+
+    # 1b) Gemini 2.5 Pro uses thinking_budget while Gemini 3.x keeps thinking_level
+    cfg_25 = ga.build_gemini_generation_config(thinking_level="medium", response_schema=sr.TagSchema, max_output_tokens=4096, model_name="models/gemini-2.5-pro")
+    assert cfg_25.thinking_config.thinking_budget == 2048
+    assert cfg_25.thinking_config.thinking_level is None
+    cfg_3x = ga.build_gemini_generation_config(thinking_level="medium", response_schema=sr.TagSchema, max_output_tokens=4096, model_name="models/gemini-3.8-flash")
+    assert str(cfg_3x.thinking_config.thinking_level).lower().endswith("medium")
 
     # 2) find_hard_escalation_candidates skips confirmed, exclude_ids, and clear pre-snap penalties
     cands = sr.find_hard_escalation_candidates(
@@ -1044,7 +1056,7 @@ def test_staged_tag_modes_hybrid_pro_and_overnight_batch(tmp_path: Path, monkeyp
     )
     assert seen_h == [(2, 5)]
 
-    # 4) hybrid_pro escalates possession flip AND low-confidence clip to Pro (with 404 step-down, no double escalation)
+    # 4) hybrid_pro escalates possession flip AND low-confidence clip to models/gemini-2.5-pro (with 404 step-down, no double escalation)
     sr.clear_model_quota_cooldowns()
     db_p = Database(tmp_path / "pro.db")
     settings, g, entries = _mk(db_p, tmp_path, n=4)
@@ -1059,8 +1071,8 @@ def test_staged_tag_modes_hybrid_pro_and_overnight_batch(tmp_path: Path, monkeyp
         is_flip = "POSSESSION-FLIP RE-CHECK" in kw["prompt"]
         is_esc = "PRO SECOND-OPINION ESCALATION" in kw["prompt"]
         calls_p.append((stem, m, is_flip, is_esc))
-        if m == "models/gemini-3.8-pro":
-            raise RuntimeError("404 NOT_FOUND: gemini-3.8-pro unavailable")
+        if m == "models/gemini-2.5-pro":
+            raise RuntimeError("404 NOT_FOUND: gemini-2.5-pro unavailable")
         if stem == "c0":
             if is_esc:
                 return {"pre_snap_set": "shotgun", "phase": "Defense", "play_type": "Screen", "result": "Loss", "direction": "Left", "yards_gained": -2, "confidence": 0.92}
@@ -1079,13 +1091,51 @@ def test_staged_tag_modes_hybrid_pro_and_overnight_batch(tmp_path: Path, monkeyp
     )
     assert failed_p == []
     assert tok_p["staged_tag_mode"] == "hybrid_pro"
-    # c1 escalated via flip (steps down 3.8-pro -> 3.6-pro), NOT double-escalated by hard check; c0 goes straight to 3.6-pro
-    assert ("c1", "models/gemini-3.8-pro", True, False) in calls_p
-    assert ("c1", "models/gemini-3.6-pro", True, False) in calls_p
+    # c1 escalated via flip (steps down 2.5-pro -> 3.8-flash), NOT double-escalated by hard check; c0 goes straight to 3.8-flash
+    assert ("c1", "models/gemini-2.5-pro", True, False) in calls_p
+    assert ("c1", "models/gemini-3.8-flash", True, False) in calls_p
     assert not any(c[0] == "c1" and c[3] for c in calls_p)
-    assert ("c0", "models/gemini-3.6-pro", False, True) in calls_p
+    assert ("c0", "models/gemini-3.8-flash", False, True) in calls_p
     assert db_p.get_play(entries[0][0]["id"])["play_type"] == "Screen"
     assert db_p.get_play(entries[1][0]["id"])["play_type"] == "Punt"
+
+    # 4b) Unverified TD followed by regular scrimmage play triggers re-check -> flipped to Incomplete 0 yd
+    td_pairs = sr.find_unverified_td_candidates(
+        [
+            {"id": 1, "start_sec": 10.0, "end_sec": 20.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Offense", "play_type": "Pass", "result": "TD"},
+            {"id": 2, "start_sec": 80.0, "end_sec": 90.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Offense", "play_type": "Run", "result": "Gain"},
+            {"id": 3, "start_sec": 120.0, "end_sec": 130.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Offense", "play_type": "Pass", "result": "TD"},
+            {"id": 4, "start_sec": 160.0, "end_sec": 170.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Special Teams", "play_type": "PAT", "result": "Gain"},
+        ]
+    )
+    assert [(a["id"], b["id"]) for a, b in td_pairs] == [(1, 2)]
+
+    sr.clear_model_quota_cooldowns()
+    db_td = Database(tmp_path / "td.db")
+    settings, g_td, entries_td = _mk(db_td, tmp_path, n=2)
+    db_td.update_play(entries_td[0][0]["id"], {"start_sec": 100.0, "end_sec": 110.0, "review_stages": "2", "phase": "Offense"})
+    db_td.update_play(entries_td[1][0]["id"], {"start_sec": 165.0, "end_sec": 175.0, "review_stages": "2", "phase": "Offense"})
+    job_td = db_td.create_analysis_job(g_td["id"])
+    td_seen: list[tuple[str, bool]] = []
+
+    def td_stub(**kw):
+        stem = Path(kw["clip_path"]).stem
+        is_td_re = "UNVERIFIED TD RE-CHECK" in kw["prompt"]
+        td_seen.append((stem, is_td_re))
+        if stem == "c0":
+            if is_td_re:
+                return {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "Incomplete", "direction": "Right", "yards_gained": 0, "confidence": 0.95}
+            return {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "TD", "direction": "Right", "yards_gained": 36, "confidence": 0.9}
+        return {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Run", "result": "Gain", "direction": "Middle", "yards_gained": 2, "confidence": 0.9}
+
+    sr.run_staged_review(
+        db=db_td, settings=settings, game_id=g_td["id"], job_id=job_td["id"], entries=entries_td, stages=[3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, staged_tag_mode="baseline",
+        stage_call_fn=td_stub, sleep_fn=lambda _: None,
+    )
+    assert td_seen == [("c0", False), ("c1", False), ("c0", True)]
+    fixed_td = db_td.get_play(entries_td[0][0]["id"])
+    assert fixed_td["result"] == "Incomplete" and fixed_td["yards_gained"] == 0
 
     # 5) hybrid_pro_batch: 50% cost discount, JSONL serializer RFC 4648 base64, post-batch Pro escalation
     sr.clear_model_quota_cooldowns()
@@ -1141,7 +1191,7 @@ def test_staged_tag_modes_hybrid_pro_and_overnight_batch(tmp_path: Path, monkeyp
     )
     assert failed_b == [] and tok_b["staged_tag_mode"] == "hybrid_pro_batch"
     assert sr._load_active_batch_state(db_b, g["id"]) is None
-    assert esc_calls == ["c1:models/gemini-3.8-pro"]
+    assert esc_calls == ["c1:models/gemini-2.5-pro"]
     assert db_b.get_play(entries[1][0]["id"])["play_type"] == "Pass"
     assert db_b.get_play(entries[1][0]["id"])["result"] == "Incomplete"
 

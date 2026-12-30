@@ -1203,14 +1203,16 @@ def build_gemini_generation_config(
     thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL,
     response_schema: Any = None,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    model_name: str = "",
 ) -> Any:
-    """Build a Gemini 3.x-compatible GenerateContentConfig with compact structured JSON output.
+    """Build a Gemini 3.x / 2.5-compatible GenerateContentConfig with compact structured JSON output.
 
     - Enforces response_mime_type="application/json" and strict Pydantic response_schema when supplied.
     - Sets max_output_tokens safely (default 32768) to avoid output truncation on dense segments.
     - Omits deprecated sampling parameters (temperature, top_p, top_k,
       frequency_penalty, presence_penalty, candidate_count).
-    - Uses thinking_level ('minimal', 'low', 'medium', 'high') instead of deprecated thinking_budget.
+    - Uses thinking_level ('minimal', 'low', 'medium', 'high') for Gemini 3.x, and maps it to
+      thinking_budget for Gemini 2.5 models (e.g. models/gemini-2.5-pro) to avoid 400 INVALID_ARGUMENT.
     """
     from google.genai import types
 
@@ -1218,10 +1220,16 @@ def build_gemini_generation_config(
     if level not in VALID_THINKING_LEVELS:
         level = DEFAULT_GEMINI_THINKING_LEVEL
 
+    if "2.5" in str(model_name or "").lower():
+        budget = {"minimal": 1024, "low": 1024, "medium": 2048, "high": 4096}.get(level, 2048)
+        thinking_cfg = types.ThinkingConfig(thinking_budget=budget)
+    else:
+        thinking_cfg = types.ThinkingConfig(thinking_level=level)
+
     kwargs: dict[str, Any] = {
         "response_mime_type": "application/json",
         "max_output_tokens": max(1024, int(max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS)),
-        "thinking_config": types.ThinkingConfig(thinking_level=level),
+        "thinking_config": thinking_cfg,
     }
     if response_schema is not None:
         kwargs["response_schema"] = response_schema
