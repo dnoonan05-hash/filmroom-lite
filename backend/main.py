@@ -195,6 +195,7 @@ class AppSettingsPayload(BaseModel):
     veo_club_url: str | None = None
     auto_delete_raw_after_slice: bool | None = None
     video_processing_mode: str | None = None
+    staged_tag_mode: str | None = None
     max_trial_seconds: int | None = None
 
 
@@ -381,6 +382,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             "local_stage1_workers": gcfg["local_stage1_workers"],
             "local_stage1_hwaccel": gcfg["local_stage1_hwaccel"],
             "video_processing_mode": gcfg["video_processing_mode"],
+            "staged_tag_mode": gcfg["staged_tag_mode"],
+            "staged_model_s3_escalate": gcfg["staged_model_s3_escalate"],
             "max_trial_seconds": gcfg["max_trial_seconds"],
             "proxy_spec": {
                 "height": cfg.proxy_height,
@@ -418,6 +421,16 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                     detail="video_processing_mode must be one of: static, agentic, auto",
                 )
             env_updates["VIDEO_PROCESSING_MODE"] = mode
+        if payload.staged_tag_mode is not None:
+            from backend.config import VALID_STAGED_TAG_MODES
+
+            tmode = payload.staged_tag_mode.strip().lower()
+            if tmode not in VALID_STAGED_TAG_MODES:
+                raise HTTPException(
+                    status_code=400,
+                    detail="staged_tag_mode must be one of: baseline, hybrid, hybrid_pro, hybrid_pro_batch",
+                )
+            env_updates["STAGED_TAG_MODE"] = tmode
         if payload.max_trial_seconds is not None:
             if payload.max_trial_seconds < 0 or payload.max_trial_seconds > 18000:
                 raise HTTPException(
@@ -1224,6 +1237,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         replace_ai: bool = Query(default=True),
         segment_seconds: int | None = Query(default=None, ge=60, le=1800),
         video_processing_mode: str | None = Query(default=None),
+        staged_tag_mode: str | None = Query(default=None),
         max_trial_seconds: int | None = Query(default=None, ge=0, le=18000),
     ) -> dict[str, Any]:
         game = db.get_game(game_id)
@@ -1247,12 +1261,24 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 )
             mode_override = cand
 
+        tag_mode_override: str | None = None
+        if staged_tag_mode is not None and staged_tag_mode.strip():
+            from backend.config import VALID_STAGED_TAG_MODES
+
+            tcand = staged_tag_mode.strip().lower()
+            if tcand not in VALID_STAGED_TAG_MODES:
+                raise HTTPException(
+                    status_code=400,
+                    detail="staged_tag_mode must be one of: baseline, hybrid, hybrid_pro, hybrid_pro_batch",
+                )
+            tag_mode_override = tcand
+
         seg_label = (
             f"{segment_seconds // 60}-min"
             if segment_seconds and segment_seconds % 60 == 0
             else f"{cfg.proxy_segment_seconds // 60}-min"
         )
-        mode_note = f", processing={mode_override}" if mode_override else ""
+        mode_note = f", tag_mode={tag_mode_override}" if tag_mode_override else (f", processing={mode_override}" if mode_override else "")
         trial_note = f", trial={max_trial_seconds}s" if (max_trial_seconds and max_trial_seconds > 0) else ""
         det_note = f", stage1={cfg.stage1_detector}"
         queue_msg = f"Queued for 720p/5fps {seg_label} proxy analysis{det_note}{mode_note}{trial_note}..."
@@ -1260,11 +1286,12 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         import logging
 
         logging.getLogger(__name__).info(
-            "Starting analysis job #%d for game_id=%d (stage1=%s, processing=%s, seg=%s, trial=%ss)",
+            "Starting analysis job #%d for game_id=%d (stage1=%s, processing=%s, tag_mode=%s, seg=%s, trial=%ss)",
             job["id"],
             game_id,
             cfg.stage1_detector,
             mode_override or cfg.video_processing_mode,
+            tag_mode_override or cfg.staged_tag_mode,
             segment_seconds or cfg.proxy_segment_seconds,
             max_trial_seconds if max_trial_seconds is not None else cfg.max_trial_seconds,
         )
@@ -1281,6 +1308,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 "replace_ai": replace_ai,
                 "segment_seconds": segment_seconds,
                 "video_processing_mode": mode_override,
+                "staged_tag_mode": tag_mode_override,
                 "max_trial_seconds": max_trial_seconds,
             },
         )
@@ -1295,6 +1323,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             manage_tracker_lifecycle=True,
             segment_seconds=segment_seconds,
             video_processing_mode=mode_override,
+            staged_tag_mode=tag_mode_override,
             max_trial_seconds=max_trial_seconds,
         )
         return {**job, "pipeline": tracker.snapshot()}
@@ -1311,6 +1340,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         game_id: int,
         background_tasks: BackgroundTasks,
         video_processing_mode: str | None = Query(default=None),
+        staged_tag_mode: str | None = Query(default=None),
     ) -> dict[str, Any]:
         game = db.get_game(game_id)
         if not game:
@@ -1329,13 +1359,24 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                     detail="video_processing_mode must be one of: static, agentic, auto",
                 )
             mode_override = cand
+        tag_mode_override: str | None = None
+        if staged_tag_mode is not None and staged_tag_mode.strip():
+            from backend.config import VALID_STAGED_TAG_MODES
+
+            tcand = staged_tag_mode.strip().lower()
+            if tcand not in VALID_STAGED_TAG_MODES:
+                raise HTTPException(
+                    status_code=400,
+                    detail="staged_tag_mode must be one of: baseline, hybrid, hybrid_pro, hybrid_pro_batch",
+                )
+            tag_mode_override = tcand
         unanalyzed = db.list_unanalyzed_stage2_plays(game_id)
         if not unanalyzed:
             raise HTTPException(
                 status_code=400,
                 detail="No unanalyzed or failed Stage 2 clips found for this game.",
             )
-        mode_note = f" (processing={mode_override})" if mode_override else ""
+        mode_note = f" (tag_mode={tag_mode_override})" if tag_mode_override else (f" (processing={mode_override})" if mode_override else "")
         queue_msg = f"Queued Resume Stage 2 for {len(unanalyzed)} unanalyzed clip(s){mode_note}..."
         job = db.create_analysis_job(game_id, message=queue_msg)
         tracker.start(
@@ -1349,6 +1390,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 "action": "resume_stage2",
                 "game_id": game_id,
                 "video_processing_mode": mode_override,
+                "staged_tag_mode": tag_mode_override,
             },
         )
         background_tasks.add_task(
@@ -1360,6 +1402,7 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             tracker=tracker,
             manage_tracker_lifecycle=True,
             video_processing_mode=mode_override,
+            staged_tag_mode=tag_mode_override,
         )
         return {**job, "unanalyzed_count": len(unanalyzed), "pipeline": tracker.snapshot()}
 
@@ -1371,10 +1414,13 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         stage: int,
         background_tasks: BackgroundTasks,
         force: bool = Query(default=False),
+        staged_tag_mode: str | None = Query(default=None),
     ) -> dict[str, Any]:
         """Run ONE staged AI pass: 2=verify (real play + offense/defense), 3=run/pass + result, 4=down & distance."""
+        from backend.config import VALID_STAGED_TAG_MODES
         from backend.staged_review import (
             STAGE_LABELS,
+            _load_active_batch_state,
             eligible_for_stage,
             explain_stage_ineligibility,
             run_staged_review_job,
@@ -1384,6 +1430,15 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             detail = f"Invalid stage {stage}: stage must be 2, 3, or 4."
             logger.warning("POST /api/games/%s/review-stage/%s rejected (400): %s", game_id, stage, detail)
             raise HTTPException(status_code=400, detail=detail)
+        tag_mode_override: str | None = None
+        if staged_tag_mode is not None and staged_tag_mode.strip():
+            tcand = staged_tag_mode.strip().lower()
+            if tcand not in VALID_STAGED_TAG_MODES:
+                raise HTTPException(
+                    status_code=400,
+                    detail="staged_tag_mode must be one of: baseline, hybrid, hybrid_pro, hybrid_pro_batch",
+                )
+            tag_mode_override = tcand
         game = db.get_game(game_id)
         if not game:
             raise HTTPException(status_code=404, detail="Game not found")
@@ -1393,7 +1448,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             raise HTTPException(status_code=400, detail=detail)
         plays = db.list_plays(game_id)
         eligible = [p for p in plays if eligible_for_stage(p, stage, force)]
-        if not eligible:
+        active_batch = _load_active_batch_state(db, game_id) if stage == 3 else None
+        if not eligible and not active_batch:
             detail, _ = explain_stage_ineligibility(plays, stage, force=force)
             logger.warning(
                 "POST /api/games/%s/review-stage/%s?force=%s rejected (400): %s",
@@ -1403,15 +1459,22 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 detail,
             )
             raise HTTPException(status_code=400, detail=detail)
+        mode_note = f" [{tag_mode_override}]" if tag_mode_override else ""
         logger.info(
-            "POST /api/games/%s/review-stage/%s?force=%s queued %d/%d eligible clip(s)",
+            "POST /api/games/%s/review-stage/%s?force=%s%s queued %d/%d eligible clip(s)%s",
             game_id,
             stage,
             str(force).lower(),
+            f"&staged_tag_mode={tag_mode_override}" if tag_mode_override else "",
             len(eligible),
             len(plays),
+            " (resuming active batch)" if (not eligible and active_batch) else "",
         )
-        queue_msg = f"Queued Pass {stage} ({STAGE_LABELS[stage]}) for {len(eligible)} clip(s)..."
+        queue_msg = (
+            f"Resuming overnight Pass 3 batch ({active_batch['batch_name']})..."
+            if (not eligible and active_batch)
+            else f"Queued Pass {stage} ({STAGE_LABELS[stage]}){mode_note} for {len(eligible)} clip(s)..."
+        )
         job = db.create_analysis_job(game_id, message=queue_msg)
         tracker.start(
             job_type="resume_stage2",
@@ -1420,13 +1483,20 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             stage="analyzing",
             message=queue_msg,
             enabled_pills=["analyze", "cleanup"],
-            retry_payload={"action": "review_stage", "game_id": game_id, "stage": stage, "force": force},
+            retry_payload={
+                "action": "review_stage",
+                "game_id": game_id,
+                "stage": stage,
+                "force": force,
+                "staged_tag_mode": tag_mode_override,
+            },
         )
         background_tasks.add_task(
             run_staged_review_job, db, cfg, game_id, job["id"], [stage],
-            force=force, tracker=tracker, manage_tracker_lifecycle=True,
+            force=force, staged_tag_mode=tag_mode_override,
+            tracker=tracker, manage_tracker_lifecycle=True,
         )
-        return {**job, "eligible_count": len(eligible), "pipeline": tracker.snapshot()}
+        return {**job, "eligible_count": len(eligible), "resuming_batch": bool(not eligible and active_batch), "pipeline": tracker.snapshot()}
 
     @app.get("/api/games/{game_id}/stats")
     def get_game_stats(

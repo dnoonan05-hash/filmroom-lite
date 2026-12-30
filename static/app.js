@@ -1844,16 +1844,20 @@
     const anaLvl = h.gemini_analysis_thinking_level || h.gemini_thinking_level || "high";
     const rpmDelay = h.gemini_analysis_rpm_delay_sec ?? 13;
     const batchSize = h.gemini_stage2_batch_size ?? 3;
-    const vprocMode = h.video_processing_mode || "static";
+    const tagMode = h.staged_tag_mode || "baseline";
+    const tagModeLabels = {
+      baseline: "Baseline (5fps + 2 stills, Flash)",
+      hybrid: "Hybrid (2fps + 5 stills, Flash)",
+      hybrid_pro: "Hybrid + Pro (2fps + 5 stills, Pro on hard clips)",
+      hybrid_pro_batch: "Hybrid + Pro + Batch Overnight (50% off Pass 3)",
+    };
     const maxTrialSec = Number(h.max_trial_seconds || 0);
     const fmtTrialCap = (sec) =>
       sec >= 3600 && sec % 3600 === 0 ? `${sec / 3600} hr` : sec >= 60 && sec % 60 === 0 ? `${sec / 60} min` : `${sec}s`;
     const trialBadge = maxTrialSec > 0 ? ` &middot; <strong>Trial cap: ${fmtTrialCap(maxTrialSec)}</strong>` : "";
-    const modeNote = vprocMode === "static"
-      ? `<code>static</code> (generate_content)`
-      : `<code>${escapeHtml(vprocMode)}</code> (Interactions API)`;
-    const modeSel = $("selVideoProcessingMode");
-    if (modeSel && modeSel.dataset.userEdited !== "1") modeSel.value = vprocMode;
+    const modeNote = `<code>${escapeHtml(tagMode)}</code> (${escapeHtml(tagModeLabels[tagMode] || tagMode)})`;
+    const modeSel = $("selStagedTagMode");
+    if (modeSel && modeSel.dataset.userEdited !== "1") modeSel.value = tagMode;
     const trialSel = $("selMaxTrialSeconds");
     if (trialSel && trialSel.dataset.userEdited !== "1") {
       const targetTrial = String(maxTrialSec);
@@ -1867,7 +1871,7 @@
         trialSel.value = targetTrial;
       }
     }
-    const stageSummary = `Stage 1 (Play Segmentation): <code>${escapeHtml(segModel)}</code> (thinking: ${escapeHtml(segLvl)}) on <strong>${p.height}p @ ${p.fps}fps</strong> ${Math.round(p.segment_seconds / 60)}-min proxies &rarr; ffmpeg clip slicing.<br/>Stage 2 (Batched Clip Analysis): <code>${escapeHtml(anaModel)}</code> (thinking: ${escapeHtml(anaLvl)}, batches of ${batchSize}, ${rpmDelay}s pacing &le;5 RPM) on concatenated play mini-reels.<br/>Video processing: ${modeNote}${trialBadge}`;
+    const stageSummary = `Stage 1 (Play Segmentation): <code>${escapeHtml(segModel)}</code> (thinking: ${escapeHtml(segLvl)}) on <strong>${p.height}p @ ${p.fps}fps</strong> ${Math.round(p.segment_seconds / 60)}-min proxies &rarr; ffmpeg clip slicing.<br/>Stage 2 (Batched Clip Analysis): <code>${escapeHtml(anaModel)}</code> (thinking: ${escapeHtml(anaLvl)}, batches of ${batchSize}, ${rpmDelay}s pacing &le;5 RPM) on concatenated play mini-reels.<br/>Pass 3 tag mode: ${modeNote}${trialBadge}`;
     $("geminiStatusBox").innerHTML = h.gemini_configured
       ? `<strong style="color:var(--emerald)">Gemini API Ready (Two-Stage Pipeline)</strong><br/>${stageSummary}`
       : `<strong style="color:var(--amber)">GEMINI_API_KEY not set in .env</strong><br/>Copy <code>.env.example</code> to <code>.env</code> and add <code>GEMINI_API_KEY</code> to enable AI play detection.<br/>${stageSummary}`;
@@ -2407,9 +2411,9 @@
   async function resumeStage2Analysis() {
     if (!state.activeGameId) return;
     try {
-      const modeSel = $("selVideoProcessingMode");
+      const modeSel = $("selStagedTagMode");
       const modeVal = modeSel && modeSel.value ? modeSel.value : "";
-      const modeQs = modeVal ? `?video_processing_mode=${encodeURIComponent(modeVal)}` : "";
+      const modeQs = modeVal ? `?staged_tag_mode=${encodeURIComponent(modeVal)}` : "";
       const job = await api(`/api/games/${state.activeGameId}/resume-stage2${modeQs}`, { method: "POST" });
       showToast(`Resuming Stage 2 on ${job.unanalyzed_count || "unanalyzed"} clip(s)${modeVal ? ` (${modeVal})` : ""}...`);
       state.wasPipelineActive = true;
@@ -2472,10 +2476,15 @@
       forceOverride !== null
         ? Boolean(forceOverride)
         : Boolean($("chkReviewStageForce")?.checked);
-    const qs = force ? "?force=true" : "";
+    const modeSel = $("selStagedTagMode");
+    const modeVal = stage === 3 && modeSel && modeSel.value ? modeSel.value : "";
+    const qsParams = new URLSearchParams();
+    if (force) qsParams.set("force", "true");
+    if (modeVal) qsParams.set("staged_tag_mode", modeVal);
+    const qs = qsParams.toString() ? `?${qsParams.toString()}` : "";
     try {
       const job = await api(`/api/games/${state.activeGameId}/review-stage/${stage}${qs}`, { method: "POST" });
-      showToast(`Pass ${stage} started on ${job.eligible_count} clip(s)${force ? " (force)" : ""}...`);
+      showToast(`Pass ${stage} started on ${job.eligible_count} clip(s)${modeVal ? ` (${modeVal})` : ""}${force ? " (force)" : ""}...`);
       state.wasPipelineActive = true;
       updateAnalysisBanner(job);
       startPipelinePolling();
@@ -2525,14 +2534,21 @@
         showToast("Retrying Veo auto-sync...");
         startVeoSyncPolling();
       } else if (rp.action === "review_stage" && rp.game_id) {
-        await api(`/api/games/${rp.game_id}/review-stage/${rp.stage}${rp.force ? "?force=true" : ""}`, { method: "POST" });
+        const qs = new URLSearchParams();
+        if (rp.force) qs.set("force", "true");
+        if (rp.staged_tag_mode) qs.set("staged_tag_mode", rp.staged_tag_mode);
+        const qsStr = qs.toString() ? `?${qs.toString()}` : "";
+        await api(`/api/games/${rp.game_id}/review-stage/${rp.stage}${qsStr}`, { method: "POST" });
         state.wasPipelineActive = true;
         startPipelinePolling();
         startJobPolling();
         await pollPipelineStatusOnce();
       } else if (rp.action === "resume_stage2" && rp.game_id) {
-        const modeQs = rp.video_processing_mode ? `?video_processing_mode=${encodeURIComponent(rp.video_processing_mode)}` : "";
-        const job = await api(`/api/games/${rp.game_id}/resume-stage2${modeQs}`, { method: "POST" });
+        const qs = new URLSearchParams();
+        if (rp.video_processing_mode) qs.set("video_processing_mode", rp.video_processing_mode);
+        if (rp.staged_tag_mode) qs.set("staged_tag_mode", rp.staged_tag_mode);
+        const qsStr = qs.toString() ? `?${qs.toString()}` : "";
+        const job = await api(`/api/games/${rp.game_id}/resume-stage2${qsStr}`, { method: "POST" });
         updateAnalysisBanner(job);
         showToast("Retrying Resume Stage 2...");
         startJobPolling();
@@ -2541,6 +2557,7 @@
         qs.set("replace_ai", rp.replace_ai !== false ? "true" : "false");
         if (rp.segment_seconds) qs.set("segment_seconds", String(rp.segment_seconds));
         if (rp.video_processing_mode) qs.set("video_processing_mode", rp.video_processing_mode);
+        if (rp.staged_tag_mode) qs.set("staged_tag_mode", rp.staged_tag_mode);
         if (rp.max_trial_seconds && Number(rp.max_trial_seconds) > 0) qs.set("max_trial_seconds", String(rp.max_trial_seconds));
         const job = await api(`/api/games/${rp.game_id}/analyze?${qs.toString()}`, { method: "POST" });
         updateAnalysisBanner(job);
@@ -2636,9 +2653,9 @@
       const qs = new URLSearchParams();
       const segSel = $("selProxySegDuration");
       if (segSel && segSel.value) qs.set("segment_seconds", segSel.value);
-      const modeSel = $("selVideoProcessingMode");
+      const modeSel = $("selStagedTagMode");
       const modeVal = modeSel && modeSel.value ? modeSel.value : "";
-      if (modeVal) qs.set("video_processing_mode", modeVal);
+      if (modeVal) qs.set("staged_tag_mode", modeVal);
       const trialSel = $("selMaxTrialSeconds");
       const trialVal = trialSel && trialSel.value ? Number(trialSel.value) : 0;
       if (trialVal > 0) qs.set("max_trial_seconds", String(trialVal));
@@ -3199,17 +3216,17 @@
         e.target.dataset.userEdited = "1";
       });
     }
-    if ($("selVideoProcessingMode")) {
-      $("selVideoProcessingMode").addEventListener("change", async (e) => {
+    if ($("selStagedTagMode")) {
+      $("selStagedTagMode").addEventListener("change", async (e) => {
         e.target.dataset.userEdited = "1";
         try {
           state.health = await api("/api/settings", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ video_processing_mode: e.target.value }),
+            body: JSON.stringify({ staged_tag_mode: e.target.value }),
           });
           renderAutomationPanel();
-          showToast(`Video processing mode saved: ${e.target.value}`);
+          showToast(`Pass 3 tag mode saved: ${e.target.value}`);
         } catch (err) {
           showToast(err.message, true);
         }

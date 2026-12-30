@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261229f" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261230a" />
 </head>
 <body>
   <header class="topbar">
@@ -750,10 +750,11 @@
               <option value="600">10-min segments</option>
               <option value="900">15-min segments</option>
             </select>
-            <select id="selVideoProcessingMode" class="game-select" style="max-width:210px" aria-label="Video processing mode" title="Opt-in A/B test toggle: static (default generate_content) vs agentic/auto via Interactions API">
-              <option value="static">Processing: static (default)</option>
-              <option value="agentic">Processing: agentic (A/B)</option>
-              <option value="auto">Processing: auto (A/B)</option>
+            <select id="selStagedTagMode" class="game-select" style="max-width:250px" aria-label="Pass 3 tagging mode" title="Choose Pass 3 accuracy/spend preset (applies to Analyze and Pass 3: Run/Pass)">
+              <option value="baseline">Tag Mode: Baseline (5fps + 2 stills)</option>
+              <option value="hybrid">Tag Mode: Hybrid (2fps + 5 stills)</option>
+              <option value="hybrid_pro">Tag Mode: Hybrid + Pro (hard clips)</option>
+              <option value="hybrid_pro_batch">Tag Mode: Hybrid + Pro + Batch (50% off)</option>
             </select>
             <select id="selMaxTrialSeconds" class="game-select" style="max-width:210px" aria-label="Stage 1 trial cap" title="Cap Stage 1 segmentation to the first N minutes for fast A/B testing without processing the entire game">
               <option value="0">Full game (no cap)</option>
@@ -1149,6 +1150,6 @@
   </div>
 
   <script src="/static/charts.js?v=20261229b"></script>
-  <script src="/static/app.js?v=20261229f"></script>
+  <script src="/static/app.js?v=20261230a"></script>
 </body>
 </html>

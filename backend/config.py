@@ -31,7 +31,13 @@ DEFAULT_STAGED_THINKING_S3 = "medium"
 DEFAULT_STAGED_THINKING_S4 = "medium"
 DEFAULT_STAGED_MODEL_S2 = "models/gemini-3.5-flash-lite"
 DEFAULT_STAGED_MODEL_S3 = "models/gemini-3.8-flash,models/gemini-3.6-flash,models/gemini-3.5-flash-lite"
+DEFAULT_STAGED_MODEL_S3_ESCALATE = (
+    "models/gemini-3.8-pro,models/gemini-3.6-pro,"
+    "models/gemini-3.8-flash,models/gemini-3.6-flash,models/gemini-3.5-flash-lite"
+)
 DEFAULT_STAGED_MODEL_S4 = "models/gemini-3.5-flash-lite"
+DEFAULT_STAGED_TAG_MODE = "baseline"
+VALID_STAGED_TAG_MODES = {"baseline", "hybrid", "hybrid_pro", "hybrid_pro_batch"}
 DEFAULT_STAGED_MAX_JOB_COST_USD = 4.0
 DEFAULT_STAGE1_DETECTOR = "gemini"
 VALID_STAGE1_DETECTORS = {"gemini", "local"}
@@ -89,7 +95,9 @@ class Settings:
     staged_thinking_s4: str = DEFAULT_STAGED_THINKING_S4
     staged_model_s2: str = DEFAULT_STAGED_MODEL_S2
     staged_model_s3: str = DEFAULT_STAGED_MODEL_S3
+    staged_model_s3_escalate: str = DEFAULT_STAGED_MODEL_S3_ESCALATE
     staged_model_s4: str = DEFAULT_STAGED_MODEL_S4
+    staged_tag_mode: str = DEFAULT_STAGED_TAG_MODE
     staged_max_job_cost_usd: float = DEFAULT_STAGED_MAX_JOB_COST_USD
 
     def ensure_dirs(self) -> None:
@@ -228,6 +236,9 @@ def get_settings() -> Settings:
         return v if v in {"minimal", "low", "medium", "high"} else default
 
     staged_on = os.getenv("STAGED_REVIEW", "true").strip().lower() not in {"0", "false", "no", "off"}
+    staged_tag_mode = os.getenv("STAGED_TAG_MODE", DEFAULT_STAGED_TAG_MODE).strip().lower()
+    if staged_tag_mode not in VALID_STAGED_TAG_MODES:
+        staged_tag_mode = DEFAULT_STAGED_TAG_MODE
     auto_raw = os.getenv("STAGED_AUTO_STAGES", DEFAULT_STAGED_AUTO_STAGES)
     auto_stages = ",".join(
         sorted({t.strip() for t in auto_raw.split(",") if t.strip() in {"2", "3", "4"}})
@@ -270,7 +281,9 @@ def get_settings() -> Settings:
         staged_thinking_s4=_env_think("STAGED_THINKING_S4", DEFAULT_STAGED_THINKING_S4),
         staged_model_s2=os.getenv("STAGED_MODEL_S2", "").strip() or DEFAULT_STAGED_MODEL_S2,
         staged_model_s3=os.getenv("STAGED_MODEL_S3", "").strip() or DEFAULT_STAGED_MODEL_S3,
+        staged_model_s3_escalate=os.getenv("STAGED_MODEL_S3_ESCALATE", "").strip() or DEFAULT_STAGED_MODEL_S3_ESCALATE,
         staged_model_s4=os.getenv("STAGED_MODEL_S4", "").strip() or DEFAULT_STAGED_MODEL_S4,
+        staged_tag_mode=staged_tag_mode,
         staged_max_job_cost_usd=max(
             0.0,
             float(os.getenv("STAGED_MAX_JOB_COST_USD", str(DEFAULT_STAGED_MAX_JOB_COST_USD)) or DEFAULT_STAGED_MAX_JOB_COST_USD),

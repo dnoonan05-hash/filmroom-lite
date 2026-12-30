@@ -30,9 +30,12 @@ from backend.config import (
     DEFAULT_MAX_TRIAL_SECONDS,
     DEFAULT_STAGE1_DETECTOR,
     DEFAULT_STAGE2_BATCH_SIZE,
+    DEFAULT_STAGED_MODEL_S3_ESCALATE,
+    DEFAULT_STAGED_TAG_MODE,
     DEFAULT_VIDEO_PROCESSING_MODE,
     VALID_LOCAL_STAGE1_HWACCELS,
     VALID_STAGE1_DETECTORS,
+    VALID_STAGED_TAG_MODES,
     VALID_VIDEO_PROCESSING_MODES,
     Settings,
     read_dotenv_pair,
@@ -1229,6 +1232,12 @@ def normalize_video_processing_mode(val: Any) -> str:
     """Normalize VIDEO_PROCESSING_MODE to 'static', 'agentic', or 'auto' (defaulting safely to 'static')."""
     mode = str(val or DEFAULT_VIDEO_PROCESSING_MODE).strip().lower()
     return mode if mode in VALID_VIDEO_PROCESSING_MODES else DEFAULT_VIDEO_PROCESSING_MODE
+
+
+def normalize_staged_tag_mode(val: Any) -> str:
+    """Normalize STAGED_TAG_MODE to one of baseline | hybrid | hybrid_pro | hybrid_pro_batch."""
+    mode = str(val or DEFAULT_STAGED_TAG_MODE).strip().lower()
+    return mode if mode in VALID_STAGED_TAG_MODES else DEFAULT_STAGED_TAG_MODE
 
 
 def normalize_interactions_model(model_name: str) -> str:
@@ -2764,6 +2773,19 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
     ).lower()
     local_stage1_hwaccel = hwaccel_raw if hwaccel_raw in VALID_LOCAL_STAGE1_HWACCELS else DEFAULT_LOCAL_STAGE1_HWACCEL
 
+    tag_mode_raw = read_dotenv_pair(
+        env_path, "STAGED_TAG_MODE", getattr(settings, "staged_tag_mode", DEFAULT_STAGED_TAG_MODE)
+    )
+    staged_tag_mode = normalize_staged_tag_mode(tag_mode_raw)
+    staged_model_s3_escalate = (
+        read_dotenv_pair(
+            env_path,
+            "STAGED_MODEL_S3_ESCALATE",
+            getattr(settings, "staged_model_s3_escalate", DEFAULT_STAGED_MODEL_S3_ESCALATE),
+        )
+        or DEFAULT_STAGED_MODEL_S3_ESCALATE
+    )
+
     return {
         "segmentation_model": seg_model,
         "segmentation_thinking_level": seg_thinking,
@@ -2774,6 +2796,8 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
         "agentic_stage2_batch_size": agentic_stage2_batch_size,
         "proxy_segment_seconds": proxy_segment_seconds,
         "video_processing_mode": video_processing_mode,
+        "staged_tag_mode": staged_tag_mode,
+        "staged_model_s3_escalate": staged_model_s3_escalate,
         "max_trial_seconds": max_trial_seconds,
         "stage1_detector": stage1_detector,
         "local_stage1_workers": local_stage1_workers,
@@ -2802,6 +2826,7 @@ def run_gemini_analysis_job(
     segment_seconds: int | None = None,
     segment_max_retries: int = SEGMENT_MAX_RETRIES,
     video_processing_mode: str | None = None,
+    staged_tag_mode: str | None = None,
     max_trial_seconds: int | None = None,
     stage1_detector: str | None = None,
     local_detector_fn: Callable[..., tuple[list[dict[str, Any]], dict[str, Any]]] | None = None,
@@ -2859,6 +2884,9 @@ def run_gemini_analysis_job(
         local_stage1_hwaccel: str = str(gcfg["local_stage1_hwaccel"])
         effective_vproc_mode: str = normalize_video_processing_mode(
             video_processing_mode if (video_processing_mode is not None and str(video_processing_mode).strip()) else gcfg["video_processing_mode"]
+        )
+        effective_staged_tag_mode: str = normalize_staged_tag_mode(
+            staged_tag_mode if (staged_tag_mode is not None and str(staged_tag_mode).strip()) else gcfg["staged_tag_mode"]
         )
         stage2_batch_size: int = max(
             1,
@@ -3427,6 +3455,7 @@ def run_gemini_analysis_job(
                 manage_tracker_lifecycle=manage_tracker_lifecycle,
                 sleep_fn=sleep_fn,
                 video_processing_mode=effective_vproc_mode,
+                staged_tag_mode=effective_staged_tag_mode,
                 tokens_summary_out=stage2_tokens_summary,
             )
         else:
@@ -3588,6 +3617,7 @@ def _run_stage2_analysis_entries(
     batch_timeout_sec: float | None = None,
     batch_max_retries: int = STAGE2_BATCH_MAX_RETRIES,
     video_processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE,
+    staged_tag_mode: str | None = None,
     tokens_summary_out: dict[str, Any] | None = None,
 ) -> list[int]:
     """Run Stage 2 analysis across sliced play clips with hard timeouts, retry/backoff, dead-ball & error flagging."""
@@ -3614,6 +3644,7 @@ def _run_stage2_analysis_entries(
             tracker=tracker,
             manage_tracker_lifecycle=manage_tracker_lifecycle,
             sleep_fn=sleep_fn,
+            staged_tag_mode=staged_tag_mode,
             tokens_summary_out=tokens_summary_out,
         )
         return failed_ids
@@ -4032,6 +4063,7 @@ def run_resume_stage2_job(
     manage_tracker_lifecycle: bool = True,
     sleep_fn: Callable[[float], None] = time.sleep,
     video_processing_mode: str | None = None,
+    staged_tag_mode: str | None = None,
 ) -> dict[str, Any]:
     """Resume Stage 2 analysis ONLY on unanalyzed / stage2_error clips without re-running Stage 1."""
     game = db.get_game(game_id)
@@ -4064,6 +4096,9 @@ def run_resume_stage2_job(
         rpm_delay_sec: float = gcfg["analysis_rpm_delay_sec"]
         effective_vproc_mode: str = normalize_video_processing_mode(
             video_processing_mode if (video_processing_mode is not None and str(video_processing_mode).strip()) else gcfg["video_processing_mode"]
+        )
+        effective_staged_tag_mode: str = normalize_staged_tag_mode(
+            staged_tag_mode if (staged_tag_mode is not None and str(staged_tag_mode).strip()) else gcfg["staged_tag_mode"]
         )
         stage2_batch_size: int = max(
             1,
@@ -4177,6 +4212,7 @@ def run_resume_stage2_job(
             manage_tracker_lifecycle=manage_tracker_lifecycle,
             sleep_fn=sleep_fn,
             video_processing_mode=effective_vproc_mode,
+            staged_tag_mode=effective_staged_tag_mode,
             tokens_summary_out=stage2_tokens_summary,
         )
 

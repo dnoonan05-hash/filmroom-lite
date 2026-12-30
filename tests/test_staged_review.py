@@ -851,11 +851,11 @@ def test_longer_trials_orphan_whistle_presnap_set_and_drive_coherence(tmp_path: 
     )
     assert len(subset_prompts) == 1 and "Previous live play context" not in subset_prompts[0]
 
-    # 5) Speed buttons include 2x, 3x, 4x; cache-buster bumped to 20261229f
+    # 5) Speed buttons include 2x, 3x, 4x; cache-buster bumped to 20261230a
     assert 'data-speed="2">2x<' in html
     assert 'data-speed="3">3x<' in html
     assert 'data-speed="4">4x<' in html
-    assert "?v=20261229f" in html
+    assert "?v=20261230a" in html
 
     # 6) Calm-rewind catches a real snap burst occurring 2.0s after a huddle-break clip settles into calm
     diffs_h = np.full(40 * fps, 2.0, dtype=np.float32)  # calm baseline = 2.0
@@ -987,3 +987,179 @@ def test_punt_cues_horizon_pan_and_possession_flip_recheck(tmp_path: Path):
     assert seen == [("c0", False), ("c1", False), ("c2", False), ("c3", False), ("c1", True)]
     upgraded = db.get_play(entries[1][0]["id"])
     assert upgraded["phase"] == "Special Teams" and upgraded["play_type"] == "Punt" and upgraded["yards_gained"] == 35
+
+
+def test_staged_tag_modes_hybrid_pro_and_overnight_batch(tmp_path: Path, monkeypatch):
+    import json
+
+    from google import genai
+    from google.genai import types
+
+    from backend import gemini_analyzer as ga
+
+    # 1) resolve_tag_mode_config for all 4 presets
+    settings_base = make_test_settings(tmp_path, gemini_key="fake-key")
+    assert sr.resolve_tag_mode_config("baseline", settings_base) == {
+        "mode": "baseline", "fps_s3": settings_base.staged_fps_s3, "keyframe_count": 2,
+        "use_pro_escalation": False, "use_batch_api": False,
+    }
+    assert sr.resolve_tag_mode_config("hybrid", settings_base) == {
+        "mode": "hybrid", "fps_s3": 2, "keyframe_count": 5,
+        "use_pro_escalation": False, "use_batch_api": False,
+    }
+    assert sr.resolve_tag_mode_config("hybrid_pro", settings_base)["use_pro_escalation"] is True
+    assert sr.resolve_tag_mode_config("hybrid_pro", settings_base)["use_batch_api"] is False
+    assert sr.resolve_tag_mode_config("hybrid_pro_batch", settings_base)["use_batch_api"] is True
+
+    # 2) find_hard_escalation_candidates skips confirmed, exclude_ids, and clear pre-snap penalties
+    cands = sr.find_hard_escalation_candidates(
+        [
+            {"id": 1, "start_sec": 10.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Offense", "play_type": "Run", "result": "Gain", "ai_confidence": 0.90, "needs_review": 0},
+            {"id": 2, "start_sec": 20.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Offense", "play_type": "Unknown", "result": "Penalty", "ai_confidence": 0.90, "needs_review": 0},
+            {"id": 3, "start_sec": 30.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Offense", "play_type": "Unknown", "result": "Gain", "ai_confidence": 0.90, "needs_review": 0},
+            {"id": 4, "start_sec": 40.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Defense", "play_type": "Run", "result": "Gain", "ai_confidence": 0.60, "needs_review": 0},
+            {"id": 5, "start_sec": 50.0, "stage2_status": "done", "status": "confirmed", "phase": "Defense", "play_type": "Unknown", "result": "Gain", "ai_confidence": 0.30, "needs_review": 1},
+            {"id": 6, "start_sec": 60.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Defense", "play_type": "Pass", "result": "Complete", "ai_confidence": 0.85, "needs_review": 1},
+            {"id": 7, "start_sec": 70.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Defense", "play_type": "Run", "result": "Gain", "ai_confidence": 0.50, "needs_review": 0},
+        ],
+        exclude_ids={7},
+    )
+    assert [p["id"] for p in cands] == [3, 4, 6]
+
+    # 3) hybrid mode passes fps=2 and keyframe_count=5
+    sr.clear_model_quota_cooldowns()
+    db_h = Database(tmp_path / "hybrid.db")
+    settings, g, entries = _mk(db_h, tmp_path, n=1)
+    db_h.update_play(entries[0][0]["id"], {"review_stages": "2", "phase": "Offense"})
+    job_h = db_h.create_analysis_job(g["id"])
+    seen_h: list[tuple[float, int]] = []
+    sr.run_staged_review(
+        db=db_h, settings=settings, game_id=g["id"], job_id=job_h["id"], entries=entries, stages=[3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, staged_tag_mode="hybrid",
+        stage_call_fn=lambda **kw: (
+            seen_h.append((kw["fps"], kw.get("keyframe_count")))
+            or {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Run", "result": "Gain", "direction": "Middle", "yards_gained": 4, "confidence": 0.9}
+        ),
+        sleep_fn=lambda _: None,
+    )
+    assert seen_h == [(2, 5)]
+
+    # 4) hybrid_pro escalates possession flip AND low-confidence clip to Pro (with 404 step-down, no double escalation)
+    sr.clear_model_quota_cooldowns()
+    db_p = Database(tmp_path / "pro.db")
+    settings, g, entries = _mk(db_p, tmp_path, n=4)
+    for idx_e, (p, _) in enumerate(entries):
+        db_p.update_play(p["id"], {"start_sec": 100.0 + idx_e * 45.0, "end_sec": 110.0 + idx_e * 45.0, "review_stages": "2", "phase": "Defense"})
+    job_p = db_p.create_analysis_job(g["id"])
+    calls_p: list[tuple[str, str, bool, bool]] = []
+
+    def pro_stub(**kw):
+        stem = Path(kw["clip_path"]).stem
+        m = kw["model_name"]
+        is_flip = "POSSESSION-FLIP RE-CHECK" in kw["prompt"]
+        is_esc = "PRO SECOND-OPINION ESCALATION" in kw["prompt"]
+        calls_p.append((stem, m, is_flip, is_esc))
+        if m == "models/gemini-3.8-pro":
+            raise RuntimeError("404 NOT_FOUND: gemini-3.8-pro unavailable")
+        if stem == "c0":
+            if is_esc:
+                return {"pre_snap_set": "shotgun", "phase": "Defense", "play_type": "Screen", "result": "Loss", "direction": "Left", "yards_gained": -2, "confidence": 0.92}
+            return {"pre_snap_set": "shotgun", "phase": "Defense", "play_type": "Run", "result": "Gain", "direction": "Left", "yards_gained": 2, "confidence": 0.55}
+        if stem == "c1":
+            if is_flip:
+                return {"pre_snap_set": "punt_deep", "phase": "Special Teams", "play_type": "Punt", "result": "Gain", "direction": "Middle", "yards_gained": 38, "confidence": 0.95}
+            return {"pre_snap_set": "shotgun", "phase": "Defense", "play_type": "Run", "result": "Gain", "direction": "Left", "yards_gained": 13, "confidence": 0.60}
+        return {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "Complete", "direction": "Right", "yards_gained": 8, "confidence": 0.9}
+
+    tok_p: dict = {}
+    failed_p = sr.run_staged_review(
+        db=db_p, settings=settings, game_id=g["id"], job_id=job_p["id"], entries=entries, stages=[3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, staged_tag_mode="hybrid_pro",
+        stage_call_fn=pro_stub, sleep_fn=lambda _: None, tokens_summary_out=tok_p,
+    )
+    assert failed_p == []
+    assert tok_p["staged_tag_mode"] == "hybrid_pro"
+    # c1 escalated via flip (steps down 3.8-pro -> 3.6-pro), NOT double-escalated by hard check; c0 goes straight to 3.6-pro
+    assert ("c1", "models/gemini-3.8-pro", True, False) in calls_p
+    assert ("c1", "models/gemini-3.6-pro", True, False) in calls_p
+    assert not any(c[0] == "c1" and c[3] for c in calls_p)
+    assert ("c0", "models/gemini-3.6-pro", False, True) in calls_p
+    assert db_p.get_play(entries[0][0]["id"])["play_type"] == "Screen"
+    assert db_p.get_play(entries[1][0]["id"])["play_type"] == "Punt"
+
+    # 5) hybrid_pro_batch: 50% cost discount, JSONL serializer RFC 4648 base64, post-batch Pro escalation
+    sr.clear_model_quota_cooldowns()
+    client = genai.Client(api_key="test")
+    cfg = ga.build_gemini_generation_config(thinking_level="medium", response_schema=sr.TagSchema, max_output_tokens=4096)
+    jline = sr._serialize_batch_jsonl_line(
+        "play_42",
+        ["[PRE-SNAP]", types.Part.from_bytes(data=b"\xff\xd8\xff\xd9", mime_type="image/jpeg"), "tag"],
+        cfg,
+        client._api_client,
+    )
+    parsed_j = json.loads(jline)
+    assert parsed_j["key"] == "play_42"
+    assert parsed_j["request"]["contents"][0]["parts"][1]["inlineData"]["data"] == "/9j/2Q=="
+    assert "properties" in parsed_j["request"]["generationConfig"]["responseSchema"]
+    full_cost = sr.estimate_call_cost_usd("models/gemini-3.8-flash", {"input_tokens": 10000, "output_tokens": 1000})
+    half_cost = sr.estimate_call_cost_usd("models/gemini-3.8-flash", {"input_tokens": 10000, "output_tokens": 1000}, batch_discount=True)
+    assert abs(half_cost - full_cost * 0.5) < 1e-9
+
+    db_b = Database(tmp_path / "batch.db")
+    settings, g, entries = _mk(db_b, tmp_path, n=2)
+    for p, _ in entries:
+        db_b.update_play(p["id"], {"review_stages": "2", "phase": "Offense"})
+    job_b = db_b.create_analysis_job(g["id"])
+    esc_calls: list[str] = []
+
+    def fake_batch_runner(**kw):
+        p0_id, p1_id = entries[0][0]["id"], entries[1][0]["id"]
+        sr._save_active_batch_state(db_b, g["id"], {"batch_name": "batches/test-123"})
+        sr._clear_active_batch_state(db_b, g["id"])
+        return (
+            {
+                p0_id: {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Run", "result": "Gain", "yards_gained": 5, "confidence": 0.9},
+                p1_id: {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Unknown", "result": "Gain", "yards_gained": 0, "confidence": 0.4},
+            },
+            {
+                p0_id: {"total_tokens": 6000, "input_tokens": 5000, "output_tokens": 1000},
+                p1_id: {"total_tokens": 6000, "input_tokens": 5000, "output_tokens": 1000},
+            },
+            {},
+        )
+
+    tok_b: dict = {}
+    failed_b = sr.run_staged_review(
+        db=db_b, settings=settings, game_id=g["id"], job_id=job_b["id"], entries=entries, stages=[3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, staged_tag_mode="hybrid_pro_batch",
+        batch_runner_fn=fake_batch_runner,
+        stage_call_fn=lambda **kw: (
+            esc_calls.append(f"{Path(kw['clip_path']).stem}:{kw['model_name']}")
+            or {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "Incomplete", "yards_gained": 0, "confidence": 0.9}
+        ),
+        sleep_fn=lambda _: None, tokens_summary_out=tok_b,
+    )
+    assert failed_b == [] and tok_b["staged_tag_mode"] == "hybrid_pro_batch"
+    assert sr._load_active_batch_state(db_b, g["id"]) is None
+    assert esc_calls == ["c1:models/gemini-3.8-pro"]
+    assert db_b.get_play(entries[1][0]["id"])["play_type"] == "Pass"
+    assert db_b.get_play(entries[1][0]["id"])["result"] == "Incomplete"
+
+    # 6) API endpoints, HTML dropdown, and backwards compatibility with video_processing_mode
+    app = create_app(settings=settings, seed_demo=False)
+    monkeypatch.setattr(sr, "run_staged_review_job", lambda *a, **kw: {"status": "completed"})
+    with TestClient(app) as c:
+        html = c.get("/").text
+        assert 'id="selStagedTagMode"' in html
+        for val in ("baseline", "hybrid", "hybrid_pro", "hybrid_pro_batch"):
+            assert f'value="{val}"' in html
+        assert c.post("/api/settings", json={"staged_tag_mode": "invalid"}).status_code == 400
+        for val in ("baseline", "hybrid", "hybrid_pro", "hybrid_pro_batch"):
+            r = c.post("/api/settings", json={"staged_tag_mode": val})
+            assert r.status_code == 200 and r.json()["staged_tag_mode"] == val
+        assert c.post("/api/settings", json={"video_processing_mode": "agentic"}).status_code == 200
+        assert c.post("/api/settings", json={"video_processing_mode": "static"}).status_code == 200
+        g_api = Database(settings.db_path).create_game(title="Modes", video_path="", duration_sec=60.0)
+        Database(settings.db_path).create_play(g_api["id"], {"start_sec": 1.0, "end_sec": 9.0, "status": "confirmed"})
+        assert c.post(f"/api/games/{g_api['id']}/review-stage/3?staged_tag_mode=bogus").status_code == 400
+        assert c.post(f"/api/games/{g_api['id']}/review-stage/3?staged_tag_mode=hybrid_pro").status_code == 200
