@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261230c" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261230d" />
 </head>
 <body>
   <header class="topbar">
@@ -766,6 +766,7 @@
             <button id="btnResumeStage2" class="btn btn-secondary">Resume Stage 2 (Unanalyzed Clips Only)</button>
             <button class="btn btn-secondary btn-review-stage" data-stage="2" title="Is it a real play? Offense/Defense?">Pass 2: Verify</button>
             <button class="btn btn-secondary btn-review-stage" data-stage="3" title="Run/Pass + result on verified plays">Pass 3: Run/Pass</button>
+            <button class="btn btn-secondary btn-review-stage" data-stage="3" data-escalate-only="1" title="Run deep Pass 3.5 second-look (5 stills + high thinking) ONLY on possession flips, unverified TDs/INTs, and flagged/low-confidence plays">Pass 3.5: Second Look</button>
             <button class="btn btn-secondary btn-review-stage" data-stage="4" title="Read down &amp; distance from sideline markers">Pass 4: Down &amp; Dist</button>
             <label class="switch-label review-force-toggle" title="Re-run Pass 2/3/4 even on clips that already completed that pass (or confirmed clips for Pass 2)">
               <input type="checkbox" id="chkReviewStageForce" />
@@ -1150,6 +1151,6 @@
   </div>
 
   <script src="/static/charts.js?v=20261229b"></script>
-  <script src="/static/app.js?v=20261230c"></script>
+  <script src="/static/app.js?v=20261230d"></script>
 </body>
 </html>

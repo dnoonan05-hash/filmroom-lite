@@ -855,7 +855,7 @@ def test_longer_trials_orphan_whistle_presnap_set_and_drive_coherence(tmp_path: 
     assert 'data-speed="2">2x<' in html
     assert 'data-speed="3">3x<' in html
     assert 'data-speed="4">4x<' in html
-    assert "?v=20261230c" in html
+    assert "?v=20261230d" in html
 
     # 6) Calm-rewind catches a real snap burst occurring 2.0s after a huddle-break clip settles into calm
     diffs_h = np.full(40 * fps, 2.0, dtype=np.float32)  # calm baseline = 2.0
@@ -1282,3 +1282,214 @@ def test_staged_tag_modes_hybrid_pro_and_overnight_batch(tmp_path: Path, monkeyp
         Database(settings.db_path).create_play(g_api["id"], {"start_sec": 1.0, "end_sec": 9.0, "status": "confirmed"})
         assert c.post(f"/api/games/{g_api['id']}/review-stage/3?staged_tag_mode=bogus").status_code == 400
         assert c.post(f"/api/games/{g_api['id']}/review-stage/3?staged_tag_mode=hybrid_pro").status_code == 200
+
+
+def test_spending_cap_fast_fail_and_pass35_graceful_bailout(tmp_path: Path):
+    import pytest
+
+    from backend import gemini_analyzer as ga
+
+    cap_exc = RuntimeError(
+        "429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exceeded its spending cap.'}}"
+    )
+    assert ga.is_project_billing_or_spending_cap_error(cap_exc)
+    assert ga.is_daily_quota_exhausted_error(cap_exc)
+    assert not ga.is_retryable_stage2_error(cap_exc)
+
+    # call_with_rate_limit_backoff raises immediately on attempt 1 (no 4x inner retry loop)
+    backoff_calls = 0
+
+    def fail_cap():
+        nonlocal backoff_calls
+        backoff_calls += 1
+        raise cap_exc
+
+    with pytest.raises(ga.DailyQuotaExhaustedError):
+        ga.call_with_rate_limit_backoff(fail_cap, sleep_fn=lambda _: None)
+    assert backoff_calls == 1
+
+    # Normal Pass 3 + Pass 3.5 run: Pass 3 succeeds, Pass 3.5 hits project spending cap ->
+    # 1 escalation call total (no retry, no step-down), Pass 3 tags preserved, returns cleanly,
+    # escalation_stopped_reason set, and flag_isolated_phase_flips still runs.
+    sr.clear_model_quota_cooldowns()
+    db = Database(tmp_path / "bailout.db")
+    settings, g, entries = _mk(db, tmp_path, n=3)
+    for p, _ in entries:
+        db.update_play(p["id"], {"review_stages": "2", "phase": "Offense"})
+    job = db.create_analysis_job(g["id"])
+    esc_models: list[str] = []
+
+    def stub_bail(**kw):
+        is_esc = (
+            "POSSESSION-FLIP" in kw["prompt"]
+            or "BOUNDARY-NEXT" in kw["prompt"]
+            or "PRO SECOND-OPINION" in kw["prompt"]
+            or "INT vs. PUNT" in kw["prompt"]
+            or "UNVERIFIED TD" in kw["prompt"]
+        )
+        if is_esc:
+            esc_models.append(kw["model_name"])
+            raise cap_exc
+        stem = Path(kw["clip_path"]).stem
+        # Create an isolated flip on c1 (Offense / Defense / Offense) so flag_isolated_phase_flips flags c1
+        if stem == "c1":
+            return {"pre_snap_set": "shotgun", "phase": "Defense", "play_type": "Run", "result": "Gain", "yards_gained": 4, "confidence": 0.9}
+        return {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Run", "result": "Gain", "yards_gained": 3, "confidence": 0.9}
+
+    tok: dict = {}
+    failed = sr.run_staged_review(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, staged_tag_mode="hybrid_pro",
+        stage_call_fn=stub_bail, sleep_fn=lambda _: None, tokens_summary_out=tok,
+    )
+    assert failed == []
+    assert len(esc_models) == 1  # aborted immediately with no retries or fallback step-down
+    assert "spending" in tok.get("escalation_stopped_reason", "").lower()
+    p0, p1, p2 = (db.get_play(p["id"]) for p, _ in entries)
+    assert p0["review_stages"] == "2,3" and p0["play_type"] == "Run"
+    assert p1["review_stages"] == "2,3" and p1["needs_review"] == 1
+    assert "[Check Off/Def:" in p1["notes"]
+    assert p2["review_stages"] == "2,3" and p2["play_type"] == "Run"
+
+
+def test_count_stage35_candidates_and_escalate_only_mode(tmp_path: Path, monkeypatch):
+    from backend import gemini_analyzer as ga
+
+    sr.clear_model_quota_cooldowns()
+    db = Database(tmp_path / "esc35.db")
+    settings, g, entries = _mk(db, tmp_path, n=5)
+    # c0: Offense Run Gain (flip boundary -> c1/c2 Defense)
+    # c1: Defense Run Gain
+    # c2: Defense Pass INT (INT vs Punt)
+    # c3: Offense Pass TD (followed by Offense Run Gain c4 -> unverified TD)
+    # c4: Offense Run Gain with low confidence (hard escalation)
+    db.update_play(entries[0][0]["id"], {"review_stages": "2,3", "stage2_status": "done", "phase": "Offense", "play_type": "Run", "result": "Gain", "ai_confidence": 0.9})
+    db.update_play(entries[1][0]["id"], {"review_stages": "2,3", "stage2_status": "done", "phase": "Defense", "play_type": "Run", "result": "Gain", "ai_confidence": 0.9})
+    db.update_play(entries[2][0]["id"], {"review_stages": "2,3", "stage2_status": "done", "phase": "Defense", "play_type": "Pass", "result": "INT", "ai_confidence": 0.9})
+    db.update_play(entries[3][0]["id"], {"review_stages": "2,3", "stage2_status": "done", "phase": "Offense", "play_type": "Pass", "result": "TD", "ai_confidence": 0.9})
+    db.update_play(entries[4][0]["id"], {"review_stages": "2,3", "stage2_status": "done", "phase": "Offense", "play_type": "Run", "result": "Gain", "ai_confidence": 0.5})
+
+    counts = sr.count_stage35_candidates(db.list_plays(g["id"]))
+    assert counts["s3_live"] == 5
+    assert counts["flips"] == 1
+    assert counts["tds"] == 1
+    assert counts["ints"] == 1
+    assert counts["hard"] == 1
+    assert counts["total"] == 4
+
+    # Verify standalone Pass 3.5 skips primary Pass 3 and runs ONLY high-thinking + 5-still re-checks
+    seen: list[tuple[str, str, int | None]] = []
+
+    def esc_stub(**kw):
+        seen.append((Path(kw["clip_path"]).stem, kw["thinking_level"], kw.get("keyframe_count")))
+        if "POSSESSION-FLIP" in kw["prompt"]:
+            return {"pre_snap_set": "punt_deep", "phase": "Special Teams", "play_type": "Punt", "result": "Gain", "yards_gained": 35, "confidence": 0.95}
+        if "UNVERIFIED TD" in kw["prompt"]:
+            return {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "Incomplete", "yards_gained": 0, "confidence": 0.95}
+        if "INT vs. PUNT" in kw["prompt"]:
+            return {"pre_snap_set": "shotgun", "phase": "Defense", "play_type": "Pass", "result": "INT", "yards_gained": 0, "confidence": 0.92}
+        return {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "Complete", "yards_gained": 6, "confidence": 0.9}
+
+    job_ok = db.create_analysis_job(g["id"])
+    res_ok = sr.run_staged_review_job(
+        db, settings, g["id"], job_ok["id"], [3], escalate_only=True, stage_call_fn=esc_stub, sleep_fn=lambda _: None
+    )
+    assert res_ok["status"] == "completed"
+    assert "Pass 3.5 (Second Look) complete" in res_ok["message"]
+    assert "rechecked=4" in res_ok["message"]
+    assert all(lvl == "high" and kf == 5 for _, lvl, kf in seen)
+    assert {stem for stem, _, _ in seen} == {"c0", "c2", "c3", "c4"}
+    assert db.get_play(entries[0][0]["id"])["play_type"] == "Punt"
+    assert db.get_play(entries[3][0]["id"])["result"] == "Incomplete"
+
+    # Standalone Pass 3.5 fails cleanly if project quota hits with 0 rechecked
+    db.update_play(entries[4][0]["id"], {"ai_confidence": 0.4, "needs_review": 1})
+    job_fail = db.create_analysis_job(g["id"])
+    cap_exc = RuntimeError(
+        "429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Your project has exceeded its spending cap.'}}"
+    )
+    res_fail = sr.run_staged_review_job(
+        db, settings, g["id"], job_fail["id"], [3], escalate_only=True,
+        stage_call_fn=lambda **kw: (_ for _ in ()).throw(cap_exc), sleep_fn=lambda _: None,
+    )
+    assert res_fail["status"] == "failed"
+    assert "spending" in res_fail["error"].lower()
+
+    # API endpoint validation + HTML button check
+    app = create_app(settings=settings, seed_demo=False)
+    monkeypatch.setattr(sr, "run_staged_review_job", lambda *a, **kw: {"status": "completed"})
+    with TestClient(app) as c:
+        html = c.get("/").text
+        assert 'data-escalate-only="1"' in html
+        assert "Pass 3.5: Second Look" in html
+        assert c.post(f"/api/games/{g['id']}/review-stage/2?escalate_only=true").status_code == 400
+        db_api = Database(settings.db_path)
+        g_empty = db_api.create_game(title="NoS3", video_path="", duration_sec=60.0)
+        assert c.post(f"/api/games/{g_empty['id']}/review-stage/3?escalate_only=true").status_code == 400
+        pa = db_api.create_play(g_empty["id"], {"start_sec": 1.0, "end_sec": 9.0})
+        db_api.update_play(pa["id"], {"review_stages": "2,3", "stage2_status": "done", "phase": "Offense", "play_type": "Run", "result": "Gain", "ai_confidence": 0.95})
+        assert c.post(f"/api/games/{g_empty['id']}/review-stage/3?escalate_only=true").status_code == 400
+        pb = db_api.create_play(g_empty["id"], {"start_sec": 20.0, "end_sec": 29.0})
+        db_api.update_play(pb["id"], {"review_stages": "2,3", "stage2_status": "done", "phase": "Defense", "play_type": "Run", "result": "Gain", "ai_confidence": 0.95})
+        r_ok = c.post(f"/api/games/{g_empty['id']}/review-stage/3?escalate_only=true")
+        assert r_ok.status_code == 200
+        assert r_ok.json()["escalate_only"] is True
+        assert r_ok.json()["eligible_count"] == 1
+
+
+def test_precomputed_stills_cached_on_retry_and_client_closed(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from google import genai
+
+    from backend import gemini_analyzer as ga
+
+    # 1) _call_with_model_ladder extracts stills + pan hint ONCE per clip even across retries
+    sr.clear_model_quota_cooldowns()
+    db = Database(tmp_path / "cache.db")
+    settings, g, entries = _mk(db, tmp_path, n=1)
+    db.update_play(entries[0][0]["id"], {"review_stages": "2", "phase": "Offense"})
+    job = db.create_analysis_job(g["id"])
+
+    extract_counts = {"stills": 0, "pan": 0, "calls": 0, "closed": 0}
+
+    def fake_stills(path, dur, num_stills=2):
+        extract_counts["stills"] += 1
+        return [("[PRE-SNAP]", b"\xff\xd8\xff\xd9")] * num_stills
+
+    def fake_pan(path, **kw):
+        extract_counts["pan"] += 1
+        return "[LOCAL CAMERA PAN TELEMETRY: camera parked near LOS]"
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            self.models = SimpleNamespace(generate_content=self._gen)
+
+        def _gen(self, *a, **kw):
+            extract_counts["calls"] += 1
+            if extract_counts["calls"] == 1:
+                raise RuntimeError("503 UNAVAILABLE temporary blip")
+            return SimpleNamespace(
+                text='{"pre_snap_set":"shotgun","phase":"Offense","play_type":"Run","result":"Gain","direction":"Middle","yards_gained":4,"confidence":0.9,"notes":"ok"}',
+                usage_metadata=SimpleNamespace(prompt_token_count=100, candidates_token_count=20, total_token_count=120),
+            )
+
+        def close(self):
+            extract_counts["closed"] += 1
+
+    monkeypatch.setattr(sr, "extract_clip_keyframes_jpeg", fake_stills)
+    monkeypatch.setattr(sr, "extract_clip_camera_pan_hint", fake_pan)
+    monkeypatch.setattr(genai, "Client", FakeClient)
+    monkeypatch.setattr(ga, "call_with_rate_limit_backoff", lambda fn, **kw: fn())
+    monkeypatch.setattr(ga, "_run_with_hard_timeout", lambda fn, **kw: fn())
+
+    failed = sr.run_staged_review(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[3],
+        model_name="models/gemini-3.8-flash", rpm_delay_sec=0, team_profile={}, game_context={},
+        staged_tag_mode="baseline", sleep_fn=lambda _: None,
+    )
+    assert failed == []
+    assert extract_counts["calls"] == 2
+    assert extract_counts["stills"] == 1
+    assert extract_counts["pan"] == 1
+    assert extract_counts["closed"] == 2

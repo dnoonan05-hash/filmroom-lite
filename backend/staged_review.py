@@ -12,6 +12,7 @@ Gemini 3.x rules: no temperature/top_p/top_k/candidate_count (see build_gemini_g
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import re
@@ -612,6 +613,8 @@ def call_stage_model(
     attach_keyframes: bool = False,
     keyframe_count: int = 2,
     clip_dur_sec: float | None = None,
+    precomputed_stills: list[tuple[str, bytes]] | None = None,
+    precomputed_pan_hint: str | None = None,
     timeout_sec: float = STAGED_GENERATE_TIMEOUT_SEC,
     usage_out: dict[str, Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -627,6 +630,10 @@ def call_stage_model(
     path = Path(clip_path)
     uploaded: list[str] = []
     temp_upload_path: Path | None = None
+    client: Any = None
+    video_part: Any = None
+    contents: list[Any] | None = None
+    stills: list[tuple[str, bytes]] | None = None
     try:
         vm_kwargs: dict[str, Any] = {"fps": float(fps)}
         if start_offset_sec is not None:
@@ -692,15 +699,23 @@ def call_stage_model(
         prompt_to_send = prompt
         if attach_keyframes and clip_dur_sec and clip_dur_sec > 0.5:
             # Always extract crisp 1080p stills from the original clip (not the 720p inline copy).
-            stills = extract_clip_keyframes_jpeg(
-                path, float(clip_dur_sec), num_stills=max(2, int(keyframe_count or 2))
+            stills = (
+                precomputed_stills
+                if precomputed_stills is not None
+                else extract_clip_keyframes_jpeg(
+                    path, float(clip_dur_sec), num_stills=max(2, int(keyframe_count or 2))
+                )
             )
             for lbl, jpg_bytes in stills:
                 contents.append(lbl)
                 contents.append(types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"))
             if stills:
                 logger.info("Staged review: attached %d full-res JPEG keyframe(s) for %s", len(stills), path.name)
-            pan_hint = extract_clip_camera_pan_hint(path)
+            pan_hint = (
+                precomputed_pan_hint
+                if precomputed_pan_hint is not None
+                else extract_clip_camera_pan_hint(path)
+            )
             if pan_hint:
                 prompt_to_send = f"{prompt_to_send}\n{pan_hint}"
                 logger.info("Staged review: %s %s", path.name, pan_hint)
@@ -733,6 +748,14 @@ def call_stage_model(
         text = ga.strip_markdown_fences(response.text or "")
         return schema.model_validate(json.loads(text)).model_dump()
     finally:
+        video_part = None
+        contents = None
+        stills = None
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
         if temp_upload_path is not None:
             try:
                 temp_upload_path.unlink(missing_ok=True)
@@ -1389,6 +1412,9 @@ def run_stage3_batch_pass(
                         tracker.update(stage="uploading", clips=(idx - 1, len(work)), plays_detected=len(work), message=msg)
 
                     temp_720: Path | None = None
+                    video_part: Any = None
+                    contents: list[Any] | None = None
+                    stills: list[tuple[str, bytes]] | None = None
                     try:
                         upload_path = clip
                         if clip.is_file() and clip.stat().st_size > ga.INLINE_CLIP_MAX_BYTES:
@@ -1411,7 +1437,7 @@ def run_stage3_batch_pass(
                             file_data=types.FileData(file_uri=uri, mime_type="video/mp4"),
                             video_metadata=types.VideoMetadata(fps=float(clip_fps)),
                         )
-                        contents: list[Any] = []
+                        contents = []
                         stills = extract_clip_keyframes_jpeg(clip, clip_sec, num_stills=keyframe_count)
                         for lbl, jpg_bytes in stills:
                             contents.append(lbl)
@@ -1424,8 +1450,13 @@ def run_stage3_batch_pass(
                         fh.write(_serialize_batch_jsonl_line(f"play_{pid}", contents, config, client._api_client) + "\n")
                         lines_written += 1
                     finally:
+                        stills = None
+                        contents = None
+                        video_part = None
                         if temp_720 is not None:
                             temp_720.unlink(missing_ok=True)
+                        if idx % 20 == 0:
+                            gc.collect()
 
             if lines_written == 0:
                 raise RuntimeError("No clips could be serialized into batch JSONL.")
@@ -1520,6 +1551,7 @@ def run_stage3_batch_pass(
         if dest_file_name:
             raw_bytes = client.files.download(file=dest_file_name)
             text_blob = raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes or "")
+            del raw_bytes
             for line in text_blob.splitlines():
                 line = line.strip()
                 if not line:
@@ -1541,6 +1573,7 @@ def run_stage3_batch_pass(
                     results_by_pid[pid] = parsed
                 except Exception as p_exc:  # noqa: BLE001
                     errors_by_pid[pid] = f"invalid batch json: {str(p_exc)[:90]}"
+            del text_blob
         elif dest and getattr(dest, "inlined_responses", None):
             for idx, ir in enumerate(dest.inlined_responses):
                 pid = int(work[idx][0]["id"]) if idx < len(work) else idx
@@ -1560,6 +1593,11 @@ def run_stage3_batch_pass(
         _clear_active_batch_state(db, game_id)
         return results_by_pid, usage_by_pid, errors_by_pid
     finally:
+        if hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
         if jsonl_path is not None:
             jsonl_path.unlink(missing_ok=True)
         # Only delete uploaded Gemini Files once the batch is no longer persisted/active
@@ -1569,6 +1607,7 @@ def run_stage3_batch_pass(
                     ga.delete_gemini_file(fname, api_key=settings.gemini_api_key)
                 except Exception:  # noqa: BLE001
                     pass
+        gc.collect()
 
 
 def find_unverified_int_candidates(
@@ -1744,19 +1783,15 @@ def build_next_play_flip_addendum(prev_phase: str, cur_phase: str, play_type: st
     )
 
 
-def flag_isolated_phase_flips(db: Any, game_id: int, max_gap_sec: float = 120.0) -> list[int]:
-    """Flag unconfirmed plays whose Offense/Defense phase flips for a single snap between two same-phase neighbors.
-
-    Clears stale `[Check Off/Def: ...]` notes on plays that are no longer isolated.
-    Skips transitions across turnovers (INT/Fumble), scores (TD/PAT), Special Teams kicks, or long gaps (>120s).
-    Returns list of flagged play IDs.
-    """
-    if not hasattr(db, "list_plays"):
-        return []
+def _compute_isolated_phase_flips(
+    plays: list[dict[str, Any]],
+    max_gap_sec: float = 120.0,
+) -> dict[int, str]:
+    """Return `{play_id: warning_note}` for unconfirmed single-snap Offense/Defense phase flips."""
     live = sorted(
         [
             p
-            for p in db.list_plays(game_id)
+            for p in plays
             if str(p.get("stage2_status") or "").strip().lower() != "dead_ball"
             and str(p.get("phase") or "").strip() in ("Offense", "Defense", "Special Teams")
         ],
@@ -1782,6 +1817,63 @@ def flag_isolated_phase_flips(db: Any, game_id: int, max_gap_sec: float = 120.0)
         if gap_before > max_gap_sec or gap_after > max_gap_sec:
             continue
         isolated_tags[int(cur_p["id"])] = f"[Check Off/Def: isolated {c_phase} between {p_phase} plays]"
+    return isolated_tags
+
+
+def count_stage35_candidates(plays: list[dict[str, Any]]) -> dict[str, int]:
+    """Count Pass 3.5 (Second Look) candidates across already-Stage-3-tagged live plays without mutating DB."""
+    s3_ids = {
+        int(p["id"])
+        for p in plays
+        if _has(p, 3)
+        and str(p.get("stage2_status") or "").strip().lower() != "dead_ball"
+        and str(p.get("status") or "").strip().lower() != "confirmed"
+    }
+    if not s3_ids:
+        return {"s3_live": 0, "flips": 0, "tds": 0, "ints": 0, "hard": 0, "total": 0}
+    flips = [pair for pair in find_possession_flip_candidates(plays) if int(pair[0]["id"]) in s3_ids]
+    seen_ids = {int(pair[0]["id"]) for pair in flips}
+    tds = [pair for pair in find_unverified_td_candidates(plays, exclude_ids=seen_ids) if int(pair[0]["id"]) in s3_ids]
+    seen_ids.update(int(pair[0]["id"]) for pair in tds)
+    ints = [p for p in find_unverified_int_candidates(plays, exclude_ids=seen_ids) if int(p["id"]) in s3_ids]
+    seen_ids.update(int(p["id"]) for p in ints)
+    iso = _compute_isolated_phase_flips(plays)
+    sim_plays = [
+        ({**p, "needs_review": 1} if int(p["id"]) in iso else p)
+        for p in plays
+        if int(p["id"]) in s3_ids
+    ]
+    hard = find_hard_escalation_candidates(sim_plays, exclude_ids=seen_ids)
+    total = len(flips) + len(tds) + len(ints) + len(hard)
+    return {
+        "s3_live": len(s3_ids),
+        "flips": len(flips),
+        "tds": len(tds),
+        "ints": len(ints),
+        "hard": len(hard),
+        "total": total,
+    }
+
+
+def flag_isolated_phase_flips(db: Any, game_id: int, max_gap_sec: float = 120.0) -> list[int]:
+    """Flag unconfirmed plays whose Offense/Defense phase flips for a single snap between two same-phase neighbors.
+
+    Clears stale `[Check Off/Def: ...]` notes on plays that are no longer isolated.
+    Skips transitions across turnovers (INT/Fumble), scores (TD/PAT), Special Teams kicks, or long gaps (>120s).
+    Returns list of flagged play IDs.
+    """
+    if not hasattr(db, "list_plays"):
+        return []
+    live = sorted(
+        [
+            p
+            for p in db.list_plays(game_id)
+            if str(p.get("stage2_status") or "").strip().lower() != "dead_ball"
+            and str(p.get("phase") or "").strip() in ("Offense", "Defense", "Special Teams")
+        ],
+        key=lambda x: (float(x.get("start_sec") or 0.0), int(x.get("id") or 0)),
+    )
+    isolated_tags = _compute_isolated_phase_flips(live, max_gap_sec=max_gap_sec)
 
     flagged: list[int] = []
     for p in live:
@@ -1831,6 +1923,7 @@ def run_staged_review(
     manage_tracker_lifecycle: bool = True,
     sleep_fn: Callable[[float], None] = time.sleep,
     force: bool = False,
+    escalate_only: bool = False,
     staged_tag_mode: str | None = None,
     stage_call_fn: Callable[..., dict[str, Any]] | None = None,
     batch_runner_fn: Callable[..., tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]], dict[int, str]]] | None = None,
@@ -1874,6 +1967,8 @@ def run_staged_review(
     est_cost_usd = 0.0
     max_job_cost_usd = max(0.0, float(getattr(settings, "staged_max_job_cost_usd", 0.0) or 0.0))
     models_used_by_stage: dict[int, list[str]] = {}
+    escalation_stopped_reason = ""
+    escalations_rechecked = 0
     last_call: float | None = None
     game_row = db.get_game(game_id) if hasattr(db, "get_game") else None
     source_video_path = Path(game_row["video_path"]) if game_row and game_row.get("video_path") else None
@@ -1925,107 +2020,151 @@ def run_staged_review(
         last_exc: Exception | None = None
         model_idx = min(start_idx, max(0, len(chain) - 1))
         chosen_model = chain[model_idx]
-        while model_idx < len(chain):
-            chosen_model = chain[model_idx]
-            step_down_reason: str | None = None
-            for attempt in range(1, STAGED_MAX_RETRIES + 2):
-                if cancelled():
-                    raise ga._JobCancelledError("Job cancelled by user during staged review.")
-                try:
-                    ck = dict(extra_kwargs)
-                    if call_fn_accepts_cancel:
-                        ck["cancel_check"] = cancelled
-                    res_out = call_fn(
-                        api_key=settings.gemini_api_key,
-                        model_name=chosen_model,
-                        clip_path=clip_path,
-                        prompt=prompt_txt,
-                        schema=schema_cls,
-                        thinking_level=thinking_lvl,
-                        fps=fps_val,
-                        usage_out=usage_dict,
-                        sleep_fn=cancellable_sleep if tracker is not None else sleep_fn,
-                        **ck,
-                    )
-                    break
-                except ga._JobCancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    last_exc = exc
-                    if ga.is_daily_quota_exhausted_error(exc):
-                        mark_model_cooldown(
-                            chosen_model,
-                            ga.extract_daily_quota_cooldown_sec(exc),
-                            reason="daily quota exhausted",
+        call_extra = dict(extra_kwargs)
+        pre_stills: list[tuple[str, bytes]] | None = None
+        pre_pan_hint: str | None = None
+        if (
+            call_fn is call_stage_model
+            and call_extra.get("attach_keyframes")
+            and float(call_extra.get("clip_dur_sec") or 0.0) > 0.5
+            and "precomputed_stills" not in call_extra
+        ):
+            kf_n = max(2, int(call_extra.get("keyframe_count") or 2))
+            pre_stills = extract_clip_keyframes_jpeg(
+                clip_path, float(call_extra["clip_dur_sec"]), num_stills=kf_n
+            )
+            pre_pan_hint = extract_clip_camera_pan_hint(clip_path)
+            call_extra["precomputed_stills"] = pre_stills
+            call_extra["precomputed_pan_hint"] = pre_pan_hint
+        try:
+            while model_idx < len(chain):
+                chosen_model = chain[model_idx]
+                step_down_reason: str | None = None
+                for attempt in range(1, STAGED_MAX_RETRIES + 2):
+                    if cancelled():
+                        raise ga._JobCancelledError("Job cancelled by user during staged review.")
+                    try:
+                        ck = dict(call_extra)
+                        if call_fn_accepts_cancel:
+                            ck["cancel_check"] = cancelled
+                        res_out = call_fn(
+                            api_key=settings.gemini_api_key,
+                            model_name=chosen_model,
+                            clip_path=clip_path,
+                            prompt=prompt_txt,
+                            schema=schema_cls,
+                            thinking_level=thinking_lvl,
+                            fps=fps_val,
+                            usage_out=usage_dict,
+                            sleep_fn=cancellable_sleep if tracker is not None else sleep_fn,
+                            **ck,
                         )
-                        start_idx = max(start_idx, model_idx + 1)
-                        if model_idx + 1 < len(chain):
-                            step_down_reason = "daily quota exhausted"
-                            break
-                        raise ga.DailyQuotaExhaustedError(str(exc)) from exc
-                    if ga.is_model_unavailable_error(exc):
-                        mark_model_cooldown(chosen_model, 86400.0, reason="model unavailable (404)")
-                        start_idx = max(start_idx, model_idx + 1)
-                        if model_idx + 1 < len(chain):
-                            step_down_reason = "model unavailable (404)"
-                            break
                         break
-                    if attempt > STAGED_MAX_RETRIES or not ga.is_retryable_stage2_error(exc):
-                        if ga.is_retryable_stage2_error(exc) and model_idx + 1 < len(chain):
-                            step_down_reason = f"transient error ({str(exc)[:60]})"
-                        break
-                    backoff = min(30.0, 4.0 * 2 ** (attempt - 1))
-                    logger.warning(
-                        "Staged pass %d play_id=%s (%s) attempt %d failed (%s); retry in %.0fs",
-                        stage_num,
-                        play_id,
-                        chosen_model,
-                        attempt,
-                        str(exc)[:100],
-                        backoff,
+                    except ga._JobCancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        last_exc = exc
+                        if ga.is_project_billing_or_spending_cap_error(exc):
+                            raise ga.DailyQuotaExhaustedError(
+                                f"Gemini API project spending/billing cap reached (429): {exc}"
+                            ) from exc
+                        if ga.is_daily_quota_exhausted_error(exc):
+                            mark_model_cooldown(
+                                chosen_model,
+                                ga.extract_daily_quota_cooldown_sec(exc),
+                                reason="daily quota exhausted",
+                            )
+                            start_idx = max(start_idx, model_idx + 1)
+                            if model_idx + 1 < len(chain):
+                                step_down_reason = "daily quota exhausted"
+                                break
+                            raise ga.DailyQuotaExhaustedError(str(exc)) from exc
+                        if ga.is_model_unavailable_error(exc):
+                            mark_model_cooldown(chosen_model, 86400.0, reason="model unavailable (404)")
+                            start_idx = max(start_idx, model_idx + 1)
+                            if model_idx + 1 < len(chain):
+                                step_down_reason = "model unavailable (404)"
+                                break
+                            break
+                        if attempt > STAGED_MAX_RETRIES or not ga.is_retryable_stage2_error(exc):
+                            if ga.is_retryable_stage2_error(exc) and model_idx + 1 < len(chain):
+                                step_down_reason = f"transient error ({str(exc)[:60]})"
+                            break
+                        backoff = min(30.0, 4.0 * 2 ** (attempt - 1))
+                        logger.warning(
+                            "Staged pass %d play_id=%s (%s) attempt %d failed (%s); retry in %.0fs",
+                            stage_num,
+                            play_id,
+                            chosen_model,
+                            attempt,
+                            str(exc)[:100],
+                            backoff,
+                        )
+                        ga._sleep_with_cancel(backoff, sleep_fn, tracker=tracker)
+                if res_out is not None:
+                    if chosen_model not in used_list:
+                        used_list.append(chosen_model)
+                    break
+                if step_down_reason and model_idx + 1 < len(chain):
+                    next_model = chain[model_idx + 1]
+                    step_msg = (
+                        f"Pass {stage_num} ({stage_label}): {chosen_model} {step_down_reason} -> "
+                        f"stepping down to {next_model} ({clip_idx_label})..."
                     )
-                    ga._sleep_with_cancel(backoff, sleep_fn, tracker=tracker)
-            if res_out is not None:
-                if chosen_model not in used_list:
-                    used_list.append(chosen_model)
+                    logger.warning(step_msg)
+                    db.update_analysis_job(job_id, status="analyzing", progress_pct=min(93, progress_pct), message=step_msg)
+                    if tracker:
+                        tracker.update(
+                            stage="analyzing",
+                            plays_detected=len(entries),
+                            message=step_msg,
+                        )
+                    model_idx += 1
+                    continue
                 break
-            if step_down_reason and model_idx + 1 < len(chain):
-                next_model = chain[model_idx + 1]
-                step_msg = (
-                    f"Pass {stage_num} ({stage_label}): {chosen_model} {step_down_reason} -> "
-                    f"stepping down to {next_model} ({clip_idx_label})..."
-                )
-                logger.warning(step_msg)
-                db.update_analysis_job(job_id, status="analyzing", progress_pct=min(93, progress_pct), message=step_msg)
-                if tracker:
-                    tracker.update(
-                        stage="analyzing",
-                        plays_detected=len(entries),
-                        message=step_msg,
-                    )
-                model_idx += 1
-                continue
-            break
+        finally:
+            call_extra.pop("precomputed_stills", None)
+            call_extra.pop("precomputed_pan_hint", None)
+            pre_stills = None
+            pre_pan_hint = None
         if res_out is None:
             raise last_exc or RuntimeError("no result")
         return res_out, chosen_model, start_idx
 
     for stage in stages:
         label = STAGE_LABELS[stage]
+        stage_escalate_only = bool(stage == 3 and escalate_only)
+        stage_use_pro_escalation = bool(mode_cfg["use_pro_escalation"] or stage_escalate_only)
+        stage_use_batch_api = False if stage_escalate_only else bool(mode_cfg["use_batch_api"])
         # Re-read each play so earlier passes' results (dead balls, review_stages) gate this pass.
         work: list[tuple[dict[str, Any], Path]] = []
-        for p, clip in entries:
-            fresh = db.get_play(p["id"]) or p
-            if eligible_for_stage(fresh, stage, force=force):
-                work.append((fresh, clip))
-        logger.info(
-            "Staged review pass %d (%s, tag_mode=%s): %d/%d clip(s) eligible",
-            stage,
-            label,
-            mode_cfg["mode"],
-            len(work),
-            len(entries),
-        )
+        processed_ids: set[int] = set()
+        if stage_escalate_only:
+            for p, _clip in entries:
+                fresh = db.get_play(p["id"]) or p
+                if (
+                    _has(fresh, 3)
+                    and str(fresh.get("stage2_status") or "").strip().lower() != "dead_ball"
+                    and str(fresh.get("status") or "").strip().lower() != "confirmed"
+                ):
+                    processed_ids.add(int(fresh["id"]))
+            logger.info(
+                "Staged review pass 3.5 (Second Look, escalate_only=True): scanning %d Stage-3 live play(s)",
+                len(processed_ids),
+            )
+        else:
+            for p, clip in entries:
+                fresh = db.get_play(p["id"]) or p
+                if eligible_for_stage(fresh, stage, force=force):
+                    work.append((fresh, clip))
+            logger.info(
+                "Staged review pass %d (%s, tag_mode=%s): %d/%d clip(s) eligible",
+                stage,
+                label,
+                mode_cfg["mode"],
+                len(work),
+                len(entries),
+            )
         fps = mode_cfg["fps_s3"] if stage == 3 else {2: settings.staged_fps_s2, 4: settings.staged_fps_s4}[stage]
         keyframe_count = int(mode_cfg["keyframe_count"]) if stage == 3 else 2
         thinking = {2: settings.staged_thinking_s2, 3: settings.staged_thinking_s3, 4: settings.staged_thinking_s4}[stage]
@@ -2042,7 +2181,6 @@ def run_staged_review(
             )
         chain_idx = 0
         used_for_stage = models_used_by_stage.setdefault(stage, [])
-        processed_ids: set[int] = set()
         # Load all non-dead-ball plays in the game sorted chronologically so Pass 3 subset/resume runs
         # always anchor on the true immediately preceding play (never skipping intervening turnovers/kicks).
         game_live_by_id: dict[int, dict[str, Any]] = {}
@@ -2067,8 +2205,8 @@ def run_staged_review(
             return max(candidates, key=lambda gp: (float(gp.get("start_sec") or 0.0), int(gp["id"])))
 
         # Optional 50%-off overnight Gemini Batch API sweep for Pass 3 (hybrid_pro_batch)
-        batch_completed = False
-        if stage == 3 and mode_cfg["use_batch_api"] and (work or _load_active_batch_state(db, game_id)):
+        batch_completed = stage_escalate_only
+        if stage == 3 and stage_use_batch_api and (work or _load_active_batch_state(db, game_id)):
             runner = batch_runner_fn or run_stage3_batch_pass
             try:
                 batch_model = active_chain[chain_idx]
@@ -2124,6 +2262,7 @@ def run_staged_review(
                     est_cost_usd,
                 )
                 batch_completed = True
+                gc.collect()
             except (ga._JobCancelledError, BudgetLimitReachedError, ga.DailyQuotaExhaustedError):
                 raise
             except Exception as batch_exc:  # noqa: BLE001
@@ -2389,533 +2528,347 @@ def run_staged_review(
                          **({"stage2_status": "stage2_error"} if stage == 2 else {})},
                     )
 
+        if stage == 2:
+            gc.collect()
+
         if stage == 3:
             if hasattr(db, "list_plays"):
                 clip_by_id = {int(p["id"]): clip for p, clip in entries}
                 esc_full_chain = (
                     resolve_escalation_model_chain(settings, active_chain)
-                    if mode_cfg["use_pro_escalation"]
+                    if stage_use_pro_escalation
                     else active_chain
                 )
                 esc_active_chain = [m for m in esc_full_chain if not is_model_on_cooldown(m)] or [esc_full_chain[-1]]
                 esc_chain_idx = 0
                 rechecked_ids: set[int] = set()
 
-                flip_candidates = find_possession_flip_candidates(db.list_plays(game_id))
-                for cur_p, next_p in flip_candidates:
-                    cid = int(cur_p["id"])
-                    if cid not in processed_ids or cid not in clip_by_id:
-                        continue
-                    if cancelled():
-                        raise ga._JobCancelledError("Job cancelled by user during possession-flip re-check.")
-                    if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
-                        logger.warning(
-                            "Staged pass 3 possession-flip re-check skipped play_id=%s (budget cap reached)",
-                            cid,
-                        )
-                        break
-                    if last_call is not None and rpm_delay_sec > 0:
-                        w_sec = rpm_delay_sec - (time.monotonic() - last_call)
-                        if w_sec > 0.05:
-                            ga._sleep_with_cancel(w_sec, sleep_fn, tracker=tracker)
-                    fresh = db.get_play(cid) or cur_p
-                    cur_phase = str(fresh.get("phase") or "")
-                    next_phase = str(next_p.get("phase") or "")
-                    old_ptype = str(fresh.get("play_type") or "")
-                    old_res = str(fresh.get("result") or "")
-                    clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
-                    re_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
-                    re_prompt = (
-                        build_tag_prompt(team_profile, game_context, cur_phase)
-                        + "\n\n"
-                        + build_possession_flip_addendum(cur_phase, next_phase, old_ptype, old_res)
-                    )
-                    esc_thinking = "high" if mode_cfg["use_pro_escalation"] else thinking
-                    esc_keyframes = 5 if mode_cfg["use_pro_escalation"] else keyframe_count
-                    re_kwargs: dict[str, Any] = {}
-                    if call_fn_accepts_cancel:
-                        re_kwargs = {"attach_keyframes": True, "keyframe_count": esc_keyframes, "clip_dur_sec": clip_sec}
-                    elif call_fn_accepts_keyframe_count:
-                        re_kwargs = {"keyframe_count": esc_keyframes}
-                    re_usage: dict[str, Any] = {}
-                    last_call = time.monotonic()
-                    try:
-                        if mode_cfg["use_pro_escalation"]:
-                            re_res, used_re_model, esc_chain_idx = _call_with_model_ladder(
-                                chain=esc_active_chain,
-                                start_idx=esc_chain_idx,
-                                clip_path=clip_by_id[cid],
-                                prompt_txt=re_prompt,
-                                schema_cls=TagSchema,
-                                thinking_lvl=esc_thinking,
-                                fps_val=re_fps,
-                                usage_dict=re_usage,
-                                extra_kwargs=re_kwargs,
-                                stage_num=3,
-                                stage_label="Flip-Escalate",
-                                play_id=cid,
-                                progress_pct=90,
-                                clip_idx_label=f"flip play_id={cid}",
-                                used_list=used_for_stage,
-                            )
-                        else:
-                            used_re_model = active_chain[chain_idx]
-                            re_res, used_re_model, chain_idx = _call_with_model_ladder(
-                                chain=active_chain,
-                                start_idx=chain_idx,
-                                clip_path=clip_by_id[cid],
-                                prompt_txt=re_prompt,
-                                schema_cls=TagSchema,
-                                thinking_lvl=thinking,
-                                fps_val=re_fps,
-                                usage_dict=re_usage,
-                                extra_kwargs=re_kwargs,
-                                stage_num=3,
-                                stage_label="Flip-Recheck",
-                                play_id=cid,
-                                progress_pct=90,
-                                clip_idx_label=f"flip play_id={cid}",
-                                used_list=used_for_stage,
-                            )
-                        rechecked_ids.add(cid)
-                        if re_usage.get("total_tokens") is not None:
-                            total_tokens += int(re_usage["total_tokens"])
-                            tokens_seen = True
-                        est_cost_usd += estimate_call_cost_usd(used_re_model, re_usage)
-                        fields = apply_tag_result(fresh, re_res)
-                        new_phase = str(fields.get("phase") or fresh.get("phase") or "")
-                        new_ptype = str(fields.get("play_type") or "")
-                        new_res = str(fields.get("result") or "")
-                        still_unexplained = (
-                            new_phase == cur_phase
-                            and new_ptype not in SPECIAL_TEAMS_PLAY_TYPES
-                            and new_res in ("Gain", "Complete")
-                        )
-                        if still_unexplained:
-                            fields["needs_review"] = 1
-                            fields["notes"] = _append_note(
-                                str(fields.get("notes") or ""),
-                                "[Check possession flip: verify Punt/Turnover]",
-                            )
-                        db.update_play(cid, fields)
-                        logger.info(
-                            "Staged pass 3 possession-flip re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
-                            cid,
-                            used_re_model,
-                            est_cost_usd,
-                            cur_phase,
-                            old_ptype,
-                            old_res,
-                            new_phase,
-                            new_ptype,
-                            new_res,
-                        )
-                        # If cur_p stayed a normal Gain/Complete, also check next_p in case the Punt itself
-                        # was misread as the incoming team's phase (e.g. #10 misread as Offense after #09 Defense).
-                        nid = int(next_p["id"])
-                        if (
-                            still_unexplained
-                            and nid in processed_ids
-                            and nid in clip_by_id
-                            and nid not in rechecked_ids
-                            and str(next_p.get("status") or "").strip().lower() != "confirmed"
-                            and not cancelled()
-                            and (max_job_cost_usd <= 0.0 or est_cost_usd < max_job_cost_usd)
-                        ):
-                            if last_call is not None and rpm_delay_sec > 0:
-                                nw_sec = rpm_delay_sec - (time.monotonic() - last_call)
-                                if nw_sec > 0.05:
-                                    ga._sleep_with_cancel(nw_sec, sleep_fn, tracker=tracker)
-                            n_fresh = db.get_play(nid) or next_p
-                            n_old_phase = str(n_fresh.get("phase") or "")
-                            n_old_ptype = str(n_fresh.get("play_type") or "")
-                            n_old_res = str(n_fresh.get("result") or "")
-                            n_clip_sec = max(0.5, float(n_fresh["end_sec"]) - float(n_fresh["start_sec"]))
-                            n_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if n_clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
-                            n_prompt = (
-                                build_tag_prompt(team_profile, game_context, n_old_phase)
-                                + "\n\n"
-                                + build_next_play_flip_addendum(cur_phase, n_old_phase, n_old_ptype, n_old_res)
-                            )
-                            n_kwargs: dict[str, Any] = {}
-                            if call_fn_accepts_cancel:
-                                n_kwargs = {"attach_keyframes": True, "keyframe_count": esc_keyframes, "clip_dur_sec": n_clip_sec}
-                            elif call_fn_accepts_keyframe_count:
-                                n_kwargs = {"keyframe_count": esc_keyframes}
-                            n_usage: dict[str, Any] = {}
-                            last_call = time.monotonic()
-                            try:
-                                if mode_cfg["use_pro_escalation"]:
-                                    n_res, used_n_model, esc_chain_idx = _call_with_model_ladder(
-                                        chain=esc_active_chain,
-                                        start_idx=esc_chain_idx,
-                                        clip_path=clip_by_id[nid],
-                                        prompt_txt=n_prompt,
-                                        schema_cls=TagSchema,
-                                        thinking_lvl=esc_thinking,
-                                        fps_val=n_fps,
-                                        usage_dict=n_usage,
-                                        extra_kwargs=n_kwargs,
-                                        stage_num=3,
-                                        stage_label="Flip-Next-Escalate",
-                                        play_id=nid,
-                                        progress_pct=90,
-                                        clip_idx_label=f"flip-next play_id={nid}",
-                                        used_list=used_for_stage,
-                                    )
-                                else:
-                                    n_res, used_n_model, chain_idx = _call_with_model_ladder(
-                                        chain=active_chain,
-                                        start_idx=chain_idx,
-                                        clip_path=clip_by_id[nid],
-                                        prompt_txt=n_prompt,
-                                        schema_cls=TagSchema,
-                                        thinking_lvl=thinking,
-                                        fps_val=n_fps,
-                                        usage_dict=n_usage,
-                                        extra_kwargs=n_kwargs,
-                                        stage_num=3,
-                                        stage_label="Flip-Next-Recheck",
-                                        play_id=nid,
-                                        progress_pct=90,
-                                        clip_idx_label=f"flip-next play_id={nid}",
-                                        used_list=used_for_stage,
-                                    )
-                                rechecked_ids.add(nid)
-                                if n_usage.get("total_tokens") is not None:
-                                    total_tokens += int(n_usage["total_tokens"])
-                                    tokens_seen = True
-                                est_cost_usd += estimate_call_cost_usd(used_n_model, n_usage)
-                                n_fields = apply_tag_result(n_fresh, n_res)
-                                db.update_play(nid, n_fields)
-                                n_new_phase = str(n_fields.get("phase") or n_old_phase)
-                                n_new_ptype = str(n_fields.get("play_type") or "")
-                                n_new_res = str(n_fields.get("result") or "")
-                                if (
-                                    n_new_ptype in SPECIAL_TEAMS_PLAY_TYPES
-                                    or n_new_res in ("INT", "Fumble", "TD")
-                                ):
-                                    cur_after = db.get_play(cid) or {}
-                                    cleaned_cur_notes = _strip_check_poss_flip_note(str(cur_after.get("notes") or ""))
-                                    cur_upd: dict[str, Any] = {"notes": cleaned_cur_notes}
-                                    if (
-                                        str(cur_after.get("play_type") or "") != "Unknown"
-                                        and "[Check Off/Def:" not in cleaned_cur_notes
-                                        and "[Check TD:" not in cleaned_cur_notes
-                                    ):
-                                        cur_upd["needs_review"] = 0
-                                    db.update_play(cid, cur_upd)
-                                logger.info(
-                                    "Staged pass 3 boundary-next re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
-                                    nid,
-                                    used_n_model,
-                                    est_cost_usd,
-                                    n_old_phase,
-                                    n_old_ptype,
-                                    n_old_res,
-                                    n_new_phase,
-                                    n_new_ptype,
-                                    n_new_res,
-                                )
-                            except (ga._JobCancelledError, ga.DailyQuotaExhaustedError):
-                                raise
-                            except Exception as n_exc:  # noqa: BLE001
-                                logger.warning(
-                                    "Staged pass 3 boundary-next re-check skipped on play_id=%s: %s",
-                                    nid,
-                                    str(n_exc)[:120],
-                                )
-                    except (ga._JobCancelledError, ga.DailyQuotaExhaustedError):
-                        raise
-                    except Exception as re_exc:  # noqa: BLE001
-                        logger.warning(
-                            "Staged pass 3 possession-flip re-check skipped on play_id=%s: %s",
-                            cid,
-                            str(re_exc)[:120],
-                        )
-
-                td_candidates = find_unverified_td_candidates(
-                    db.list_plays(game_id), exclude_ids=rechecked_ids
-                )
-                for cur_p, next_p in td_candidates:
-                    tid = int(cur_p["id"])
-                    if tid not in processed_ids or tid not in clip_by_id:
-                        continue
-                    if cancelled():
-                        raise ga._JobCancelledError("Job cancelled by user during unverified-TD re-check.")
-                    if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
-                        logger.warning(
-                            "Staged pass 3 unverified-TD re-check skipped play_id=%s (budget cap reached)",
-                            tid,
-                        )
-                        break
-                    if last_call is not None and rpm_delay_sec > 0:
-                        w_sec = rpm_delay_sec - (time.monotonic() - last_call)
-                        if w_sec > 0.05:
-                            ga._sleep_with_cancel(w_sec, sleep_fn, tracker=tracker)
-                    fresh = db.get_play(tid) or cur_p
-                    old_phase = str(fresh.get("phase") or "")
-                    old_ptype = str(fresh.get("play_type") or "")
-                    old_res = str(fresh.get("result") or "")
-                    clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
-                    td_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
-                    td_prompt = (
-                        build_tag_prompt(team_profile, game_context, old_phase)
-                        + "\n\n"
-                        + build_unverified_td_addendum(fresh, next_p)
-                    )
-                    td_esc_thinking = "high" if mode_cfg["use_pro_escalation"] else thinking
-                    td_esc_keyframes = 5 if mode_cfg["use_pro_escalation"] else keyframe_count
-                    td_kwargs: dict[str, Any] = {}
-                    if call_fn_accepts_cancel:
-                        td_kwargs = {"attach_keyframes": True, "keyframe_count": td_esc_keyframes, "clip_dur_sec": clip_sec}
-                    elif call_fn_accepts_keyframe_count:
-                        td_kwargs = {"keyframe_count": td_esc_keyframes}
-                    td_usage: dict[str, Any] = {}
-                    last_call = time.monotonic()
-                    try:
-                        if mode_cfg["use_pro_escalation"]:
-                            td_res, used_td_model, esc_chain_idx = _call_with_model_ladder(
-                                chain=esc_active_chain,
-                                start_idx=esc_chain_idx,
-                                clip_path=clip_by_id[tid],
-                                prompt_txt=td_prompt,
-                                schema_cls=TagSchema,
-                                thinking_lvl=td_esc_thinking,
-                                fps_val=td_fps,
-                                usage_dict=td_usage,
-                                extra_kwargs=td_kwargs,
-                                stage_num=3,
-                                stage_label="TD-Escalate",
-                                play_id=tid,
-                                progress_pct=91,
-                                clip_idx_label=f"td play_id={tid}",
-                                used_list=used_for_stage,
-                            )
-                        else:
-                            td_res, used_td_model, chain_idx = _call_with_model_ladder(
-                                chain=active_chain,
-                                start_idx=chain_idx,
-                                clip_path=clip_by_id[tid],
-                                prompt_txt=td_prompt,
-                                schema_cls=TagSchema,
-                                thinking_lvl=thinking,
-                                fps_val=td_fps,
-                                usage_dict=td_usage,
-                                extra_kwargs=td_kwargs,
-                                stage_num=3,
-                                stage_label="TD-Recheck",
-                                play_id=tid,
-                                progress_pct=91,
-                                clip_idx_label=f"td play_id={tid}",
-                                used_list=used_for_stage,
-                            )
-                        rechecked_ids.add(tid)
-                        if td_usage.get("total_tokens") is not None:
-                            total_tokens += int(td_usage["total_tokens"])
-                            tokens_seen = True
-                        est_cost_usd += estimate_call_cost_usd(used_td_model, td_usage)
-                        fields = apply_tag_result(fresh, td_res)
-                        if str(fields.get("result") or "") == "TD":
-                            fields["needs_review"] = 1
-                            fields["notes"] = _append_note(
-                                str(fields.get("notes") or ""),
-                                "[Check TD: no PAT/Kickoff followed]",
-                            )
-                        db.update_play(tid, fields)
-                        logger.info(
-                            "Staged pass 3 unverified-TD re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
-                            tid,
-                            used_td_model,
-                            est_cost_usd,
-                            old_phase,
-                            old_ptype,
-                            old_res,
-                            fields.get("phase") or old_phase,
-                            fields.get("play_type") or "",
-                            fields.get("result") or "",
-                        )
-                    except (ga._JobCancelledError, ga.DailyQuotaExhaustedError):
-                        raise
-                    except Exception as td_exc:  # noqa: BLE001
-                        logger.warning(
-                            "Staged pass 3 unverified-TD re-check skipped on play_id=%s: %s",
-                            tid,
-                            str(td_exc)[:120],
-                        )
-
-                int_candidates = find_unverified_int_candidates(
-                    db.list_plays(game_id), exclude_ids=rechecked_ids
-                )
-                for cur_p in int_candidates:
-                    iid = int(cur_p["id"])
-                    if iid not in processed_ids or iid not in clip_by_id:
-                        continue
-                    if cancelled():
-                        raise ga._JobCancelledError("Job cancelled by user during INT-vs-Punt re-check.")
-                    if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
-                        logger.warning(
-                            "Staged pass 3 INT-vs-Punt re-check skipped play_id=%s (budget cap reached)",
-                            iid,
-                        )
-                        break
-                    if last_call is not None and rpm_delay_sec > 0:
-                        iw_sec = rpm_delay_sec - (time.monotonic() - last_call)
-                        if iw_sec > 0.05:
-                            ga._sleep_with_cancel(iw_sec, sleep_fn, tracker=tracker)
-                    fresh = db.get_play(iid) or cur_p
-                    old_phase = str(fresh.get("phase") or "")
-                    old_ptype = str(fresh.get("play_type") or "")
-                    old_res = str(fresh.get("result") or "")
-                    clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
-                    int_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
-                    int_prompt = (
-                        build_tag_prompt(team_profile, game_context, old_phase)
-                        + "\n\n"
-                        + build_int_vs_punt_addendum(fresh)
-                    )
-                    int_esc_thinking = "high" if mode_cfg["use_pro_escalation"] else thinking
-                    int_esc_keyframes = 5 if mode_cfg["use_pro_escalation"] else keyframe_count
-                    int_kwargs: dict[str, Any] = {}
-                    if call_fn_accepts_cancel:
-                        int_kwargs = {"attach_keyframes": True, "keyframe_count": int_esc_keyframes, "clip_dur_sec": clip_sec}
-                    elif call_fn_accepts_keyframe_count:
-                        int_kwargs = {"keyframe_count": int_esc_keyframes}
-                    int_usage: dict[str, Any] = {}
-                    last_call = time.monotonic()
-                    try:
-                        if mode_cfg["use_pro_escalation"]:
-                            int_res, used_int_model, esc_chain_idx = _call_with_model_ladder(
-                                chain=esc_active_chain,
-                                start_idx=esc_chain_idx,
-                                clip_path=clip_by_id[iid],
-                                prompt_txt=int_prompt,
-                                schema_cls=TagSchema,
-                                thinking_lvl=int_esc_thinking,
-                                fps_val=int_fps,
-                                usage_dict=int_usage,
-                                extra_kwargs=int_kwargs,
-                                stage_num=3,
-                                stage_label="INT-Escalate",
-                                play_id=iid,
-                                progress_pct=91,
-                                clip_idx_label=f"int play_id={iid}",
-                                used_list=used_for_stage,
-                            )
-                        else:
-                            int_res, used_int_model, chain_idx = _call_with_model_ladder(
-                                chain=active_chain,
-                                start_idx=chain_idx,
-                                clip_path=clip_by_id[iid],
-                                prompt_txt=int_prompt,
-                                schema_cls=TagSchema,
-                                thinking_lvl=thinking,
-                                fps_val=int_fps,
-                                usage_dict=int_usage,
-                                extra_kwargs=int_kwargs,
-                                stage_num=3,
-                                stage_label="INT-Recheck",
-                                play_id=iid,
-                                progress_pct=91,
-                                clip_idx_label=f"int play_id={iid}",
-                                used_list=used_for_stage,
-                            )
-                        rechecked_ids.add(iid)
-                        if int_usage.get("total_tokens") is not None:
-                            total_tokens += int(int_usage["total_tokens"])
-                            tokens_seen = True
-                        est_cost_usd += estimate_call_cost_usd(used_int_model, int_usage)
-                        fields = apply_tag_result(fresh, int_res)
-                        db.update_play(iid, fields)
-                        logger.info(
-                            "Staged pass 3 INT-vs-Punt re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
-                            iid,
-                            used_int_model,
-                            est_cost_usd,
-                            old_phase,
-                            old_ptype,
-                            old_res,
-                            fields.get("phase") or old_phase,
-                            fields.get("play_type") or "",
-                            fields.get("result") or "",
-                        )
-                    except (ga._JobCancelledError, ga.DailyQuotaExhaustedError):
-                        raise
-                    except Exception as int_exc:  # noqa: BLE001
-                        logger.warning(
-                            "Staged pass 3 INT-vs-Punt re-check skipped on play_id=%s: %s",
-                            iid,
-                            str(int_exc)[:120],
-                        )
-
-                if mode_cfg["use_pro_escalation"]:
-                    flag_isolated_phase_flips(db, game_id)
-                    hard_plays = find_hard_escalation_candidates(
-                        db.list_plays(game_id), exclude_ids=rechecked_ids
-                    )
-                    for hp in hard_plays:
-                        hid = int(hp["id"])
-                        if hid not in processed_ids or hid not in clip_by_id:
+                try:
+                    flip_candidates = find_possession_flip_candidates(db.list_plays(game_id))
+                    for cur_p, next_p in flip_candidates:
+                        cid = int(cur_p["id"])
+                        if cid not in processed_ids or cid not in clip_by_id:
                             continue
                         if cancelled():
-                            raise ga._JobCancelledError("Job cancelled by user during Pro escalation.")
+                            raise ga._JobCancelledError("Job cancelled by user during possession-flip re-check.")
                         if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
-                            logger.warning(
-                                "Staged pass 3 Pro escalation skipped play_id=%s (budget cap reached)",
-                                hid,
+                            raise BudgetLimitReachedError(
+                                f"Pass 3.5 stopped at budget cap (est. ${est_cost_usd:.2f} / ${max_job_cost_usd:.2f})."
                             )
-                            break
                         if last_call is not None and rpm_delay_sec > 0:
                             w_sec = rpm_delay_sec - (time.monotonic() - last_call)
                             if w_sec > 0.05:
                                 ga._sleep_with_cancel(w_sec, sleep_fn, tracker=tracker)
-                        fresh = db.get_play(hid) or hp
+                        fresh = db.get_play(cid) or cur_p
+                        cur_phase = str(fresh.get("phase") or "")
+                        next_phase = str(next_p.get("phase") or "")
+                        old_ptype = str(fresh.get("play_type") or "")
+                        old_res = str(fresh.get("result") or "")
+                        clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
+                        re_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
+                        re_prompt = (
+                            build_tag_prompt(team_profile, game_context, cur_phase)
+                            + "\n\n"
+                            + build_possession_flip_addendum(cur_phase, next_phase, old_ptype, old_res)
+                        )
+                        esc_thinking = "high" if stage_use_pro_escalation else thinking
+                        esc_keyframes = 5 if stage_use_pro_escalation else keyframe_count
+                        re_kwargs: dict[str, Any] = {}
+                        if call_fn_accepts_cancel:
+                            re_kwargs = {"attach_keyframes": True, "keyframe_count": esc_keyframes, "clip_dur_sec": clip_sec}
+                        elif call_fn_accepts_keyframe_count:
+                            re_kwargs = {"keyframe_count": esc_keyframes}
+                        re_usage: dict[str, Any] = {}
+                        last_call = time.monotonic()
+                        try:
+                            if stage_use_pro_escalation:
+                                re_res, used_re_model, esc_chain_idx = _call_with_model_ladder(
+                                    chain=esc_active_chain,
+                                    start_idx=esc_chain_idx,
+                                    clip_path=clip_by_id[cid],
+                                    prompt_txt=re_prompt,
+                                    schema_cls=TagSchema,
+                                    thinking_lvl=esc_thinking,
+                                    fps_val=re_fps,
+                                    usage_dict=re_usage,
+                                    extra_kwargs=re_kwargs,
+                                    stage_num=3,
+                                    stage_label="Flip-Escalate",
+                                    play_id=cid,
+                                    progress_pct=90,
+                                    clip_idx_label=f"flip play_id={cid}",
+                                    used_list=used_for_stage,
+                                )
+                            else:
+                                used_re_model = active_chain[chain_idx]
+                                re_res, used_re_model, chain_idx = _call_with_model_ladder(
+                                    chain=active_chain,
+                                    start_idx=chain_idx,
+                                    clip_path=clip_by_id[cid],
+                                    prompt_txt=re_prompt,
+                                    schema_cls=TagSchema,
+                                    thinking_lvl=thinking,
+                                    fps_val=re_fps,
+                                    usage_dict=re_usage,
+                                    extra_kwargs=re_kwargs,
+                                    stage_num=3,
+                                    stage_label="Flip-Recheck",
+                                    play_id=cid,
+                                    progress_pct=90,
+                                    clip_idx_label=f"flip play_id={cid}",
+                                    used_list=used_for_stage,
+                                )
+                            rechecked_ids.add(cid)
+                            if re_usage.get("total_tokens") is not None:
+                                total_tokens += int(re_usage["total_tokens"])
+                                tokens_seen = True
+                            est_cost_usd += estimate_call_cost_usd(used_re_model, re_usage)
+                            fields = apply_tag_result(fresh, re_res)
+                            new_phase = str(fields.get("phase") or fresh.get("phase") or "")
+                            new_ptype = str(fields.get("play_type") or "")
+                            new_res = str(fields.get("result") or "")
+                            still_unexplained = (
+                                new_phase == cur_phase
+                                and new_ptype not in SPECIAL_TEAMS_PLAY_TYPES
+                                and new_res in ("Gain", "Complete")
+                            )
+                            if still_unexplained:
+                                fields["needs_review"] = 1
+                                fields["notes"] = _append_note(
+                                    str(fields.get("notes") or ""),
+                                    "[Check possession flip: verify Punt/Turnover]",
+                                )
+                            db.update_play(cid, fields)
+                            logger.info(
+                                "Staged pass 3 possession-flip re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
+                                cid,
+                                used_re_model,
+                                est_cost_usd,
+                                cur_phase,
+                                old_ptype,
+                                old_res,
+                                new_phase,
+                                new_ptype,
+                                new_res,
+                            )
+                            # If cur_p stayed a normal Gain/Complete, also check next_p in case the Punt itself
+                            # was misread as the incoming team's phase (e.g. #10 misread as Offense after #09 Defense).
+                            nid = int(next_p["id"])
+                            if (
+                                still_unexplained
+                                and nid in processed_ids
+                                and nid in clip_by_id
+                                and nid not in rechecked_ids
+                                and str(next_p.get("status") or "").strip().lower() != "confirmed"
+                                and not cancelled()
+                            ):
+                                if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
+                                    raise BudgetLimitReachedError(
+                                        f"Pass 3.5 stopped at budget cap (est. ${est_cost_usd:.2f} / ${max_job_cost_usd:.2f})."
+                                    )
+                                if last_call is not None and rpm_delay_sec > 0:
+                                    nw_sec = rpm_delay_sec - (time.monotonic() - last_call)
+                                    if nw_sec > 0.05:
+                                        ga._sleep_with_cancel(nw_sec, sleep_fn, tracker=tracker)
+                                n_fresh = db.get_play(nid) or next_p
+                                n_old_phase = str(n_fresh.get("phase") or "")
+                                n_old_ptype = str(n_fresh.get("play_type") or "")
+                                n_old_res = str(n_fresh.get("result") or "")
+                                n_clip_sec = max(0.5, float(n_fresh["end_sec"]) - float(n_fresh["start_sec"]))
+                                n_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if n_clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
+                                n_prompt = (
+                                    build_tag_prompt(team_profile, game_context, n_old_phase)
+                                    + "\n\n"
+                                    + build_next_play_flip_addendum(cur_phase, n_old_phase, n_old_ptype, n_old_res)
+                                )
+                                n_kwargs: dict[str, Any] = {}
+                                if call_fn_accepts_cancel:
+                                    n_kwargs = {"attach_keyframes": True, "keyframe_count": esc_keyframes, "clip_dur_sec": n_clip_sec}
+                                elif call_fn_accepts_keyframe_count:
+                                    n_kwargs = {"keyframe_count": esc_keyframes}
+                                n_usage: dict[str, Any] = {}
+                                last_call = time.monotonic()
+                                try:
+                                    if stage_use_pro_escalation:
+                                        n_res, used_n_model, esc_chain_idx = _call_with_model_ladder(
+                                            chain=esc_active_chain,
+                                            start_idx=esc_chain_idx,
+                                            clip_path=clip_by_id[nid],
+                                            prompt_txt=n_prompt,
+                                            schema_cls=TagSchema,
+                                            thinking_lvl=esc_thinking,
+                                            fps_val=n_fps,
+                                            usage_dict=n_usage,
+                                            extra_kwargs=n_kwargs,
+                                            stage_num=3,
+                                            stage_label="Flip-Next-Escalate",
+                                            play_id=nid,
+                                            progress_pct=90,
+                                            clip_idx_label=f"flip-next play_id={nid}",
+                                            used_list=used_for_stage,
+                                        )
+                                    else:
+                                        n_res, used_n_model, chain_idx = _call_with_model_ladder(
+                                            chain=active_chain,
+                                            start_idx=chain_idx,
+                                            clip_path=clip_by_id[nid],
+                                            prompt_txt=n_prompt,
+                                            schema_cls=TagSchema,
+                                            thinking_lvl=thinking,
+                                            fps_val=n_fps,
+                                            usage_dict=n_usage,
+                                            extra_kwargs=n_kwargs,
+                                            stage_num=3,
+                                            stage_label="Flip-Next-Recheck",
+                                            play_id=nid,
+                                            progress_pct=90,
+                                            clip_idx_label=f"flip-next play_id={nid}",
+                                            used_list=used_for_stage,
+                                        )
+                                    rechecked_ids.add(nid)
+                                    if n_usage.get("total_tokens") is not None:
+                                        total_tokens += int(n_usage["total_tokens"])
+                                        tokens_seen = True
+                                    est_cost_usd += estimate_call_cost_usd(used_n_model, n_usage)
+                                    n_fields = apply_tag_result(n_fresh, n_res)
+                                    db.update_play(nid, n_fields)
+                                    n_new_phase = str(n_fields.get("phase") or n_old_phase)
+                                    n_new_ptype = str(n_fields.get("play_type") or "")
+                                    n_new_res = str(n_fields.get("result") or "")
+                                    if (
+                                        n_new_ptype in SPECIAL_TEAMS_PLAY_TYPES
+                                        or n_new_res in ("INT", "Fumble", "TD")
+                                    ):
+                                        cur_after = db.get_play(cid) or {}
+                                        cleaned_cur_notes = _strip_check_poss_flip_note(str(cur_after.get("notes") or ""))
+                                        cur_upd: dict[str, Any] = {"notes": cleaned_cur_notes}
+                                        if (
+                                            str(cur_after.get("play_type") or "") != "Unknown"
+                                            and "[Check Off/Def:" not in cleaned_cur_notes
+                                            and "[Check TD:" not in cleaned_cur_notes
+                                        ):
+                                            cur_upd["needs_review"] = 0
+                                        db.update_play(cid, cur_upd)
+                                    logger.info(
+                                        "Staged pass 3 boundary-next re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
+                                        nid,
+                                        used_n_model,
+                                        est_cost_usd,
+                                        n_old_phase,
+                                        n_old_ptype,
+                                        n_old_res,
+                                        n_new_phase,
+                                        n_new_ptype,
+                                        n_new_res,
+                                    )
+                                except (ga._JobCancelledError, ga.DailyQuotaExhaustedError, BudgetLimitReachedError):
+                                    raise
+                                except Exception as n_exc:  # noqa: BLE001
+                                    logger.warning(
+                                        "Staged pass 3 boundary-next re-check skipped on play_id=%s: %s",
+                                        nid,
+                                        str(n_exc)[:120],
+                                    )
+                        except (ga._JobCancelledError, ga.DailyQuotaExhaustedError, BudgetLimitReachedError):
+                            raise
+                        except Exception as re_exc:  # noqa: BLE001
+                            logger.warning(
+                                "Staged pass 3 possession-flip re-check skipped on play_id=%s: %s",
+                                cid,
+                                str(re_exc)[:120],
+                            )
+
+                    td_candidates = find_unverified_td_candidates(
+                        db.list_plays(game_id), exclude_ids=rechecked_ids
+                    )
+                    for cur_p, next_p in td_candidates:
+                        tid = int(cur_p["id"])
+                        if tid not in processed_ids or tid not in clip_by_id:
+                            continue
+                        if cancelled():
+                            raise ga._JobCancelledError("Job cancelled by user during unverified-TD re-check.")
+                        if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
+                            raise BudgetLimitReachedError(
+                                f"Pass 3.5 stopped at budget cap (est. ${est_cost_usd:.2f} / ${max_job_cost_usd:.2f})."
+                            )
+                        if last_call is not None and rpm_delay_sec > 0:
+                            w_sec = rpm_delay_sec - (time.monotonic() - last_call)
+                            if w_sec > 0.05:
+                                ga._sleep_with_cancel(w_sec, sleep_fn, tracker=tracker)
+                        fresh = db.get_play(tid) or cur_p
                         old_phase = str(fresh.get("phase") or "")
                         old_ptype = str(fresh.get("play_type") or "")
                         old_res = str(fresh.get("result") or "")
                         clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
-                        h_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
-                        h_prompt = (
+                        td_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
+                        td_prompt = (
                             build_tag_prompt(team_profile, game_context, old_phase)
                             + "\n\n"
-                            + build_pro_escalation_addendum(fresh)
+                            + build_unverified_td_addendum(fresh, next_p)
                         )
-                        h_esc_keyframes = 5
-                        h_kwargs: dict[str, Any] = {}
+                        td_esc_thinking = "high" if stage_use_pro_escalation else thinking
+                        td_esc_keyframes = 5 if stage_use_pro_escalation else keyframe_count
+                        td_kwargs: dict[str, Any] = {}
                         if call_fn_accepts_cancel:
-                            h_kwargs = {"attach_keyframes": True, "keyframe_count": h_esc_keyframes, "clip_dur_sec": clip_sec}
+                            td_kwargs = {"attach_keyframes": True, "keyframe_count": td_esc_keyframes, "clip_dur_sec": clip_sec}
                         elif call_fn_accepts_keyframe_count:
-                            h_kwargs = {"keyframe_count": h_esc_keyframes}
-                        h_usage: dict[str, Any] = {}
+                            td_kwargs = {"keyframe_count": td_esc_keyframes}
+                        td_usage: dict[str, Any] = {}
                         last_call = time.monotonic()
                         try:
-                            h_res, used_h_model, esc_chain_idx = _call_with_model_ladder(
-                                chain=esc_active_chain,
-                                start_idx=esc_chain_idx,
-                                clip_path=clip_by_id[hid],
-                                prompt_txt=h_prompt,
-                                schema_cls=TagSchema,
-                                thinking_lvl="high",
-                                fps_val=h_fps,
-                                usage_dict=h_usage,
-                                extra_kwargs=h_kwargs,
-                                stage_num=3,
-                                stage_label="Pro-Escalate",
-                                play_id=hid,
-                                progress_pct=92,
-                                clip_idx_label=f"escalate play_id={hid}",
-                                used_list=used_for_stage,
-                            )
-                            if h_usage.get("total_tokens") is not None:
-                                total_tokens += int(h_usage["total_tokens"])
+                            if stage_use_pro_escalation:
+                                td_res, used_td_model, esc_chain_idx = _call_with_model_ladder(
+                                    chain=esc_active_chain,
+                                    start_idx=esc_chain_idx,
+                                    clip_path=clip_by_id[tid],
+                                    prompt_txt=td_prompt,
+                                    schema_cls=TagSchema,
+                                    thinking_lvl=td_esc_thinking,
+                                    fps_val=td_fps,
+                                    usage_dict=td_usage,
+                                    extra_kwargs=td_kwargs,
+                                    stage_num=3,
+                                    stage_label="TD-Escalate",
+                                    play_id=tid,
+                                    progress_pct=91,
+                                    clip_idx_label=f"td play_id={tid}",
+                                    used_list=used_for_stage,
+                                )
+                            else:
+                                td_res, used_td_model, chain_idx = _call_with_model_ladder(
+                                    chain=active_chain,
+                                    start_idx=chain_idx,
+                                    clip_path=clip_by_id[tid],
+                                    prompt_txt=td_prompt,
+                                    schema_cls=TagSchema,
+                                    thinking_lvl=thinking,
+                                    fps_val=td_fps,
+                                    usage_dict=td_usage,
+                                    extra_kwargs=td_kwargs,
+                                    stage_num=3,
+                                    stage_label="TD-Recheck",
+                                    play_id=tid,
+                                    progress_pct=91,
+                                    clip_idx_label=f"td play_id={tid}",
+                                    used_list=used_for_stage,
+                                )
+                            rechecked_ids.add(tid)
+                            if td_usage.get("total_tokens") is not None:
+                                total_tokens += int(td_usage["total_tokens"])
                                 tokens_seen = True
-                            est_cost_usd += estimate_call_cost_usd(used_h_model, h_usage)
-                            fields = apply_tag_result(fresh, h_res)
-                            db.update_play(hid, fields)
+                            est_cost_usd += estimate_call_cost_usd(used_td_model, td_usage)
+                            fields = apply_tag_result(fresh, td_res)
+                            if str(fields.get("result") or "") == "TD":
+                                fields["needs_review"] = 1
+                                fields["notes"] = _append_note(
+                                    str(fields.get("notes") or ""),
+                                    "[Check TD: no PAT/Kickoff followed]",
+                                )
+                            db.update_play(tid, fields)
                             logger.info(
-                                "Staged pass 3 Pro escalation play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
-                                hid,
-                                used_h_model,
+                                "Staged pass 3 unverified-TD re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
+                                tid,
+                                used_td_model,
                                 est_cost_usd,
                                 old_phase,
                                 old_ptype,
@@ -2924,18 +2877,230 @@ def run_staged_review(
                                 fields.get("play_type") or "",
                                 fields.get("result") or "",
                             )
-                        except (ga._JobCancelledError, ga.DailyQuotaExhaustedError):
+                        except (ga._JobCancelledError, ga.DailyQuotaExhaustedError, BudgetLimitReachedError):
                             raise
-                        except Exception as h_exc:  # noqa: BLE001
+                        except Exception as td_exc:  # noqa: BLE001
                             logger.warning(
-                                "Staged pass 3 Pro escalation skipped on play_id=%s: %s",
-                                hid,
-                                str(h_exc)[:120],
+                                "Staged pass 3 unverified-TD re-check skipped on play_id=%s: %s",
+                                tid,
+                                str(td_exc)[:120],
                             )
 
-            flagged_flips = flag_isolated_phase_flips(db, game_id)
-            if flagged_flips:
-                logger.info("Staged pass 3 drive check flagged %d isolated Off/Def flip(s): %s", len(flagged_flips), flagged_flips)
+                    int_candidates = find_unverified_int_candidates(
+                        db.list_plays(game_id), exclude_ids=rechecked_ids
+                    )
+                    for cur_p in int_candidates:
+                        iid = int(cur_p["id"])
+                        if iid not in processed_ids or iid not in clip_by_id:
+                            continue
+                        if cancelled():
+                            raise ga._JobCancelledError("Job cancelled by user during INT-vs-Punt re-check.")
+                        if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
+                            raise BudgetLimitReachedError(
+                                f"Pass 3.5 stopped at budget cap (est. ${est_cost_usd:.2f} / ${max_job_cost_usd:.2f})."
+                            )
+                        if last_call is not None and rpm_delay_sec > 0:
+                            iw_sec = rpm_delay_sec - (time.monotonic() - last_call)
+                            if iw_sec > 0.05:
+                                ga._sleep_with_cancel(iw_sec, sleep_fn, tracker=tracker)
+                        fresh = db.get_play(iid) or cur_p
+                        old_phase = str(fresh.get("phase") or "")
+                        old_ptype = str(fresh.get("play_type") or "")
+                        old_res = str(fresh.get("result") or "")
+                        clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
+                        int_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
+                        int_prompt = (
+                            build_tag_prompt(team_profile, game_context, old_phase)
+                            + "\n\n"
+                            + build_int_vs_punt_addendum(fresh)
+                        )
+                        int_esc_thinking = "high" if stage_use_pro_escalation else thinking
+                        int_esc_keyframes = 5 if stage_use_pro_escalation else keyframe_count
+                        int_kwargs: dict[str, Any] = {}
+                        if call_fn_accepts_cancel:
+                            int_kwargs = {"attach_keyframes": True, "keyframe_count": int_esc_keyframes, "clip_dur_sec": clip_sec}
+                        elif call_fn_accepts_keyframe_count:
+                            int_kwargs = {"keyframe_count": int_esc_keyframes}
+                        int_usage: dict[str, Any] = {}
+                        last_call = time.monotonic()
+                        try:
+                            if stage_use_pro_escalation:
+                                int_res, used_int_model, esc_chain_idx = _call_with_model_ladder(
+                                    chain=esc_active_chain,
+                                    start_idx=esc_chain_idx,
+                                    clip_path=clip_by_id[iid],
+                                    prompt_txt=int_prompt,
+                                    schema_cls=TagSchema,
+                                    thinking_lvl=int_esc_thinking,
+                                    fps_val=int_fps,
+                                    usage_dict=int_usage,
+                                    extra_kwargs=int_kwargs,
+                                    stage_num=3,
+                                    stage_label="INT-Escalate",
+                                    play_id=iid,
+                                    progress_pct=91,
+                                    clip_idx_label=f"int play_id={iid}",
+                                    used_list=used_for_stage,
+                                )
+                            else:
+                                int_res, used_int_model, chain_idx = _call_with_model_ladder(
+                                    chain=active_chain,
+                                    start_idx=chain_idx,
+                                    clip_path=clip_by_id[iid],
+                                    prompt_txt=int_prompt,
+                                    schema_cls=TagSchema,
+                                    thinking_lvl=thinking,
+                                    fps_val=int_fps,
+                                    usage_dict=int_usage,
+                                    extra_kwargs=int_kwargs,
+                                    stage_num=3,
+                                    stage_label="INT-Recheck",
+                                    play_id=iid,
+                                    progress_pct=91,
+                                    clip_idx_label=f"int play_id={iid}",
+                                    used_list=used_for_stage,
+                                )
+                            rechecked_ids.add(iid)
+                            if int_usage.get("total_tokens") is not None:
+                                total_tokens += int(int_usage["total_tokens"])
+                                tokens_seen = True
+                            est_cost_usd += estimate_call_cost_usd(used_int_model, int_usage)
+                            fields = apply_tag_result(fresh, int_res)
+                            db.update_play(iid, fields)
+                            logger.info(
+                                "Staged pass 3 INT-vs-Punt re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
+                                iid,
+                                used_int_model,
+                                est_cost_usd,
+                                old_phase,
+                                old_ptype,
+                                old_res,
+                                fields.get("phase") or old_phase,
+                                fields.get("play_type") or "",
+                                fields.get("result") or "",
+                            )
+                        except (ga._JobCancelledError, ga.DailyQuotaExhaustedError, BudgetLimitReachedError):
+                            raise
+                        except Exception as int_exc:  # noqa: BLE001
+                            logger.warning(
+                                "Staged pass 3 INT-vs-Punt re-check skipped on play_id=%s: %s",
+                                iid,
+                                str(int_exc)[:120],
+                            )
+
+                    if stage_use_pro_escalation:
+                        flag_isolated_phase_flips(db, game_id)
+                        hard_plays = find_hard_escalation_candidates(
+                            db.list_plays(game_id), exclude_ids=rechecked_ids
+                        )
+                        for hp in hard_plays:
+                            hid = int(hp["id"])
+                            if hid not in processed_ids or hid not in clip_by_id:
+                                continue
+                            if cancelled():
+                                raise ga._JobCancelledError("Job cancelled by user during Pro escalation.")
+                            if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
+                                raise BudgetLimitReachedError(
+                                    f"Pass 3.5 stopped at budget cap (est. ${est_cost_usd:.2f} / ${max_job_cost_usd:.2f})."
+                                )
+                            if last_call is not None and rpm_delay_sec > 0:
+                                w_sec = rpm_delay_sec - (time.monotonic() - last_call)
+                                if w_sec > 0.05:
+                                    ga._sleep_with_cancel(w_sec, sleep_fn, tracker=tracker)
+                            fresh = db.get_play(hid) or hp
+                            old_phase = str(fresh.get("phase") or "")
+                            old_ptype = str(fresh.get("play_type") or "")
+                            old_res = str(fresh.get("result") or "")
+                            clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
+                            h_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
+                            h_prompt = (
+                                build_tag_prompt(team_profile, game_context, old_phase)
+                                + "\n\n"
+                                + build_pro_escalation_addendum(fresh)
+                            )
+                            h_esc_keyframes = 5
+                            h_kwargs: dict[str, Any] = {}
+                            if call_fn_accepts_cancel:
+                                h_kwargs = {"attach_keyframes": True, "keyframe_count": h_esc_keyframes, "clip_dur_sec": clip_sec}
+                            elif call_fn_accepts_keyframe_count:
+                                h_kwargs = {"keyframe_count": h_esc_keyframes}
+                            h_usage: dict[str, Any] = {}
+                            last_call = time.monotonic()
+                            try:
+                                h_res, used_h_model, esc_chain_idx = _call_with_model_ladder(
+                                    chain=esc_active_chain,
+                                    start_idx=esc_chain_idx,
+                                    clip_path=clip_by_id[hid],
+                                    prompt_txt=h_prompt,
+                                    schema_cls=TagSchema,
+                                    thinking_lvl="high",
+                                    fps_val=h_fps,
+                                    usage_dict=h_usage,
+                                    extra_kwargs=h_kwargs,
+                                    stage_num=3,
+                                    stage_label="Pro-Escalate",
+                                    play_id=hid,
+                                    progress_pct=92,
+                                    clip_idx_label=f"escalate play_id={hid}",
+                                    used_list=used_for_stage,
+                                )
+                                rechecked_ids.add(hid)
+                                if h_usage.get("total_tokens") is not None:
+                                    total_tokens += int(h_usage["total_tokens"])
+                                    tokens_seen = True
+                                est_cost_usd += estimate_call_cost_usd(used_h_model, h_usage)
+                                fields = apply_tag_result(fresh, h_res)
+                                db.update_play(hid, fields)
+                                logger.info(
+                                    "Staged pass 3 Pro escalation play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
+                                    hid,
+                                    used_h_model,
+                                    est_cost_usd,
+                                    old_phase,
+                                    old_ptype,
+                                    old_res,
+                                    fields.get("phase") or old_phase,
+                                    fields.get("play_type") or "",
+                                    fields.get("result") or "",
+                                )
+                            except (ga._JobCancelledError, ga.DailyQuotaExhaustedError, BudgetLimitReachedError):
+                                raise
+                            except Exception as h_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Staged pass 3 Pro escalation skipped on play_id=%s: %s",
+                                    hid,
+                                    str(h_exc)[:120],
+                                )
+                except (ga.DailyQuotaExhaustedError, BudgetLimitReachedError) as esc_stop_exc:
+                    escalation_stopped_reason = str(esc_stop_exc)[:220]
+                    logger.warning(
+                        "Staged pass 3.5 stopped early after %d re-check(s): %s",
+                        len(rechecked_ids),
+                        escalation_stopped_reason,
+                    )
+                    if stage_escalate_only and len(rechecked_ids) == 0:
+                        flag_isolated_phase_flips(db, game_id)
+                        escalations_rechecked = len(rechecked_ids)
+                        gc.collect()
+                        if tokens_summary_out is not None:
+                            tokens_summary_out["total_tokens"] = total_tokens
+                            tokens_summary_out["seen"] = tokens_seen
+                            tokens_summary_out["models_used"] = models_used_by_stage
+                            tokens_summary_out["est_cost_usd"] = round(est_cost_usd, 4)
+                            tokens_summary_out["staged_tag_mode"] = mode_cfg["mode"]
+                            tokens_summary_out["escalation_stopped_reason"] = escalation_stopped_reason
+                            tokens_summary_out["escalations_rechecked"] = escalations_rechecked
+                        raise
+                finally:
+                    escalations_rechecked = len(rechecked_ids)
+                    flagged_flips = flag_isolated_phase_flips(db, game_id)
+                    if flagged_flips:
+                        logger.info(
+                            "Staged pass 3 drive check flagged %d isolated Off/Def flip(s): %s",
+                            len(flagged_flips),
+                            flagged_flips,
+                        )
+                    gc.collect()
 
     if tokens_summary_out is not None:
         tokens_summary_out["total_tokens"] = total_tokens
@@ -2943,6 +3108,10 @@ def run_staged_review(
         tokens_summary_out["models_used"] = models_used_by_stage
         tokens_summary_out["est_cost_usd"] = round(est_cost_usd, 4)
         tokens_summary_out["staged_tag_mode"] = mode_cfg["mode"]
+        if escalation_stopped_reason:
+            tokens_summary_out["escalation_stopped_reason"] = escalation_stopped_reason
+        if escalations_rechecked or escalation_stopped_reason:
+            tokens_summary_out["escalations_rechecked"] = escalations_rechecked
     return failed
 
 
@@ -2954,6 +3123,7 @@ def run_staged_review_job(
     stages: list[int],
     *,
     force: bool = False,
+    escalate_only: bool = False,
     staged_tag_mode: str | None = None,
     tracker: Any = None,
     manage_tracker_lifecycle: bool = True,
@@ -2967,7 +3137,8 @@ def run_staged_review_job(
     from backend import gemini_analyzer as ga
     from backend.video import slice_play_clip
 
-    stage_txt = "+".join(str(s) for s in stages)
+    is_esc_only = bool(escalate_only and 3 in stages)
+    stage_txt = "3.5 (Second Look)" if is_esc_only else "+".join(str(s) for s in stages)
     game = db.get_game(game_id)
     try:
         if not game:
@@ -2995,19 +3166,31 @@ def run_staged_review_job(
                 slice_play_clip(video_path, play["start_sec"], play["end_sec"], clip, accurate=False)
                 db.update_play(play["id"], {"clip_path": str(clip)})
             entries.append((play, clip))
-        todo = {s: sum(1 for p, _ in entries if eligible_for_stage(p, s, force)) for s in stages}
-        has_active_batch = 3 in stages and bool(_load_active_batch_state(db, game_id))
-        if not any(todo.values()) and not has_active_batch:
-            if len(stages) == 1:
-                msg, _ = explain_stage_ineligibility([p for p, _ in entries], stages[0], force=force)
-            else:
-                msg = f"Pass {stage_txt}: nothing eligible (run Pass 2 first, or use force=true)."
-            logger.warning("Staged review job #%d game_id=%s skipped: %s", job_id, game_id, msg)
-            db.update_analysis_job(job_id, status="completed", progress_pct=100, message=msg)
-            if tracker and manage_tracker_lifecycle:
-                tracker.complete(message=msg, plays_detected=len(entries))
-            return db.get_analysis_job(job_id)
-        effective_mode = staged_tag_mode or gcfg.get("staged_tag_mode") or "baseline"
+        if is_esc_only:
+            counts = count_stage35_candidates([p for p, _ in entries])
+            if counts["total"] == 0:
+                msg = (
+                    f"Pass {stage_txt}: no candidates found across {counts['s3_live']} Stage-3 live play(s)."
+                )
+                logger.warning("Staged review job #%d game_id=%s skipped: %s", job_id, game_id, msg)
+                db.update_analysis_job(job_id, status="completed", progress_pct=100, message=msg)
+                if tracker and manage_tracker_lifecycle:
+                    tracker.complete(message=msg, plays_detected=len(entries))
+                return db.get_analysis_job(job_id)
+        else:
+            todo = {s: sum(1 for p, _ in entries if eligible_for_stage(p, s, force)) for s in stages}
+            has_active_batch = 3 in stages and bool(_load_active_batch_state(db, game_id))
+            if not any(todo.values()) and not has_active_batch:
+                if len(stages) == 1:
+                    msg, _ = explain_stage_ineligibility([p for p, _ in entries], stages[0], force=force)
+                else:
+                    msg = f"Pass {stage_txt}: nothing eligible (run Pass 2 first, or use force=true)."
+                logger.warning("Staged review job #%d game_id=%s skipped: %s", job_id, game_id, msg)
+                db.update_analysis_job(job_id, status="completed", progress_pct=100, message=msg)
+                if tracker and manage_tracker_lifecycle:
+                    tracker.complete(message=msg, plays_detected=len(entries))
+                return db.get_analysis_job(job_id)
+        effective_mode = "hybrid_pro" if is_esc_only else (staged_tag_mode or gcfg.get("staged_tag_mode") or "baseline")
         db.update_analysis_job(job_id, status="analyzing", progress_pct=55, plays_detected=len(entries),
                                message=f"Pass {stage_txt} [{effective_mode}]: starting on {len(entries)} clip(s)...")
         tok: dict[str, Any] = {}
@@ -3016,8 +3199,8 @@ def run_staged_review_job(
             model_name=gcfg["analysis_model"], rpm_delay_sec=gcfg["analysis_rpm_delay_sec"],
             team_profile=team_profile, game_context=game_context, tracker=tracker,
             manage_tracker_lifecycle=manage_tracker_lifecycle, sleep_fn=sleep_fn, force=force,
-            staged_tag_mode=effective_mode, stage_call_fn=stage_call_fn, batch_runner_fn=batch_runner_fn,
-            tokens_summary_out=tok,
+            escalate_only=is_esc_only, staged_tag_mode=effective_mode, stage_call_fn=stage_call_fn,
+            batch_runner_fn=batch_runner_fn, tokens_summary_out=tok,
         )
         if 4 in stages:
             from backend.down_distance import recompute_all_calculated_dd
@@ -3039,9 +3222,11 @@ def run_staged_review_job(
             if len(stages) == 1
             else ", ".join(f"S{s}={_stage_model_label(s)}" for s in stages)
         )
-        final = f"Pass {stage_txt} complete via {model_label}{tok_note}" + (
+        recheck_note = f", rechecked={tok['escalations_rechecked']}" if is_esc_only and tok.get("escalations_rechecked") is not None else ""
+        esc_stop_note = f" [Pass 3.5 stopped early: {tok['escalation_stopped_reason']}]" if tok.get("escalation_stopped_reason") else ""
+        final = f"Pass {stage_txt} complete via {model_label}{recheck_note}{tok_note}" + (
             f" ({len(failed)} clip(s) flagged: {failed})." if failed else "."
-        )
+        ) + esc_stop_note
         db.update_analysis_job(job_id, status="completed", progress_pct=100, message=final)
         if tracker and manage_tracker_lifecycle:
             tracker.complete(message=final, plays_detected=len(entries))

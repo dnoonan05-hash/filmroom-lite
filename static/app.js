@@ -2464,7 +2464,7 @@
     box.classList.remove("hidden");
   }
 
-  async function runReviewStage(stage, forceOverride = null) {
+  async function runReviewStage(stage, forceOverride = null, escalateOnly = false) {
     clearReviewStageAlert();
     if (!state.activeGameId) {
       const msg = "Select a game first before running a review pass.";
@@ -2472,29 +2472,32 @@
       showToast(msg, true);
       return;
     }
-    const force =
-      forceOverride !== null
+    const force = escalateOnly
+      ? false
+      : forceOverride !== null
         ? Boolean(forceOverride)
         : Boolean($("chkReviewStageForce")?.checked);
     const modeSel = $("selStagedTagMode");
-    const modeVal = stage === 3 && modeSel && modeSel.value ? modeSel.value : "";
+    const modeVal = !escalateOnly && stage === 3 && modeSel && modeSel.value ? modeSel.value : "";
     const qsParams = new URLSearchParams();
+    if (escalateOnly) qsParams.set("escalate_only", "true");
     if (force) qsParams.set("force", "true");
     if (modeVal) qsParams.set("staged_tag_mode", modeVal);
     const qs = qsParams.toString() ? `?${qsParams.toString()}` : "";
+    const stageLabel = escalateOnly ? "Pass 3.5 (Second Look)" : `Pass ${stage}`;
     try {
       const job = await api(`/api/games/${state.activeGameId}/review-stage/${stage}${qs}`, { method: "POST" });
-      showToast(`Pass ${stage} started on ${job.eligible_count} clip(s)${modeVal ? ` (${modeVal})` : ""}${force ? " (force)" : ""}...`);
+      showToast(`${stageLabel} started on ${job.eligible_count} clip(s)${modeVal ? ` (${modeVal})` : ""}${force ? " (force)" : ""}...`);
       state.wasPipelineActive = true;
       updateAnalysisBanner(job);
       startPipelinePolling();
       startJobPolling();
       await pollPipelineStatusOnce();
     } catch (err) {
-      const detail = err?.detail || err?.message || `Pass ${stage} request failed`;
-      const prefix = err?.status ? `Pass ${stage} (${err.status}): ` : `Pass ${stage}: `;
-      console.error("Review stage request failed:", { stage, force, status: err?.status, detail });
-      const canForce = !force && /force/i.test(detail);
+      const detail = err?.detail || err?.message || `${stageLabel} request failed`;
+      const prefix = err?.status ? `${stageLabel} (${err.status}): ` : `${stageLabel}: `;
+      console.error("Review stage request failed:", { stage, force, escalateOnly, status: err?.status, detail });
+      const canForce = !escalateOnly && !force && /force/i.test(detail);
       showReviewStageAlert(`${prefix}${detail}`, { stage, canForce });
       showToast(detail, true);
     }
@@ -2535,6 +2538,7 @@
         startVeoSyncPolling();
       } else if (rp.action === "review_stage" && rp.game_id) {
         const qs = new URLSearchParams();
+        if (rp.escalate_only) qs.set("escalate_only", "true");
         if (rp.force) qs.set("force", "true");
         if (rp.staged_tag_mode) qs.set("staged_tag_mode", rp.staged_tag_mode);
         const qsStr = qs.toString() ? `?${qs.toString()}` : "";
@@ -3203,7 +3207,7 @@
     // Gemini & Storage buttons
     $("btnRunGemini").addEventListener("click", startGeminiAnalysis);
     document.querySelectorAll(".btn-review-stage").forEach((b) => {
-      b.addEventListener("click", () => runReviewStage(Number(b.dataset.stage)));
+      b.addEventListener("click", () => runReviewStage(Number(b.dataset.stage), null, b.dataset.escalateOnly === "1"));
     });
     if ($("btnResumeStage2")) {
       $("btnResumeStage2").addEventListener("click", resumeStage2Analysis);

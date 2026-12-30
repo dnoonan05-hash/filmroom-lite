@@ -1448,9 +1448,31 @@ def is_rate_limit_error(exc: Exception) -> bool:
     return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "RATE LIMIT" in msg
 
 
+def is_project_billing_or_spending_cap_error(exc: Exception) -> bool:
+    """Return True when Gemini reports a project-wide billing/spending cap or quota exhaustion."""
+    upper = str(exc).upper()
+    is_quota_code = is_rate_limit_error(exc) or any(
+        tok in upper for tok in ("429", "RESOURCE_EXHAUSTED", "403")
+    )
+    if not is_quota_code:
+        return False
+    return any(
+        tok in upper
+        for tok in (
+            "SPENDING CAP",
+            "EXCEEDED ITS SPENDING",
+            "YOUR PROJECT HAS EXCEEDED",
+            "CHECK YOUR PLAN AND BILLING",
+            "BILLING ACCOUNT",
+            "PROJECT QUOTA EXCEEDED",
+            "EXCEEDED YOUR CURRENT QUOTA",
+        )
+    )
+
+
 def is_daily_quota_exhausted_error(exc: Exception) -> bool:
     """Return True when a 429 error indicates daily quota exhaustion rather than a transient RPM spike."""
-    if isinstance(exc, DailyQuotaExhaustedError):
+    if isinstance(exc, DailyQuotaExhaustedError) or is_project_billing_or_spending_cap_error(exc):
         return True
     msg = str(exc)
     upper = msg.upper()
@@ -3529,6 +3551,10 @@ def run_gemini_analysis_job(
                 f"(processing={effective_vproc_mode}{combined_tokens_note}){ctx_note}. "
                 "Temporary proxy segments cleaned up."
             )
+
+        esc_stop = str(stage2_tokens_summary.get("escalation_stopped_reason") or "").strip()
+        if esc_stop:
+            final_msg = f"{final_msg} [Pass 3.5 stopped early: {esc_stop}]"
 
         job_succeeded = True
         cleanup_proxy_dir(proxy_dir)

@@ -1414,13 +1414,18 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         stage: int,
         background_tasks: BackgroundTasks,
         force: bool = Query(default=False),
+        escalate_only: bool = Query(default=False),
         staged_tag_mode: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        """Run ONE staged AI pass: 2=verify (real play + offense/defense), 3=run/pass + result, 4=down & distance."""
+        """Run ONE staged AI pass: 2=verify (real play + offense/defense), 3=run/pass + result, 4=down & distance.
+
+        Pass `stage=3&escalate_only=true` to run only Pass 3.5 (Second Look) deep re-checks on existing Stage 3 plays.
+        """
         from backend.config import VALID_STAGED_TAG_MODES
         from backend.staged_review import (
             STAGE_LABELS,
             _load_active_batch_state,
+            count_stage35_candidates,
             eligible_for_stage,
             explain_stage_ineligibility,
             run_staged_review_job,
@@ -1428,6 +1433,10 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
 
         if stage not in STAGE_LABELS:
             detail = f"Invalid stage {stage}: stage must be 2, 3, or 4."
+            logger.warning("POST /api/games/%s/review-stage/%s rejected (400): %s", game_id, stage, detail)
+            raise HTTPException(status_code=400, detail=detail)
+        if escalate_only and stage != 3:
+            detail = "escalate_only=true is only supported for stage 3 (Pass 3.5: Second Look)."
             logger.warning("POST /api/games/%s/review-stage/%s rejected (400): %s", game_id, stage, detail)
             raise HTTPException(status_code=400, detail=detail)
         tag_mode_override: str | None = None
@@ -1447,6 +1456,61 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             logger.warning("POST /api/games/%s/review-stage/%s rejected (400): %s", game_id, stage, detail)
             raise HTTPException(status_code=400, detail=detail)
         plays = db.list_plays(game_id)
+        if stage == 3 and escalate_only:
+            counts = count_stage35_candidates(plays)
+            if counts["s3_live"] == 0:
+                detail = "No Stage 3 live plays found for Pass 3.5 (Second Look). Run Pass 3 first."
+                logger.warning("POST /api/games/%s/review-stage/3?escalate_only=true rejected (400): %s", game_id, detail)
+                raise HTTPException(status_code=400, detail=detail)
+            if counts["total"] == 0:
+                detail = (
+                    f"No Pass 3.5 (Second Look) candidates found across {counts['s3_live']} live play(s) "
+                    "(0 possession flips, 0 unverified TDs/INTs, 0 flagged/low-confidence plays)."
+                )
+                logger.warning("POST /api/games/%s/review-stage/3?escalate_only=true rejected (400): %s", game_id, detail)
+                raise HTTPException(status_code=400, detail=detail)
+            queue_msg = (
+                f"Queued Pass 3.5 (Second Look) for {counts['total']} candidate play(s) "
+                f"({counts['flips']} flip, {counts['tds']} TD, {counts['ints']} INT, {counts['hard']} flagged)..."
+            )
+            logger.info("POST /api/games/%s/review-stage/3?escalate_only=true %s", game_id, queue_msg)
+            job = db.create_analysis_job(game_id, message=queue_msg)
+            tracker.start(
+                job_type="resume_stage2",
+                title=f"{game['title']} (Pass 3.5: Second Look)",
+                game_id=game_id,
+                stage="analyzing",
+                message=queue_msg,
+                enabled_pills=["analyze", "cleanup"],
+                retry_payload={
+                    "action": "review_stage",
+                    "game_id": game_id,
+                    "stage": 3,
+                    "force": False,
+                    "escalate_only": True,
+                    "staged_tag_mode": "hybrid_pro",
+                },
+            )
+            background_tasks.add_task(
+                run_staged_review_job,
+                db,
+                cfg,
+                game_id,
+                job["id"],
+                [3],
+                force=False,
+                escalate_only=True,
+                staged_tag_mode="hybrid_pro",
+                tracker=tracker,
+                manage_tracker_lifecycle=True,
+            )
+            return {
+                **job,
+                "eligible_count": counts["total"],
+                "candidates": counts,
+                "escalate_only": True,
+                "pipeline": tracker.snapshot(),
+            }
         eligible = [p for p in plays if eligible_for_stage(p, stage, force)]
         active_batch = _load_active_batch_state(db, game_id) if stage == 3 else None
         if not eligible and not active_batch:
