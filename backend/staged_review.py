@@ -1662,14 +1662,33 @@ def build_possession_flip_addendum(cur_phase: str, next_phase: str, play_type: s
     return (
         f"POSSESSION-FLIP RE-CHECK (CRITICAL): This play was initially tagged `{cur_phase} / {play_type} / {result}`, "
         f"yet the very next live play flips possession to `{next_phase}`. In American football, possession almost only flips "
-        "on a PUNT, TURNOVER (INT/Fumble), 4TH-DOWN STOP, or SCORE (or if Offense/Defense jersey colors were misread).\n"
+        "on a PUNT, TURNOVER (INT/Fumble), 4TH-DOWN TURNOVER ON DOWNS (including a 4th-down Incomplete Pass or stop), "
+        "or SCORE (or if Offense/Defense jersey colors were misread).\n"
         "Re-examine this clip carefully from 0.0s to the end:\n"
         "1. Is this actually a PUNT? Count the painted 5-yard stripes pre-snap (lone deep player 2-3 stripes / 10-15 yds back, "
         "NO RB beside him), watch for all ~10 players sprinting 25-40 yds downfield with NO backfield handoff and NO tackle pile, "
         "sideline raising hands/pointing, and both units jogging off to swap sides -> tag phase=\"Special Teams\", play_type=\"Punt\".\n"
-        "2. Is this a TURNOVER (INT or Fumble)? Check for field-direction reversal and celebration.\n"
-        "3. Could it be a genuine 4th-down stop or Off/Def jersey misread? Only keep the original tag if you clearly see "
+        "2. Is this a 4th-down Incomplete Pass? If the play is a shotgun/spread pass with WRs running routes (especially into the endzone) "
+        "and NO lone punter standing 2-3 five-yard stripes deep behind a tight shield, KEEP it as `Pass / Incomplete` — "
+        "NEVER force a normal Incomplete Pass into a `Punt`!\n"
+        "3. Is this a TURNOVER (INT or Fumble)? Check for field-direction reversal and celebration.\n"
+        "4. Could it be a genuine 4th-down stop or Off/Def jersey misread? Only keep the original tag if you clearly see "
         "a real handoff/pass and tackle."
+    )
+
+
+def build_next_play_flip_addendum(prev_phase: str, cur_phase: str, play_type: str, result: str) -> str:
+    """Build a targeted Pass 3 re-check addendum for the play RIGHT AFTER an unexplained flip boundary."""
+    return (
+        f"BOUNDARY-NEXT RE-CHECK (CRITICAL): The immediately preceding live play stayed `{prev_phase}` with a normal Gain/Complete, "
+        f"yet this play was initially tagged `{cur_phase} / {play_type} / {result}` and marks the start of the `{cur_phase}` drive. "
+        "Because possession flipped RIGHT here, check whether THIS clip itself was actually the transition play:\n"
+        "1. Was this actually a `Punt` or `Kickoff` whose jersey color was misread as `" + cur_phase + "`? "
+        "Count the painted 5-yard stripes pre-snap (lone deep player 2-3 stripes / 10-15 yds back, NO RB beside him), "
+        "look for all ~10 players sprinting 25-40 yds downfield with NO backfield handoff and NO tackle pile -> "
+        "tag phase=\"Special Teams\", play_type=\"Punt\" (or \"Kickoff\").\n"
+        "2. Only keep the original `" + cur_phase + "` scrimmage tag if you clearly see a standard 1-stripe shotgun/under-center snap "
+        "and normal run/pass play."
     )
 
 
@@ -2359,11 +2378,13 @@ def run_staged_review(
                         + "\n\n"
                         + build_possession_flip_addendum(cur_phase, next_phase, old_ptype, old_res)
                     )
+                    esc_thinking = "high" if mode_cfg["use_pro_escalation"] else thinking
+                    esc_keyframes = 5 if mode_cfg["use_pro_escalation"] else keyframe_count
                     re_kwargs: dict[str, Any] = {}
                     if call_fn_accepts_cancel:
-                        re_kwargs = {"attach_keyframes": True, "keyframe_count": keyframe_count, "clip_dur_sec": clip_sec}
+                        re_kwargs = {"attach_keyframes": True, "keyframe_count": esc_keyframes, "clip_dur_sec": clip_sec}
                     elif call_fn_accepts_keyframe_count:
-                        re_kwargs = {"keyframe_count": keyframe_count}
+                        re_kwargs = {"keyframe_count": esc_keyframes}
                     re_usage: dict[str, Any] = {}
                     last_call = time.monotonic()
                     try:
@@ -2374,7 +2395,7 @@ def run_staged_review(
                                 clip_path=clip_by_id[cid],
                                 prompt_txt=re_prompt,
                                 schema_cls=TagSchema,
-                                thinking_lvl=thinking,
+                                thinking_lvl=esc_thinking,
                                 fps_val=re_fps,
                                 usage_dict=re_usage,
                                 extra_kwargs=re_kwargs,
@@ -2413,11 +2434,12 @@ def run_staged_review(
                         new_phase = str(fields.get("phase") or fresh.get("phase") or "")
                         new_ptype = str(fields.get("play_type") or "")
                         new_res = str(fields.get("result") or "")
-                        if (
+                        still_unexplained = (
                             new_phase == cur_phase
                             and new_ptype not in SPECIAL_TEAMS_PLAY_TYPES
                             and new_res in ("Gain", "Complete")
-                        ):
+                        )
+                        if still_unexplained:
                             fields["needs_review"] = 1
                             fields["notes"] = _append_note(
                                 str(fields.get("notes") or ""),
@@ -2436,6 +2458,121 @@ def run_staged_review(
                             new_ptype,
                             new_res,
                         )
+                        # If cur_p stayed a normal Gain/Complete, also check next_p in case the Punt itself
+                        # was misread as the incoming team's phase (e.g. #10 misread as Offense after #09 Defense).
+                        nid = int(next_p["id"])
+                        if (
+                            still_unexplained
+                            and nid in processed_ids
+                            and nid in clip_by_id
+                            and nid not in rechecked_ids
+                            and str(next_p.get("status") or "").strip().lower() != "confirmed"
+                            and not cancelled()
+                            and (max_job_cost_usd <= 0.0 or est_cost_usd < max_job_cost_usd)
+                        ):
+                            if last_call is not None and rpm_delay_sec > 0:
+                                nw_sec = rpm_delay_sec - (time.monotonic() - last_call)
+                                if nw_sec > 0.05:
+                                    ga._sleep_with_cancel(nw_sec, sleep_fn, tracker=tracker)
+                            n_fresh = db.get_play(nid) or next_p
+                            n_old_phase = str(n_fresh.get("phase") or "")
+                            n_old_ptype = str(n_fresh.get("play_type") or "")
+                            n_old_res = str(n_fresh.get("result") or "")
+                            n_clip_sec = max(0.5, float(n_fresh["end_sec"]) - float(n_fresh["start_sec"]))
+                            n_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if n_clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
+                            n_prompt = (
+                                build_tag_prompt(team_profile, game_context, n_old_phase)
+                                + "\n\n"
+                                + build_next_play_flip_addendum(cur_phase, n_old_phase, n_old_ptype, n_old_res)
+                            )
+                            n_kwargs: dict[str, Any] = {}
+                            if call_fn_accepts_cancel:
+                                n_kwargs = {"attach_keyframes": True, "keyframe_count": esc_keyframes, "clip_dur_sec": n_clip_sec}
+                            elif call_fn_accepts_keyframe_count:
+                                n_kwargs = {"keyframe_count": esc_keyframes}
+                            n_usage: dict[str, Any] = {}
+                            last_call = time.monotonic()
+                            try:
+                                if mode_cfg["use_pro_escalation"]:
+                                    n_res, used_n_model, esc_chain_idx = _call_with_model_ladder(
+                                        chain=esc_active_chain,
+                                        start_idx=esc_chain_idx,
+                                        clip_path=clip_by_id[nid],
+                                        prompt_txt=n_prompt,
+                                        schema_cls=TagSchema,
+                                        thinking_lvl=esc_thinking,
+                                        fps_val=n_fps,
+                                        usage_dict=n_usage,
+                                        extra_kwargs=n_kwargs,
+                                        stage_num=3,
+                                        stage_label="Flip-Next-Escalate",
+                                        play_id=nid,
+                                        progress_pct=90,
+                                        clip_idx_label=f"flip-next play_id={nid}",
+                                        used_list=used_for_stage,
+                                    )
+                                else:
+                                    n_res, used_n_model, chain_idx = _call_with_model_ladder(
+                                        chain=active_chain,
+                                        start_idx=chain_idx,
+                                        clip_path=clip_by_id[nid],
+                                        prompt_txt=n_prompt,
+                                        schema_cls=TagSchema,
+                                        thinking_lvl=thinking,
+                                        fps_val=n_fps,
+                                        usage_dict=n_usage,
+                                        extra_kwargs=n_kwargs,
+                                        stage_num=3,
+                                        stage_label="Flip-Next-Recheck",
+                                        play_id=nid,
+                                        progress_pct=90,
+                                        clip_idx_label=f"flip-next play_id={nid}",
+                                        used_list=used_for_stage,
+                                    )
+                                rechecked_ids.add(nid)
+                                if n_usage.get("total_tokens") is not None:
+                                    total_tokens += int(n_usage["total_tokens"])
+                                    tokens_seen = True
+                                est_cost_usd += estimate_call_cost_usd(used_n_model, n_usage)
+                                n_fields = apply_tag_result(n_fresh, n_res)
+                                db.update_play(nid, n_fields)
+                                n_new_phase = str(n_fields.get("phase") or n_old_phase)
+                                n_new_ptype = str(n_fields.get("play_type") or "")
+                                n_new_res = str(n_fields.get("result") or "")
+                                if (
+                                    n_new_ptype in SPECIAL_TEAMS_PLAY_TYPES
+                                    or n_new_res in ("INT", "Fumble", "TD")
+                                ):
+                                    cur_after = db.get_play(cid) or {}
+                                    cleaned_cur_notes = _strip_check_poss_flip_note(str(cur_after.get("notes") or ""))
+                                    cur_upd: dict[str, Any] = {"notes": cleaned_cur_notes}
+                                    if (
+                                        str(cur_after.get("play_type") or "") != "Unknown"
+                                        and "[Check Off/Def:" not in cleaned_cur_notes
+                                        and "[Check TD:" not in cleaned_cur_notes
+                                    ):
+                                        cur_upd["needs_review"] = 0
+                                    db.update_play(cid, cur_upd)
+                                logger.info(
+                                    "Staged pass 3 boundary-next re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
+                                    nid,
+                                    used_n_model,
+                                    est_cost_usd,
+                                    n_old_phase,
+                                    n_old_ptype,
+                                    n_old_res,
+                                    n_new_phase,
+                                    n_new_ptype,
+                                    n_new_res,
+                                )
+                            except (ga._JobCancelledError, ga.DailyQuotaExhaustedError):
+                                raise
+                            except Exception as n_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Staged pass 3 boundary-next re-check skipped on play_id=%s: %s",
+                                    nid,
+                                    str(n_exc)[:120],
+                                )
                     except (ga._JobCancelledError, ga.DailyQuotaExhaustedError):
                         raise
                     except Exception as re_exc:  # noqa: BLE001
@@ -2475,11 +2612,13 @@ def run_staged_review(
                         + "\n\n"
                         + build_unverified_td_addendum(fresh, next_p)
                     )
+                    td_esc_thinking = "high" if mode_cfg["use_pro_escalation"] else thinking
+                    td_esc_keyframes = 5 if mode_cfg["use_pro_escalation"] else keyframe_count
                     td_kwargs: dict[str, Any] = {}
                     if call_fn_accepts_cancel:
-                        td_kwargs = {"attach_keyframes": True, "keyframe_count": keyframe_count, "clip_dur_sec": clip_sec}
+                        td_kwargs = {"attach_keyframes": True, "keyframe_count": td_esc_keyframes, "clip_dur_sec": clip_sec}
                     elif call_fn_accepts_keyframe_count:
-                        td_kwargs = {"keyframe_count": keyframe_count}
+                        td_kwargs = {"keyframe_count": td_esc_keyframes}
                     td_usage: dict[str, Any] = {}
                     last_call = time.monotonic()
                     try:
@@ -2490,7 +2629,7 @@ def run_staged_review(
                                 clip_path=clip_by_id[tid],
                                 prompt_txt=td_prompt,
                                 schema_cls=TagSchema,
-                                thinking_lvl=thinking,
+                                thinking_lvl=td_esc_thinking,
                                 fps_val=td_fps,
                                 usage_dict=td_usage,
                                 extra_kwargs=td_kwargs,
@@ -2585,11 +2724,12 @@ def run_staged_review(
                             + "\n\n"
                             + build_pro_escalation_addendum(fresh)
                         )
+                        h_esc_keyframes = 5
                         h_kwargs: dict[str, Any] = {}
                         if call_fn_accepts_cancel:
-                            h_kwargs = {"attach_keyframes": True, "keyframe_count": keyframe_count, "clip_dur_sec": clip_sec}
+                            h_kwargs = {"attach_keyframes": True, "keyframe_count": h_esc_keyframes, "clip_dur_sec": clip_sec}
                         elif call_fn_accepts_keyframe_count:
-                            h_kwargs = {"keyframe_count": keyframe_count}
+                            h_kwargs = {"keyframe_count": h_esc_keyframes}
                         h_usage: dict[str, Any] = {}
                         last_call = time.monotonic()
                         try:
@@ -2599,7 +2739,7 @@ def run_staged_review(
                                 clip_path=clip_by_id[hid],
                                 prompt_txt=h_prompt,
                                 schema_cls=TagSchema,
-                                thinking_lvl=thinking,
+                                thinking_lvl="high",
                                 fps_val=h_fps,
                                 usage_dict=h_usage,
                                 extra_kwargs=h_kwargs,

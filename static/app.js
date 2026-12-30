@@ -1848,8 +1848,8 @@
     const tagModeLabels = {
       baseline: "Baseline (5fps + 2 stills, Flash)",
       hybrid: "Hybrid (2fps + 5 stills, Flash)",
-      hybrid_pro: "5fps + 2 stills, 2.5 Pro on hard clips",
-      hybrid_pro_batch: "5fps + 2 stills, 2.5 Pro + Batch Overnight (50% off)",
+      hybrid_pro: "5fps + 2 stills, high-thinking + 5 stills on hard clips",
+      hybrid_pro_batch: "5fps + 2 stills, high-thinking + Batch Overnight (50% off)",
     };
     const maxTrialSec = Number(h.max_trial_seconds || 0);
     const fmtTrialCap = (sec) =>

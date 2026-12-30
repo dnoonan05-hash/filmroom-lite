@@ -32,7 +32,7 @@ DEFAULT_STAGED_THINKING_S4 = "medium"
 DEFAULT_STAGED_MODEL_S2 = "models/gemini-3.5-flash-lite"
 DEFAULT_STAGED_MODEL_S3 = "models/gemini-3.8-flash,models/gemini-3.6-flash,models/gemini-3.5-flash-lite"
 DEFAULT_STAGED_MODEL_S3_ESCALATE = (
-    "models/gemini-2.5-pro,models/gemini-3.8-flash,models/gemini-3.6-flash,models/gemini-3.5-flash-lite"
+    "models/gemini-3.8-flash,models/gemini-3.6-flash,models/gemini-3.5-flash-lite"
 )
 DEFAULT_STAGED_MODEL_S4 = "models/gemini-3.5-flash-lite"
 DEFAULT_STAGED_TAG_MODE = "baseline"

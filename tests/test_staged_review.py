@@ -851,11 +851,11 @@ def test_longer_trials_orphan_whistle_presnap_set_and_drive_coherence(tmp_path: 
     )
     assert len(subset_prompts) == 1 and "Previous live play context" not in subset_prompts[0]
 
-    # 5) Speed buttons include 2x, 3x, 4x; cache-buster bumped to 20261230b
+    # 5) Speed buttons include 2x, 3x, 4x; cache-buster bumped to 20261230c
     assert 'data-speed="2">2x<' in html
     assert 'data-speed="3">3x<' in html
     assert 'data-speed="4">4x<' in html
-    assert "?v=20261230b" in html
+    assert "?v=20261230c" in html
 
     # 6) Calm-rewind catches a real snap burst occurring 2.0s after a huddle-break clip settles into calm
     diffs_h = np.full(40 * fps, 2.0, dtype=np.float32)  # calm baseline = 2.0
@@ -1056,23 +1056,24 @@ def test_staged_tag_modes_hybrid_pro_and_overnight_batch(tmp_path: Path, monkeyp
     )
     assert seen_h == [(2, 5)]
 
-    # 4) hybrid_pro escalates possession flip AND low-confidence clip to models/gemini-2.5-pro (with 404 step-down, no double escalation)
+    # 4) hybrid_pro escalates possession flip AND low-confidence clip to 3.8-flash (high thinking + 5 stills), with 404 step-down and no double escalation
+    assert "NEVER force a normal Incomplete Pass into a" in sr.build_possession_flip_addendum("Offense", "Defense", "Pass", "Incomplete")
     sr.clear_model_quota_cooldowns()
     db_p = Database(tmp_path / "pro.db")
     settings, g, entries = _mk(db_p, tmp_path, n=4)
     for idx_e, (p, _) in enumerate(entries):
         db_p.update_play(p["id"], {"start_sec": 100.0 + idx_e * 45.0, "end_sec": 110.0 + idx_e * 45.0, "review_stages": "2", "phase": "Defense"})
     job_p = db_p.create_analysis_job(g["id"])
-    calls_p: list[tuple[str, str, bool, bool]] = []
+    calls_p: list[tuple[str, str, bool, bool, str, int | None]] = []
 
     def pro_stub(**kw):
         stem = Path(kw["clip_path"]).stem
         m = kw["model_name"]
         is_flip = "POSSESSION-FLIP RE-CHECK" in kw["prompt"]
         is_esc = "PRO SECOND-OPINION ESCALATION" in kw["prompt"]
-        calls_p.append((stem, m, is_flip, is_esc))
-        if m == "models/gemini-2.5-pro":
-            raise RuntimeError("404 NOT_FOUND: gemini-2.5-pro unavailable")
+        calls_p.append((stem, m, is_flip, is_esc, kw["thinking_level"], kw.get("keyframe_count")))
+        if (is_flip or is_esc) and m == "models/gemini-3.8-flash":
+            raise RuntimeError("404 NOT_FOUND: simulated escalation 404")
         if stem == "c0":
             if is_esc:
                 return {"pre_snap_set": "shotgun", "phase": "Defense", "play_type": "Screen", "result": "Loss", "direction": "Left", "yards_gained": -2, "confidence": 0.92}
@@ -1091,13 +1092,47 @@ def test_staged_tag_modes_hybrid_pro_and_overnight_batch(tmp_path: Path, monkeyp
     )
     assert failed_p == []
     assert tok_p["staged_tag_mode"] == "hybrid_pro"
-    # c1 escalated via flip (steps down 2.5-pro -> 3.8-flash), NOT double-escalated by hard check; c0 goes straight to 3.8-flash
-    assert ("c1", "models/gemini-2.5-pro", True, False) in calls_p
-    assert ("c1", "models/gemini-3.8-flash", True, False) in calls_p
+    # c1 escalated via flip (high thinking + 5 stills; steps down 3.8-flash -> 3.6-flash), NOT double-escalated by hard check
+    assert ("c1", "models/gemini-3.8-flash", True, False, "high", 5) in calls_p
+    assert ("c1", "models/gemini-3.6-flash", True, False, "high", 5) in calls_p
     assert not any(c[0] == "c1" and c[3] for c in calls_p)
-    assert ("c0", "models/gemini-3.8-flash", False, True) in calls_p
+    assert ("c0", "models/gemini-3.6-flash", False, True, "high", 5) in calls_p
     assert db_p.get_play(entries[0][0]["id"])["play_type"] == "Screen"
     assert db_p.get_play(entries[1][0]["id"])["play_type"] == "Punt"
+
+    # 4a) Boundary-next fallback: when cur_p stays Defense Run +10, next_p (misread Offense Pass Inc) gets checked -> Punt & clears cur_p flag
+    sr.clear_model_quota_cooldowns()
+    db_n = Database(tmp_path / "bnext.db")
+    settings, g_n, entries_n = _mk(db_n, tmp_path, n=4)
+    for idx_e, (p, _) in enumerate(entries_n):
+        db_n.update_play(p["id"], {"start_sec": 100.0 + idx_e * 45.0, "end_sec": 110.0 + idx_e * 45.0, "review_stages": "2", "phase": "Defense"})
+    job_n = db_n.create_analysis_job(g_n["id"])
+    bnext_seen: list[tuple[str, bool, bool]] = []
+
+    def bnext_stub(**kw):
+        stem = Path(kw["clip_path"]).stem
+        is_flip = "POSSESSION-FLIP RE-CHECK" in kw["prompt"]
+        is_bnext = "BOUNDARY-NEXT RE-CHECK" in kw["prompt"]
+        bnext_seen.append((stem, is_flip, is_bnext))
+        if stem in ("c0", "c1"):
+            return {"pre_snap_set": "shotgun", "phase": "Defense", "play_type": "Run", "result": "Gain", "direction": "Right", "yards_gained": 10, "confidence": 0.95}
+        if stem == "c2":
+            if is_bnext:
+                return {"pre_snap_set": "punt_deep", "phase": "Special Teams", "play_type": "Punt", "result": "Gain", "direction": "Left", "yards_gained": 35, "confidence": 0.95}
+            return {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "Incomplete", "direction": "Left", "yards_gained": 0, "confidence": 0.85}
+        return {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "Complete", "direction": "Right", "yards_gained": 8, "confidence": 0.95}
+
+    sr.run_staged_review(
+        db=db_n, settings=settings, game_id=g_n["id"], job_id=job_n["id"], entries=entries_n, stages=[3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, staged_tag_mode="hybrid_pro",
+        stage_call_fn=bnext_stub, sleep_fn=lambda _: None,
+    )
+    assert ("c1", True, False) in bnext_seen
+    assert ("c2", False, True) in bnext_seen
+    assert db_n.get_play(entries_n[2][0]["id"])["play_type"] == "Punt"
+    assert db_n.get_play(entries_n[2][0]["id"])["phase"] == "Special Teams"
+    assert "Check possession flip" not in db_n.get_play(entries_n[1][0]["id"])["notes"]
+    assert db_n.get_play(entries_n[1][0]["id"])["needs_review"] == 0
 
     # 4b) Unverified TD followed by regular scrimmage play triggers re-check -> flipped to Incomplete 0 yd
     td_pairs = sr.find_unverified_td_candidates(
@@ -1191,7 +1226,7 @@ def test_staged_tag_modes_hybrid_pro_and_overnight_batch(tmp_path: Path, monkeyp
     )
     assert failed_b == [] and tok_b["staged_tag_mode"] == "hybrid_pro_batch"
     assert sr._load_active_batch_state(db_b, g["id"]) is None
-    assert esc_calls == ["c1:models/gemini-2.5-pro"]
+    assert esc_calls == ["c1:models/gemini-3.8-flash"]
     assert db_b.get_play(entries[1][0]["id"])["play_type"] == "Pass"
     assert db_b.get_play(entries[1][0]["id"])["result"] == "Incomplete"
 
