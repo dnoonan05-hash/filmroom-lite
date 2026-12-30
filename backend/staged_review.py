@@ -1463,6 +1463,7 @@ def run_stage3_batch_pass(
             "JOB_STATE_EXPIRED",
         }
         job_obj = None
+        consecutive_poll_errors = 0
         while True:
             if cancelled():
                 try:
@@ -1472,7 +1473,22 @@ def run_stage3_batch_pass(
                 _clear_active_batch_state(db, game_id)
                 raise ga._JobCancelledError(f"Cancelled overnight Gemini batch {batch_name}.")
 
-            job_obj = client.batches.get(name=batch_name)
+            try:
+                job_obj = client.batches.get(name=batch_name)
+                consecutive_poll_errors = 0
+            except Exception as poll_exc:  # noqa: BLE001
+                consecutive_poll_errors += 1
+                if cancelled() or consecutive_poll_errors > 10:
+                    raise
+                logger.warning(
+                    "Pass 3 Batch poll transient error (%d/10) for %s: %s; retrying in %.0fs",
+                    consecutive_poll_errors,
+                    batch_name,
+                    str(poll_exc)[:120],
+                    max(1.0, float(poll_interval_sec)),
+                )
+                ga._sleep_with_cancel(max(1.0, float(poll_interval_sec)), sleep_fn, tracker=tracker)
+                continue
             state_val = str(getattr(job_obj.state, "value", job_obj.state) or "JOB_STATE_PENDING")
             stats = getattr(job_obj, "completion_stats", None)
             stats_txt = ""
@@ -1553,6 +1569,42 @@ def run_stage3_batch_pass(
                     ga.delete_gemini_file(fname, api_key=settings.gemini_api_key)
                 except Exception:  # noqa: BLE001
                     pass
+
+
+def find_unverified_int_candidates(
+    plays: list[dict[str, Any]],
+    *,
+    exclude_ids: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Find unconfirmed non-Special-Teams INT tags so Pass 3 can double-check INT vs. Punt."""
+    skip = exclude_ids or set()
+    return [
+        p
+        for p in sorted(plays, key=lambda x: (float(x.get("start_sec") or 0.0), int(x.get("id") or 0)))
+        if int(p.get("id") or 0) not in skip
+        and str(p.get("stage2_status") or "").strip().lower() != "dead_ball"
+        and str(p.get("status") or "").strip().lower() != "confirmed"
+        and str(p.get("result") or "").strip() == "INT"
+        and str(p.get("play_type") or "").strip() not in SPECIAL_TEAMS_PLAY_TYPES
+    ]
+
+
+def build_int_vs_punt_addendum(play: dict[str, Any]) -> str:
+    """Build a targeted Pass 3 re-check addendum to distinguish wide-angle Punts from real INTs."""
+    phase = str(play.get("phase") or "Unknown")
+    ptype = str(play.get("play_type") or "Pass")
+    return (
+        f"INT vs. PUNT RE-CHECK (CRITICAL): This play was initially tagged `{phase} / {ptype} / INT`. "
+        "On wide-angle Veo footage, a Punt and an Interception look very similar (deep ball, wide camera pan, "
+        "opposite-jersey player catching it, possession swap).\n"
+        "Re-examine the PRE-SNAP alignment and downfield release carefully:\n"
+        "1. PUNT: lone deep player standing 2 to 3 painted 5-yard stripes (10-15 yds) behind the LOS behind a compact "
+        "7-8 man protection shield (NO RB beside him), gunners pressed wide, NO WRs running normal pass routes, "
+        "and ~10 kicking-team players immediately sprinting downfield in coverage lanes -> "
+        "set phase=\"Special Teams\", play_type=\"Punt\", result=\"Gain\".\n"
+        "2. REAL INT: standard 1-stripe shotgun or under-center offense with WRs running routes and a defender "
+        "breaking on a thrown pass before reversing field -> keep result=\"INT\"."
+    )
 
 
 def find_unverified_td_candidates(
@@ -2690,6 +2742,110 @@ def run_staged_review(
                             "Staged pass 3 unverified-TD re-check skipped on play_id=%s: %s",
                             tid,
                             str(td_exc)[:120],
+                        )
+
+                int_candidates = find_unverified_int_candidates(
+                    db.list_plays(game_id), exclude_ids=rechecked_ids
+                )
+                for cur_p in int_candidates:
+                    iid = int(cur_p["id"])
+                    if iid not in processed_ids or iid not in clip_by_id:
+                        continue
+                    if cancelled():
+                        raise ga._JobCancelledError("Job cancelled by user during INT-vs-Punt re-check.")
+                    if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
+                        logger.warning(
+                            "Staged pass 3 INT-vs-Punt re-check skipped play_id=%s (budget cap reached)",
+                            iid,
+                        )
+                        break
+                    if last_call is not None and rpm_delay_sec > 0:
+                        iw_sec = rpm_delay_sec - (time.monotonic() - last_call)
+                        if iw_sec > 0.05:
+                            ga._sleep_with_cancel(iw_sec, sleep_fn, tracker=tracker)
+                    fresh = db.get_play(iid) or cur_p
+                    old_phase = str(fresh.get("phase") or "")
+                    old_ptype = str(fresh.get("play_type") or "")
+                    old_res = str(fresh.get("result") or "")
+                    clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
+                    int_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
+                    int_prompt = (
+                        build_tag_prompt(team_profile, game_context, old_phase)
+                        + "\n\n"
+                        + build_int_vs_punt_addendum(fresh)
+                    )
+                    int_esc_thinking = "high" if mode_cfg["use_pro_escalation"] else thinking
+                    int_esc_keyframes = 5 if mode_cfg["use_pro_escalation"] else keyframe_count
+                    int_kwargs: dict[str, Any] = {}
+                    if call_fn_accepts_cancel:
+                        int_kwargs = {"attach_keyframes": True, "keyframe_count": int_esc_keyframes, "clip_dur_sec": clip_sec}
+                    elif call_fn_accepts_keyframe_count:
+                        int_kwargs = {"keyframe_count": int_esc_keyframes}
+                    int_usage: dict[str, Any] = {}
+                    last_call = time.monotonic()
+                    try:
+                        if mode_cfg["use_pro_escalation"]:
+                            int_res, used_int_model, esc_chain_idx = _call_with_model_ladder(
+                                chain=esc_active_chain,
+                                start_idx=esc_chain_idx,
+                                clip_path=clip_by_id[iid],
+                                prompt_txt=int_prompt,
+                                schema_cls=TagSchema,
+                                thinking_lvl=int_esc_thinking,
+                                fps_val=int_fps,
+                                usage_dict=int_usage,
+                                extra_kwargs=int_kwargs,
+                                stage_num=3,
+                                stage_label="INT-Escalate",
+                                play_id=iid,
+                                progress_pct=91,
+                                clip_idx_label=f"int play_id={iid}",
+                                used_list=used_for_stage,
+                            )
+                        else:
+                            int_res, used_int_model, chain_idx = _call_with_model_ladder(
+                                chain=active_chain,
+                                start_idx=chain_idx,
+                                clip_path=clip_by_id[iid],
+                                prompt_txt=int_prompt,
+                                schema_cls=TagSchema,
+                                thinking_lvl=thinking,
+                                fps_val=int_fps,
+                                usage_dict=int_usage,
+                                extra_kwargs=int_kwargs,
+                                stage_num=3,
+                                stage_label="INT-Recheck",
+                                play_id=iid,
+                                progress_pct=91,
+                                clip_idx_label=f"int play_id={iid}",
+                                used_list=used_for_stage,
+                            )
+                        rechecked_ids.add(iid)
+                        if int_usage.get("total_tokens") is not None:
+                            total_tokens += int(int_usage["total_tokens"])
+                            tokens_seen = True
+                        est_cost_usd += estimate_call_cost_usd(used_int_model, int_usage)
+                        fields = apply_tag_result(fresh, int_res)
+                        db.update_play(iid, fields)
+                        logger.info(
+                            "Staged pass 3 INT-vs-Punt re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
+                            iid,
+                            used_int_model,
+                            est_cost_usd,
+                            old_phase,
+                            old_ptype,
+                            old_res,
+                            fields.get("phase") or old_phase,
+                            fields.get("play_type") or "",
+                            fields.get("result") or "",
+                        )
+                    except (ga._JobCancelledError, ga.DailyQuotaExhaustedError):
+                        raise
+                    except Exception as int_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Staged pass 3 INT-vs-Punt re-check skipped on play_id=%s: %s",
+                            iid,
+                            str(int_exc)[:120],
                         )
 
                 if mode_cfg["use_pro_escalation"]:

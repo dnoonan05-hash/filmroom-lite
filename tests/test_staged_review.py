@@ -1172,6 +1172,40 @@ def test_staged_tag_modes_hybrid_pro_and_overnight_batch(tmp_path: Path, monkeyp
     fixed_td = db_td.get_play(entries_td[0][0]["id"])
     assert fixed_td["result"] == "Incomplete" and fixed_td["yards_gained"] == 0
 
+    # 4c) INT vs. Punt re-check: unconfirmed Pass/INT gets high-thinking + 5-still re-check -> Punt
+    int_cands = sr.find_unverified_int_candidates(
+        [
+            {"id": 1, "start_sec": 10.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Offense", "play_type": "Pass", "result": "INT"},
+            {"id": 2, "start_sec": 50.0, "stage2_status": "done", "status": "confirmed", "phase": "Offense", "play_type": "Pass", "result": "INT"},
+            {"id": 3, "start_sec": 90.0, "stage2_status": "done", "status": "ai_suggested", "phase": "Offense", "play_type": "Pass", "result": "INT"},
+        ],
+        exclude_ids={3},
+    )
+    assert [p["id"] for p in int_cands] == [1]
+
+    sr.clear_model_quota_cooldowns()
+    db_int = Database(tmp_path / "intpunt.db")
+    settings, g_int, entries_int = _mk(db_int, tmp_path, n=1)
+    db_int.update_play(entries_int[0][0]["id"], {"review_stages": "2", "phase": "Offense"})
+    job_int = db_int.create_analysis_job(g_int["id"])
+    int_seen: list[tuple[bool, str, int | None]] = []
+
+    def int_stub(**kw):
+        is_int_re = "INT vs. PUNT RE-CHECK" in kw["prompt"]
+        int_seen.append((is_int_re, kw["thinking_level"], kw.get("keyframe_count")))
+        if is_int_re:
+            return {"pre_snap_set": "punt_deep", "phase": "Special Teams", "play_type": "Punt", "result": "Gain", "direction": "Right", "yards_gained": 34, "confidence": 0.95}
+        return {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "INT", "direction": "Right", "yards_gained": 0, "confidence": 0.9}
+
+    sr.run_staged_review(
+        db=db_int, settings=settings, game_id=g_int["id"], job_id=job_int["id"], entries=entries_int, stages=[3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={}, staged_tag_mode="hybrid_pro",
+        stage_call_fn=int_stub, sleep_fn=lambda _: None,
+    )
+    assert int_seen == [(False, "medium", 2), (True, "high", 5)]
+    fixed_int = db_int.get_play(entries_int[0][0]["id"])
+    assert fixed_int["phase"] == "Special Teams" and fixed_int["play_type"] == "Punt" and fixed_int["result"] == "Gain"
+
     # 5) hybrid_pro_batch: 50% cost discount, JSONL serializer RFC 4648 base64, post-batch Pro escalation
     sr.clear_model_quota_cooldowns()
     client = genai.Client(api_key="test")
