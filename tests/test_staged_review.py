@@ -228,7 +228,7 @@ def test_kickoff_prompts_sync_phase_and_start_lead_in():
     assert "is_real_play=true" in v_prompt and "pre-snap penalty" in v_prompt.lower()
     assert "Decoy motion vs. Jet Sweep" in t_prompt
     assert "started WIDE near the numbers/sideline" in t_prompt
-    assert "rugby/rollout punter" in t_prompt and "8-15 yds deep" in t_prompt
+    assert "rugby/rollout punter" in t_prompt and "10-15 yds" in t_prompt
     assert "NOBODY is physically tackled" in t_prompt and "BEHIND the original line of scrimmage" in t_prompt
     assert "RELATIVE TO OFFENSE" in t_prompt
     assert "Unit on the ball (offense):" not in t_prompt
@@ -907,3 +907,83 @@ def test_local_camera_pan_telemetry_inline_resize_and_extra_guidelines(tmp_path:
     assert "Turnover (INT / Fumble)" in t_prompt
     assert "play-action bootleg" in t_prompt
     assert "interior OL pulling laterally behind the line" in t_prompt
+
+
+def test_punt_cues_horizon_pan_and_possession_flip_recheck(tmp_path: Path):
+    import numpy as np
+
+    # 1) Horizon-band phase-normalized FFT ignores opposite-moving foreground bench clutter (y>=55%)
+    n_frames, h, w = 12, 135, 240
+    frames = np.zeros((n_frames, h, w), dtype=np.float32)
+    for i in range(n_frames):
+        # Background upper-field stripe shifts LEFT 7px/frame -> camera pans RIGHT
+        bg_col = (150 - i * 7) % w
+        frames[i, 24:62, bg_col : min(w, bg_col + 6)] = 200.0
+        # Near-sideline foreground bench player shifts RIGHT 12px/frame in bottom half (y >= 75)
+        fg_col = (40 + i * 12) % w
+        frames[i, 78:130, fg_col : min(w, fg_col + 24)] = 250.0
+    m_hor = sr.compute_horizontal_pan_metrics(frames)
+    assert m_hor["net_pan_pct"] > 0.28  # 11 * 7 / 240 = +0.3208
+
+    # 2) Moderate sustained pan hint explicitly includes Punt
+    h_mod = sr.format_camera_pan_hint({"frames": 10.0, "net_pan_pct": -0.25, "total_abs_pan_pct": 0.26, "max_step_pct": 0.05})
+    assert "Punt" in h_mod and "left" in h_mod
+
+    # 3) Painted 5-yard stripe and anti-handoff Punt cues appear in Pass 3 prompt
+    t_prompt = sr.build_tag_prompt({}, {}, "")
+    assert "2 to 3 full 5-yard stripes" in t_prompt
+    assert "NEVER hallucinate a 'handoff / Run'" in t_prompt
+    assert "mass downfield release" in t_prompt
+
+    # 4) find_possession_flip_candidates catches sustained flip, skips ST/INT/Fumble/TD/Penalty and 1-play blips
+    sample = [
+        {"id": 1, "start_sec": 10.0, "end_sec": 20.0, "stage2_status": "done", "phase": "Defense", "play_type": "Run", "result": "Gain", "status": "ai_suggested"},
+        {"id": 2, "start_sec": 60.0, "end_sec": 70.0, "stage2_status": "done", "phase": "Defense", "play_type": "Run", "result": "Gain", "status": "ai_suggested"},
+        {"id": 3, "start_sec": 110.0, "end_sec": 120.0, "stage2_status": "done", "phase": "Offense", "play_type": "Pass", "result": "Incomplete", "status": "ai_suggested"},
+        {"id": 4, "start_sec": 150.0, "end_sec": 160.0, "stage2_status": "done", "phase": "Offense", "play_type": "Run", "result": "Gain", "status": "ai_suggested"},
+    ]
+    cands = sr.find_possession_flip_candidates(sample)
+    assert [(a["id"], b["id"]) for a, b in cands] == [(2, 3)]
+    # Explaining plays & 1-play isolated blip are skipped
+    explained = [
+        {**sample[1], "result": "INT"},
+        sample[2],
+    ]
+    assert sr.find_possession_flip_candidates(explained) == []
+    blip = [
+        {"id": 1, "start_sec": 10.0, "end_sec": 20.0, "stage2_status": "done", "phase": "Defense", "play_type": "Run", "result": "Gain", "status": "ai_suggested"},
+        {"id": 2, "start_sec": 50.0, "end_sec": 60.0, "stage2_status": "done", "phase": "Offense", "play_type": "Run", "result": "Gain", "status": "ai_suggested"},
+        {"id": 3, "start_sec": 90.0, "end_sec": 100.0, "stage2_status": "done", "phase": "Defense", "play_type": "Run", "result": "Gain", "status": "ai_suggested"},
+    ]
+    assert sr.find_possession_flip_candidates(blip) == []
+
+    # 5) End-to-end run_staged_review re-checks Defense Run +13 before two Offense plays and upgrades to Special Teams / Punt
+    sr.clear_model_quota_cooldowns()
+    db = Database(tmp_path / "flip.db")
+    settings, g, entries = _mk(db, tmp_path, n=4)
+    for idx_e, (p, _) in enumerate(entries):
+        db.update_play(p["id"], {"start_sec": 100.0 + idx_e * 45.0, "end_sec": 110.0 + idx_e * 45.0, "review_stages": "2", "phase": "Defense"})
+    job = db.create_analysis_job(g["id"])
+    seen: list[tuple[str, bool]] = []
+
+    def flip_stub(**kw):
+        stem = Path(kw["clip_path"]).stem
+        is_recheck = "POSSESSION-FLIP RE-CHECK" in kw["prompt"]
+        seen.append((stem, is_recheck))
+        if stem == "c0":
+            return {"pre_snap_set": "shotgun", "phase": "Defense", "play_type": "Run", "result": "Gain", "direction": "Middle", "yards_gained": 3, "confidence": 0.9}
+        if stem == "c1":
+            if is_recheck:
+                return {"pre_snap_set": "punt_deep", "phase": "Special Teams", "play_type": "Punt", "result": "Gain", "direction": "Middle", "yards_gained": 35, "confidence": 0.95, "notes": "Punt downed downfield"}
+            return {"pre_snap_set": "shotgun", "phase": "Defense", "play_type": "Run", "result": "Gain", "direction": "Left", "yards_gained": 13, "confidence": 0.95, "notes": "Handoff left"}
+        return {"pre_snap_set": "shotgun", "phase": "Offense", "play_type": "Pass", "result": "Complete", "direction": "Right", "yards_gained": 8, "confidence": 0.9}
+
+    failed = sr.run_staged_review(
+        db=db, settings=settings, game_id=g["id"], job_id=job["id"], entries=entries, stages=[3],
+        model_name="m", rpm_delay_sec=0, team_profile={}, game_context={},
+        stage_call_fn=flip_stub, sleep_fn=lambda _: None,
+    )
+    assert failed == []
+    assert seen == [("c0", False), ("c1", False), ("c2", False), ("c3", False), ("c1", True)]
+    upgraded = db.get_play(entries[1][0]["id"])
+    assert upgraded["phase"] == "Special Teams" and upgraded["play_type"] == "Punt" and upgraded["yards_gained"] == 35

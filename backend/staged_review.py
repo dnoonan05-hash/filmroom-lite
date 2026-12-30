@@ -195,8 +195,10 @@ def build_tag_prompt(
         "a dead ball: keep is_dead_ball=false, set play_type=\"Unknown\", result=\"Penalty\", yards_gained=0, and write \"Pre-snap penalty\" in notes.\n"
         "1. PRE-SNAP ALIGNMENT FIRST (`pre_snap_set`, look at seconds 0–3.5s BEFORE the snap!):\n"
         "   - `kickoff_line`: players spread across the full width of the field (NO compact 5-man OL / no LOS).\n"
-        "   - `punt_deep`: a lone player standing 8-15 yds deep behind the center (much deeper than a 4-5 yd shotgun QB), "
-        "compact 7-8 man protection/shield with upbacks, gunners pressed wide 1-on-1/2-on-1 near the numbers, and a lone deep returner downfield.\n"
+        "   - `punt_deep`: count the painted 5-yard field stripes between the LOS and the lone deep backfield player — "
+        "a punt snap puts ONE player 2 to 3 full 5-yard stripes (10-15 yds) deep behind the center with NO running back "
+        "beside him, a compact 7-8 man protection/shield with upbacks, gunners pressed wide 1-on-1/2-on-1 near the numbers, "
+        "and a lone deep returner downfield (vs. a `shotgun` QB who is only 1 five-yard stripe / 4-5 yds deep).\n"
         "   - `fg_pat`: tight line + kneeling holder ~7 yds behind center + kicker aiming at uprights.\n"
         "   - `shotgun`: QB standing 4-6 yds behind center with standard offensive formation.\n"
         "   - `under_center`: QB directly behind center with hands under center.\n"
@@ -214,10 +216,16 @@ def build_tag_prompt(
         "   - Immediate fast lateral pan right off the snap -> strongly consider `WR Screen`, `Swing/Flat Pass`, `Outside Toss`, or `Rollout`.\n"
         "3. SPECIAL TEAMS FIRST (check BEFORE Pass/Run!):\n"
         "   - `Kickoff`: `kickoff_line` sprinting 20+ yds downfield in coverage lanes toward deep returners. NEVER tag a kick return as `Run`.\n"
-        "   - `Punt`: if `pre_snap_set=\"punt_deep\"` OR you see a long snap 12-15 yds straight back, leg swing (including "
-        "rugby/rollout punter moving laterally under pressure), high-arcing ball 25-50+ yds downfield, dramatic 30-50 yd "
-        "camera pan with no LOS tackle, fair-catch wave, or linemen sprinting straight downfield in coverage lanes (NO WRs "
-        "running normal pass routes) = `Punt`, NEVER `Pass / Incomplete` (even if the kick bounces out of bounds or goes untouched!).\n"
+        "   - `Punt`: even when the football is tiny/invisible, wide-angle Veo footage gives unmistakable cues — check ALL of these:\n"
+        "     (a) `pre_snap_set=\"punt_deep\"` (lone player 2-3 painted 5-yard stripes / 10-15 yds deep behind the LOS, NO RB beside him);\n"
+        "     (b) mass downfield release: all ~10 kicking-team players immediately sprint 25-40 yds downfield together while defenders "
+        "turn their backs to the kicker and run downfield with them (NO backfield handoff, NO pocket/pass rush);\n"
+        "     (c) no tackle pile + possession-swap cues: nobody gets tackled (a player slows/slides on a bouncing ball, fair-catch wave, "
+        "or ball bounces OOB), sideline players raise both hands / point downfield, and both units start jogging off to swap Offense <-> Defense;\n"
+        "     (d) long snap 12-15 yds back, leg swing (including rugby/rollout punter moving laterally under pressure), high-arcing ball, or "
+        "sustained 25-50 yd camera pan with no LOS tackle.\n"
+        "     If those cues match = `Punt`, NEVER `Pass / Incomplete`, and NEVER hallucinate a 'handoff / Run' when a lone deep player "
+        "2+ five-yard stripes behind the LOS kicks the ball and both teams sprint 25-40 yds downfield with NO backfield handoff and NO tackle!\n"
         "   - `PAT` / `Special Teams`: `fg_pat` kick toward uprights.\n"
         "4. TACKLE & OUTCOME CHECK (prevents labelling Incomplete Passes or Sacks as Runs!):\n"
         "   - `Sack`: OL retreats to pass-block + QB drops back looking downfield to throw, and defenders tackle the QB "
@@ -286,23 +294,47 @@ def extract_clip_keyframes_jpeg(clip_path: Path, clip_dur_sec: float) -> list[tu
     path = Path(clip_path)
     if not path.is_file() or path.stat().st_size < 1024 or clip_dur_sec <= 0.5:
         return []
-    t_pre = round(min(1.8, max(0.2, clip_dur_sec * 0.25)), 2)
+    t_pre = round(min(2.0, max(0.3, clip_dur_sec * 0.22)), 2)
     t_end = round(max(t_pre + 0.8, min(clip_dur_sec - 1.5, clip_dur_sec * 0.78)), 2)
     if t_end >= clip_dur_sec:
         t_end = round(max(t_pre + 0.2, clip_dur_sec - 0.3), 2)
-    targets = [
-        ("[PRE-SNAP FULL-RES STILL]", t_pre),
-        ("[END-OF-PLAY FULL-RES STILL]", t_end),
-    ]
     stills: list[tuple[str, bytes]] = []
-    for label, ts in targets:
-        cmd = [
+    pre_cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{t_pre:.2f}",
+        "-i",
+        str(path),
+        "-frames:v",
+        "1",
+        "-q:v",
+        "3",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(pre_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10.0)
+        if proc.returncode == 0 and proc.stdout.startswith(b"\xff\xd8"):
+            stills.append(("[PRE-SNAP FULL-RES STILL]", proc.stdout))
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Prefer -sseof -1.2 so keyframe-copied MP4s that run 1-2s past (end_sec - start_sec)
+    # still capture the true end-of-play still instead of mid-flight.
+    end_cmds = [
+        [
             "ffmpeg",
             "-hide_banner",
             "-loglevel",
             "error",
-            "-ss",
-            f"{ts:.2f}",
+            "-sseof",
+            "-1.2",
             "-i",
             str(path),
             "-frames:v",
@@ -314,13 +346,35 @@ def extract_clip_keyframes_jpeg(clip_path: Path, clip_dur_sec: float) -> list[tu
             "-vcodec",
             "mjpeg",
             "-",
-        ]
+        ],
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{t_end:.2f}",
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-q:v",
+            "3",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-",
+        ],
+    ]
+    for cmd in end_cmds:
         try:
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10.0)
         except Exception:  # noqa: BLE001
             continue
         if proc.returncode == 0 and proc.stdout.startswith(b"\xff\xd8"):
-            stills.append((label, proc.stdout))
+            stills.append(("[END-OF-PLAY FULL-RES STILL]", proc.stdout))
+            break
     return stills
 
 
@@ -389,11 +443,11 @@ def transcode_clip_for_inline_upload(
 
 
 def compute_horizontal_pan_metrics(frames: Any) -> dict[str, float]:
-    """Estimate horizontal camera pan from grayscale frames (N, H, W) via 1D FFT cross-correlation.
+    """Estimate horizontal camera pan from grayscale frames (N, H, W) via phase-normalized 1D FFT.
 
-    Uses the column-mean profile over the middle 70% vertically to emphasize sideline/yard-line
-    shift while resisting top-sky/bottom-turf noise. Sign convention: positive `cam_pan_dx` means
-    the camera panned RIGHT (image content shifted LEFT).
+    Uses the upper-field / horizon band (y=18%..48%) so near-sideline bench players cannot corrupt
+    the shift with foreground movement/parallax, plus parabolic sub-pixel peak interpolation.
+    Sign convention: positive `cam_pan_dx` means the camera panned RIGHT (image content shifted LEFT).
     """
     import numpy as np
 
@@ -401,8 +455,8 @@ def compute_horizontal_pan_metrics(frames: Any) -> dict[str, float]:
     if arr.ndim != 3 or arr.shape[0] < 2 or arr.shape[2] < 8:
         return {"frames": float(arr.shape[0]) if arr.ndim == 3 else 0.0, "net_pan_pct": 0.0, "total_abs_pan_pct": 0.0, "max_step_pct": 0.0}
     n_frames, height, width = arr.shape
-    y0 = int(height * 0.15)
-    y1 = max(y0 + 1, int(height * 0.85))
+    y0 = int(height * 0.18)
+    y1 = max(y0 + 1, int(height * 0.48))
     prof = arr[:, y0:y1, :].mean(axis=1)
     prof = prof - prof.mean(axis=1, keepdims=True)
     max_lag = max(4, width // 4)
@@ -417,10 +471,20 @@ def compute_horizontal_pan_metrics(frames: Any) -> dict[str, float]:
         if float(p0.std()) < 1e-3 or float(p1.std()) < 1e-3:
             pan_steps.append(0.0)
             continue
-        corr = np.fft.irfft(np.fft.rfft(p1) * np.conj(np.fft.rfft(p0)), n=width)
+        cps = np.fft.rfft(p1) * np.conj(np.fft.rfft(p0))
+        cps = cps / np.maximum(np.abs(cps), 1e-6)
+        corr = np.fft.irfft(cps, n=width)
         best_pos = int(np.argmax(corr[cand_idx]))
+        best_idx = int(cand_idx[best_pos])
         dx = float(cand_lags[best_pos])
-        pan_steps.append(-dx / float(width))
+        c_m1 = float(corr[(best_idx - 1) % width])
+        c_0 = float(corr[best_idx])
+        c_p1 = float(corr[(best_idx + 1) % width])
+        denom = c_m1 - 2.0 * c_0 + c_p1
+        sub = 0.0
+        if abs(denom) > 1e-9:
+            sub = max(-0.5, min(0.5, 0.5 * (c_m1 - c_p1) / denom))
+        pan_steps.append(-(dx + sub) / float(width))
 
     net_pan_pct = float(sum(pan_steps))
     total_abs_pan_pct = float(sum(abs(s) for s in pan_steps))
@@ -441,23 +505,23 @@ def format_camera_pan_hint(metrics: dict[str, float]) -> str:
     total_abs = float(metrics.get("total_abs_pan_pct", 0.0))
     abs_net = abs(net_pan)
     direction = "right" if net_pan > 0.08 else ("left" if net_pan < -0.08 else "minimal")
-    if abs_net >= 0.45:
+    if abs_net >= 0.38:
         return (
             f"[LOCAL CAMERA PAN TELEMETRY: fast sustained pan {direction} "
             f"(net={net_pan:+.2f}x frame width, total={total_abs:.2f}x). "
             "Consistent with Punt, Kickoff, or Deep Pass — verify visually!]"
         )
-    if total_abs <= 0.18:
+    if total_abs <= 0.14:
         return (
             f"[LOCAL CAMERA PAN TELEMETRY: camera parked near LOS "
             f"(net={net_pan:+.2f}x frame width, total={total_abs:.2f}x). "
             "Consistent with Inside Run, Sack, or short/no-gain pass — verify visually!]"
         )
-    if total_abs >= 0.28:
+    if abs_net >= 0.22 or total_abs >= 0.28:
         return (
-            f"[LOCAL CAMERA PAN TELEMETRY: moderate/lateral pan {direction} "
+            f"[LOCAL CAMERA PAN TELEMETRY: moderate/sustained pan {direction} "
             f"(net={net_pan:+.2f}x frame width, total={total_abs:.2f}x). "
-            "Check for WR Screen, Swing/Flat Pass, Outside Toss, or Rollout — verify visually!]"
+            "Check for Punt (short/angled/OOB), Deep/Flat Pass, WR Screen, Outside Run, or Rollout — verify visually!]"
         )
     return (
         f"[LOCAL CAMERA PAN TELEMETRY: slight pan {direction} "
@@ -468,9 +532,9 @@ def format_camera_pan_hint(metrics: dict[str, float]) -> str:
 def extract_clip_camera_pan_hint(
     clip_path: Path,
     *,
-    fps: int = 4,
-    width: int = 160,
-    height: int = 90,
+    fps: int = 2,
+    width: int = 240,
+    height: int = 135,
 ) -> str:
     """Decode tiny grayscale frames locally via ffmpeg (-threads 1) and return a camera-pan cue."""
     if not shutil.which("ffmpeg"):
@@ -665,6 +729,7 @@ def _add_stage(existing: str, stage: int) -> str:
 _STAGE_ERR_RE = re.compile(r"\s*\[stage\d_error:[^\]]*\]")
 _DEAD_BALL_NOTE_RE = re.compile(r"\s*\[DEAD BALL\][^\n\[]*", re.IGNORECASE)
 _CHECK_OFF_DEF_RE = re.compile(r"\s*\[Check Off/Def:[^\]]*\]", re.IGNORECASE)
+_CHECK_POSS_FLIP_RE = re.compile(r"\s*\[Check possession flip:[^\]]*\]", re.IGNORECASE)
 _LONG_CLIP_NOTE_RE = re.compile(
     r"\s*Long clip \(>\d+s\) - (?:verify boundaries|possible merged plays)\s*\|?",
     re.IGNORECASE,
@@ -681,6 +746,10 @@ def _strip_dead_ball_note(notes: str) -> str:
 
 def _strip_check_off_def_note(notes: str) -> str:
     return re.sub(r"\s{2,}", " ", _CHECK_OFF_DEF_RE.sub(" ", notes or "")).strip()
+
+
+def _strip_check_poss_flip_note(notes: str) -> str:
+    return re.sub(r"\s{2,}", " ", _CHECK_POSS_FLIP_RE.sub(" ", notes or "")).strip()
 
 
 def strip_long_clip_note(notes: str) -> str:
@@ -823,7 +892,7 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
         fields["formation"] = pre_set_map[pre_set]
         fields["formation_source"] = "generic"
 
-    clean_existing = _strip_check_off_def_note(_strip_dead_ball_note(existing_notes))
+    clean_existing = _strip_check_poss_flip_note(_strip_check_off_def_note(_strip_dead_ball_note(existing_notes)))
     if _has(play, 3):
         # On Force re-run, keep Stage 1 / system bracket tags and long-clip notice, replacing the stale Pass 3 text.
         prefixes = re.findall(r"\[[^\]]+\]", clean_existing)
@@ -1036,6 +1105,69 @@ def resolve_stage_model(settings: Any, stage: int, fallback_model: str) -> str:
     """Resolve the primary Gemini model for a specific staged pass (2/3/4), falling back to `fallback_model`."""
     chain = resolve_stage_model_chain(settings, stage, fallback_model)
     return chain[0] if chain else ""
+
+
+def find_possession_flip_candidates(
+    plays: list[dict[str, Any]],
+    *,
+    max_gap_sec: float = 180.0,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Find unexplained sustained Offense <-> Defense flips so Pass 3 can re-verify Punts/Turnovers.
+
+    Skips Special Teams plays, turnovers/scores/penalties, confirmed plays, long gaps (>max_gap_sec),
+    and 1-play isolated blips (which are handled by `flag_isolated_phase_flips()`).
+    """
+    live = sorted(
+        [
+            p
+            for p in plays
+            if str(p.get("stage2_status") or "").strip().lower() != "dead_ball"
+            and str(p.get("phase") or "").strip() in ("Offense", "Defense", "Special Teams")
+        ],
+        key=lambda x: (float(x.get("start_sec") or 0.0), int(x.get("id") or 0)),
+    )
+    explaining_results = {"INT", "Fumble", "TD", "Penalty"}
+    candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for i in range(len(live) - 1):
+        cur_p, next_p = live[i], live[i + 1]
+        if str(cur_p.get("status") or "").strip().lower() == "confirmed":
+            continue
+        cur_phase = str(cur_p.get("phase") or "").strip()
+        next_phase = str(next_p.get("phase") or "").strip()
+        if cur_phase not in ("Offense", "Defense") or next_phase not in ("Offense", "Defense"):
+            continue
+        if cur_phase == next_phase:
+            continue
+        gap = float(next_p.get("start_sec") or 0.0) - float(cur_p.get("end_sec") or 0.0)
+        if gap > max_gap_sec:
+            continue
+        if str(cur_p.get("play_type") or "") in SPECIAL_TEAMS_PLAY_TYPES:
+            continue
+        if str(cur_p.get("result") or "") in explaining_results:
+            continue
+        # Skip 1-play isolated blips (leave to flag_isolated_phase_flips)
+        if i > 0 and str(live[i - 1].get("phase") or "").strip() == next_phase:
+            continue
+        if i + 2 < len(live) and str(live[i + 2].get("phase") or "").strip() == cur_phase:
+            continue
+        candidates.append((cur_p, next_p))
+    return candidates
+
+
+def build_possession_flip_addendum(cur_phase: str, next_phase: str, play_type: str, result: str) -> str:
+    """Build a targeted Pass 3 re-check addendum for an unexplained possession-flip boundary."""
+    return (
+        f"POSSESSION-FLIP RE-CHECK (CRITICAL): This play was initially tagged `{cur_phase} / {play_type} / {result}`, "
+        f"yet the very next live play flips possession to `{next_phase}`. In American football, possession almost only flips "
+        "on a PUNT, TURNOVER (INT/Fumble), 4TH-DOWN STOP, or SCORE (or if Offense/Defense jersey colors were misread).\n"
+        "Re-examine this clip carefully from 0.0s to the end:\n"
+        "1. Is this actually a PUNT? Count the painted 5-yard stripes pre-snap (lone deep player 2-3 stripes / 10-15 yds back, "
+        "NO RB beside him), watch for all ~10 players sprinting 25-40 yds downfield with NO backfield handoff and NO tackle pile, "
+        "sideline raising hands/pointing, and both units jogging off to swap sides -> tag phase=\"Special Teams\", play_type=\"Punt\".\n"
+        "2. Is this a TURNOVER (INT or Fumble)? Check for field-direction reversal and celebration.\n"
+        "3. Could it be a genuine 4th-down stop or Off/Def jersey misread? Only keep the original tag if you clearly see "
+        "a real handoff/pass and tackle."
+    )
 
 
 def flag_isolated_phase_flips(db: Any, game_id: int, max_gap_sec: float = 120.0) -> list[int]:
@@ -1516,6 +1648,102 @@ def run_staged_review(
                 )
 
         if stage == 3:
+            if hasattr(db, "list_plays"):
+                processed_ids = {int(p["id"]) for p, _ in work}
+                clip_by_id = {int(p["id"]): clip for p, clip in entries}
+                flip_candidates = find_possession_flip_candidates(db.list_plays(game_id))
+                for cur_p, next_p in flip_candidates:
+                    cid = int(cur_p["id"])
+                    if cid not in processed_ids or cid not in clip_by_id:
+                        continue
+                    if cancelled():
+                        raise ga._JobCancelledError("Job cancelled by user during possession-flip re-check.")
+                    if max_job_cost_usd > 0.0 and est_cost_usd >= max_job_cost_usd:
+                        logger.warning(
+                            "Staged pass 3 possession-flip re-check skipped play_id=%s (budget cap reached)",
+                            cid,
+                        )
+                        break
+                    if last_call is not None and rpm_delay_sec > 0:
+                        w_sec = rpm_delay_sec - (time.monotonic() - last_call)
+                        if w_sec > 0.05:
+                            ga._sleep_with_cancel(w_sec, sleep_fn, tracker=tracker)
+                    fresh = db.get_play(cid) or cur_p
+                    cur_phase = str(fresh.get("phase") or "")
+                    next_phase = str(next_p.get("phase") or "")
+                    old_ptype = str(fresh.get("play_type") or "")
+                    old_res = str(fresh.get("result") or "")
+                    clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
+                    re_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
+                    re_model = active_chain[chain_idx]
+                    re_prompt = (
+                        build_tag_prompt(team_profile, game_context, cur_phase)
+                        + "\n\n"
+                        + build_possession_flip_addendum(cur_phase, next_phase, old_ptype, old_res)
+                    )
+                    re_kwargs: dict[str, Any] = {}
+                    if call_fn_accepts_cancel:
+                        re_kwargs = {"attach_keyframes": True, "clip_dur_sec": clip_sec, "cancel_check": cancelled}
+                    re_usage: dict[str, Any] = {}
+                    last_call = time.monotonic()
+                    try:
+                        re_res = call_fn(
+                            api_key=settings.gemini_api_key,
+                            model_name=re_model,
+                            clip_path=clip_by_id[cid],
+                            prompt=re_prompt,
+                            schema=TagSchema,
+                            thinking_level=thinking,
+                            fps=re_fps,
+                            usage_out=re_usage,
+                            sleep_fn=cancellable_sleep if tracker is not None else sleep_fn,
+                            **re_kwargs,
+                        )
+                        if re_usage.get("total_tokens") is not None:
+                            total_tokens += int(re_usage["total_tokens"])
+                            tokens_seen = True
+                        est_cost_usd += estimate_call_cost_usd(re_model, re_usage)
+                        fields = apply_tag_result(fresh, re_res)
+                        new_phase = str(fields.get("phase") or fresh.get("phase") or "")
+                        new_ptype = str(fields.get("play_type") or "")
+                        new_res = str(fields.get("result") or "")
+                        if (
+                            new_phase == cur_phase
+                            and new_ptype not in SPECIAL_TEAMS_PLAY_TYPES
+                            and new_res in ("Gain", "Complete")
+                        ):
+                            fields["needs_review"] = 1
+                            fields["notes"] = _append_note(
+                                str(fields.get("notes") or ""),
+                                "[Check possession flip: verify Punt/Turnover]",
+                            )
+                        db.update_play(cid, fields)
+                        logger.info(
+                            "Staged pass 3 possession-flip re-check play_id=%s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
+                            cid,
+                            est_cost_usd,
+                            cur_phase,
+                            old_ptype,
+                            old_res,
+                            new_phase,
+                            new_ptype,
+                            new_res,
+                        )
+                    except ga._JobCancelledError:
+                        raise
+                    except Exception as re_exc:  # noqa: BLE001
+                        if ga.is_daily_quota_exhausted_error(re_exc):
+                            mark_model_cooldown(
+                                re_model,
+                                ga.extract_daily_quota_cooldown_sec(re_exc),
+                                reason="daily quota exhausted (possession-flip re-check)",
+                            )
+                            raise ga.DailyQuotaExhaustedError(str(re_exc)) from re_exc
+                        logger.warning(
+                            "Staged pass 3 possession-flip re-check skipped on play_id=%s: %s",
+                            cid,
+                            str(re_exc)[:120],
+                        )
             flagged_flips = flag_isolated_phase_flips(db, game_id)
             if flagged_flips:
                 logger.info("Staged pass 3 drive check flagged %d isolated Off/Def flip(s): %s", len(flagged_flips), flagged_flips)
