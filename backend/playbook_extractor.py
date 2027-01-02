@@ -64,10 +64,79 @@ VALID_FIELD_ZONES: list[str] = [
 ]
 
 
+VALID_PLAY_FAMILIES: set[str] = {
+    "Run",
+    "Pass",
+    "RPO",
+    "Screen",
+    "Front",
+    "Coverage",
+}
+
+
+def _normalize_play_family(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    for fam in VALID_PLAY_FAMILIES:
+        if fam.lower() == low:
+            return fam
+    if low in ("cov", "shell", "zone", "man"):
+        return "Coverage"
+    if low in ("dl", "defensive front", "defense front"):
+        return "Front"
+    return ""
+
+
+def _infer_personnel_from_text(text: str, category: str = "formation") -> str:
+    if category != "formation":
+        return ""
+    low = str(text or "").lower()
+    m = re.search(r"\b(10|11|12|13|20|21|22|00)\s*(?:pers(?:onnel)?|p)\b", low)
+    if m:
+        return m.group(1)
+    if re.search(r"\bempty\b", low):
+        return "Empty"
+    return ""
+
+
+def _infer_play_family_from_text(text: str, category: str = "concept") -> str:
+    low = str(text or "").lower()
+    if category == "front":
+        if any(k in low for k in ("cover ", "cov ", "tampa", "quarters", "shell", "blitz", "man")):
+            return "Coverage"
+        return "Front"
+    if category == "concept":
+        if "rpo" in low:
+            return "RPO"
+        if "screen" in low:
+            return "Screen"
+        if any(
+            k in low
+            for k in (
+                "zone", "power", "counter", "sweep", "toss", "iso", "trap",
+                "duo", "draw", "stretch", "wedge", "dive", "belly", "buck", "run", "qb keep",
+            )
+        ):
+            return "Run"
+        if any(
+            k in low
+            for k in (
+                "slant", "mesh", "flood", "vert", "cross", "curl", "out", "post",
+                "corner", "seam", "stick", "spacing", "wheel", "play action", "pa ", "pass", "sail", "smash", "dagger",
+            )
+        ):
+            return "Pass"
+    return ""
+
+
 class ExtractedPlaybookItemSchema(BaseModel):
     category: str  # "formation" | "concept" | "front"
     name: str
     phase: str  # "Offense" | "Defense" | "Special Teams"
+    personnel: str = ""
+    play_family: str = ""  # "Run" | "Pass" | "RPO" | "Screen" | "Front" | "Coverage" | ""
     aliases: str = ""
     alignment_description: str = ""
 
@@ -87,11 +156,13 @@ For each item return:
 - category: "formation", "concept", or "front"
 - name: exact canonical playbook name
 - phase: "Offense", "Defense", or "Special Teams"
+- personnel: offensive personnel grouping if applicable (e.g., "11", "12", "21", "Empty", else "")
+- play_family: one of "Run", "Pass", "RPO", "Screen", "Front", "Coverage", or "" if formation/unclear
 - aliases: comma-separated shorthand or alternate call names if shown ("" if none)
 - alignment_description: ultra-short visual cue (max 15 words: personnel, backfield, WR splits, TE/H-back placement, or front alignment)
 
 Emit ONLY compact minified JSON with NO markdown fences matching:
-{"items":[{"category":"formation","name":"Deuce Stack","phase":"Offense","aliases":"Deuce, D-Stack","alignment_description":"11 pers, 2x2 stacked WRs right, TE attached left, pistol RB"}]}
+{"items":[{"category":"formation","name":"Deuce Stack","phase":"Offense","personnel":"11","play_family":"","aliases":"Deuce, D-Stack","alignment_description":"11 pers, 2x2 stacked WRs right, TE attached left, pistol RB"}]}
 """.strip()
 
 
@@ -125,14 +196,36 @@ def normalize_field_zone(raw: Any) -> str:
     return ""
 
 
+def _canonical_match_phase(phase: str | None) -> str | None:
+    """Normalize phase for playbook lookup; returns None when unscoped, 'unknown' when side of ball unclear."""
+    if phase is None:
+        return None
+    p = str(phase).strip().lower()
+    if not p:
+        return None
+    if p == "unknown":
+        return "unknown"
+    if p.startswith("def"):
+        return "defense"
+    if p.startswith("spec") or p == "st":
+        return "special teams"
+    return "offense"
+
+
 def resolve_playbook_match(
     raw_value: Any,
     category: str,
     playbook_items: list[dict[str, Any]] | None,
     *,
     default_value: str = "",
+    phase: str | None = None,
 ) -> tuple[str, str]:
     """Match a formation/concept/front against stored playbook_items (canonical name or alias).
+
+    When ``phase`` is supplied, matching is strictly phase-gated:
+    - ``phase="Unknown"`` always returns ``(clean, "generic")``.
+    - ``category="formation"`` matches only ``formation`` rows with the same phase.
+    - ``category="concept"`` matches ``concept`` rows on Offense, and ``front``/``concept`` rows on Defense/Special Teams.
 
     Returns (canonical_or_clean_name, source) where source is "playbook" if matched, else "generic".
     """
@@ -140,12 +233,26 @@ def resolve_playbook_match(
     if not clean:
         return default_value, "generic"
 
-    target_cats = {"formation"} if category == "formation" else {"concept", "front"}
+    wanted_phase = _canonical_match_phase(phase)
+    if wanted_phase == "unknown":
+        return clean, "generic"
+
+    if category == "formation":
+        target_cats = {"formation"}
+    elif wanted_phase == "offense":
+        target_cats = {"concept"}
+    else:
+        target_cats = {"concept", "front"}
+
     low = clean.lower()
 
     for item in playbook_items or []:
         if str(item.get("category") or "formation").lower() not in target_cats:
             continue
+        if wanted_phase is not None:
+            item_phase = _canonical_match_phase(item.get("phase") or "Offense")
+            if item_phase != wanted_phase:
+                continue
         item_name = str(item.get("name") or "").strip()
         if not item_name:
             continue
@@ -253,7 +360,15 @@ def parse_playbook_items_from_text(
     extracted: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
 
-    def _add(category: str, name: str, phase: str, aliases: str = "", desc: str = "") -> None:
+    def _add(
+        category: str,
+        name: str,
+        phase: str,
+        aliases: str = "",
+        desc: str = "",
+        personnel: str = "",
+        play_family: str = "",
+    ) -> None:
         clean_name = name.strip(" :-\t•*")[:60]
         if not clean_name or len(clean_name) < 2:
             return
@@ -261,11 +376,16 @@ def parse_playbook_items_from_text(
         if key in seen:
             return
         seen.add(key)
+        combined = f"{clean_name} {desc}"
+        eff_pers = (personnel.strip() or _infer_personnel_from_text(combined, category))[:24]
+        eff_fam = (_normalize_play_family(play_family) or _infer_play_family_from_text(combined, category))[:24]
         extracted.append(
             {
                 "category": category,
                 "name": clean_name,
                 "phase": phase,
+                "personnel": eff_pers,
+                "play_family": eff_fam,
                 "aliases": aliases.strip()[:200],
                 "alignment_description": desc.strip()[:300],
             }
@@ -415,6 +535,8 @@ def extract_playbook_items_with_gemini(
                 "category": str(it.get("category") or "formation").strip().lower(),
                 "name": nm,
                 "phase": str(it.get("phase") or "Offense").strip(),
+                "personnel": str(it.get("personnel") or "").strip()[:24],
+                "play_family": _normalize_play_family(it.get("play_family")),
                 "aliases": str(it.get("aliases") or "").strip(),
                 "alignment_description": str(it.get("alignment_description") or "").strip(),
             }
@@ -480,6 +602,8 @@ def extract_and_persist_playbook_items(
                 name=item["name"],
                 category=item.get("category", "formation"),
                 phase=item.get("phase", "Offense"),
+                personnel=item.get("personnel", ""),
+                play_family=item.get("play_family", ""),
                 aliases=item.get("aliases", ""),
                 alignment_description=item.get("alignment_description", ""),
                 source_file_id=source_file_id,

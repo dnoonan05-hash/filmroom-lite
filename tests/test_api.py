@@ -1159,7 +1159,7 @@ def test_two_stage_batched_mini_reel_validation_retry_and_cleanup(tmp_path: Path
 
         stage1_calls: list[dict] = []
         batch_gen_calls: list[dict] = []
-        observed_reel_paths: list[Path] = []
+        observed_clip_batches: list[list[Path]] = []
         pacing_sleeps: list[float] = []
 
         def fake_stage1(seg, api_key, model_name, prompt=None, thinking_level=None, **_kw):
@@ -1189,9 +1189,12 @@ def test_two_stage_batched_mini_reel_validation_retry_and_cleanup(tmp_path: Path
         batch1_attempts = {"n": 0}
         batch2_attempts = {"n": 0}
 
-        def fake_batch_generator(reel_path, manifest, model_name, api_key, prompt, playbook_files, thinking_level):
-            assert reel_path.is_file() and reel_path.stat().st_size > 0
-            observed_reel_paths.append(reel_path)
+        def fake_batch_generator(clip_paths, manifest, model_name, api_key, prompt, playbook_files, thinking_level):
+            assert isinstance(clip_paths, list) and len(clip_paths) == len(manifest)
+            for cp in clip_paths:
+                assert cp.is_file() and cp.stat().st_size > 0
+            assert playbook_files == []
+            observed_clip_batches.append(clip_paths)
             batch_gen_calls.append(
                 {
                     "model": model_name,
@@ -1201,11 +1204,10 @@ def test_two_stage_batched_mini_reel_validation_retry_and_cleanup(tmp_path: Path
                 }
             )
             pids = [item["play_id"] for item in manifest]
-            # Verify prompt explicitly lists every play_id and its reel timestamp window + team context
+            # Verify prompt explicitly lists every play_id and its CLIP N header + team context
             assert "Westlake Varsity" in prompt
             for item in manifest:
-                assert f"play_id={item['play_id']}" in prompt
-                assert f"{item['reel_start_sec']:.2f}s" in prompt
+                assert f"=== CLIP {item['clip_index']} (play_id={item['play_id']}" in prompt
 
             if len(pids) == 3:
                 batch1_attempts["n"] += 1
@@ -1317,10 +1319,9 @@ def test_two_stage_batched_mini_reel_validation_retry_and_cleanup(tmp_path: Path
         assert all(c["model"] == "models/gemini-3.8-flash" for c in batch_gen_calls)
         assert all(c["thinking_level"] == "high" for c in batch_gen_calls)
 
-        # Every temporary batch mini-reel file was deleted after analysis
-        assert len(observed_reel_paths) == 4
-        for rp in observed_reel_paths:
-            assert not rp.exists()
+        # Multi-part batching sent individual play clips directly with zero temp mini-reel files
+        assert len(observed_clip_batches) == 4
+        assert list(settings.proxies_dir.rglob("stage2_batch_*.mp4")) == []
         assert list(settings.proxies_dir.rglob("*.mp4")) == []
 
         # ~13s RPM pacing applied between each of the 4 Stage 2 calls (3 waits total)
@@ -1459,7 +1460,7 @@ def test_gemini_truncated_malformed_json_recovery_and_schema_config():
     )
     assert cfg_seg.response_mime_type == "application/json"
     assert cfg_seg.response_schema is SegmentationResponseSchema
-    assert cfg_seg.max_output_tokens >= 16384
+    assert cfg_seg.max_output_tokens == 4096
     assert cfg_seg.temperature is None
     assert cfg_seg.top_p is None
     assert cfg_seg.top_k is None
@@ -1469,7 +1470,7 @@ def test_gemini_truncated_malformed_json_recovery_and_schema_config():
         response_schema=list[BatchClipPlaySchema],
     )
     assert cfg_batch.response_schema == list[BatchClipPlaySchema]
-    assert cfg_batch.max_output_tokens >= 16384
+    assert cfg_batch.max_output_tokens == 4096
 
     cfg_full = build_gemini_generation_config(
         thinking_level="medium",
@@ -2501,9 +2502,13 @@ def test_agentic_video_processing_toggle_trial_cap_and_token_logging(
         )
     assert not missing and mapped[101]["play_type"] == "Pass"
     assert s2_usage["total_tokens"] == 6800
-    assert recorded_calls[1]["input"][0]["processing"] == "auto"
-    assert recorded_calls[1]["input"][0]["uri"] == "https://files.local/batch1"
-    assert "content_layers" not in recorded_calls[1]["input"][0]
+    vid_idx = next(i for i, x in enumerate(recorded_calls[1]["input"]) if x.get("type") == "video")
+    vid_item = recorded_calls[1]["input"][vid_idx]
+    assert vid_idx > 0
+    assert "=== CLIP 1 (play_id=101" in recorded_calls[1]["input"][vid_idx - 1]["text"]
+    assert vid_item["processing"] == "auto"
+    assert vid_item["uri"] == "https://files.local/batch1"
+    assert "content_layers" not in vid_item
     assert "files/batch1" in deleted_remotes
     assert "total_tokens=6800" in caplog.text
 

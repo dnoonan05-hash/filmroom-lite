@@ -102,6 +102,11 @@ class TagSchema(BaseModel):
     direction: str = "Middle"
     yards_gained: int = 0
     jersey_number: str = ""
+    formation: str = ""
+    concept: str = ""
+    hash: str = ""
+    field_zone: str = ""
+    quarter: str = ""
     confidence: float = 0.5
     notes: str = ""
 
@@ -180,7 +185,11 @@ def build_tag_prompt(
     game_context: dict[str, Any] | None,
     phase: str = "",
     prev_play_context: str = "",
+    playbook_items: list[dict[str, Any]] | None = None,
+    roster: list[dict[str, Any]] | None = None,
 ) -> str:
+    from backend import gemini_analyzer as ga
+
     _ = phase  # Intentionally omit low-fps Pass 2 phase guess so Pass 3 reads jersey colors cold without anchoring bias.
     team, ours, opp, theirs = _colors(team_profile, game_context)
     ctx_line = (
@@ -188,6 +197,14 @@ def build_tag_prompt(
         if prev_play_context
         else ""
     )
+    prof = team_profile or {}
+    pb_block = ""
+    if playbook_items or prof.get("custom_formations") or prof.get("playbook_text") or roster:
+        compact_full = ga.build_compact_playbook_dictionary(prof, roster, playbook_items, game_context)
+        parts = compact_full.split("\n\n")
+        extra_sections = parts[1:] if len(parts) > 1 else []
+        if extra_sections:
+            pb_block = "\n\n" + "\n\n".join(extra_sections)
     return (
         "You tag ONE already-verified live football play clip (wide-angle footage, shown at high frame rate).\n"
         f"Jersey colors (CRITICAL for Offense vs Defense): {team} (US) = {ours}; {opp} (OPPONENT) = {theirs}.\n"
@@ -272,7 +289,10 @@ def build_tag_prompt(
         "- direction: Left | Middle | Right RELATIVE TO OFFENSE (check driving direction on screen first: if offense "
         "drives left-to-right, Left=top/far sideline & Right=bottom/near sideline; if right-to-left, Left=bottom/near & Right=top/far).\n"
         "- yards_gained: integer estimated from yard lines (MUST be 0 if Incomplete; negative if Sack/Loss); jersey_number: ONLY if legible, else \"\"\n"
-        "- confidence 0-1, notes max 8 words. Do not name specific plays (e.g. \"44 Power\"). Return compact JSON only."
+        "- formation: exact matching playbook formation for resolved phase (else generic e.g. Shotgun/Under Center/Special, or \"\"); concept: exact matching playbook concept/front for resolved phase (else \"\")\n"
+        "- hash: L | M | R (if visible, else \"\"); field_zone: Backed Up | Own Half | Midfield | Red Zone | Goal Line (else \"\"); quarter: 1 | 2 | 3 | 4 | OT (only if scoreboard legible, else \"\")\n"
+        "- confidence 0-1, notes max 8 words. Do not invent specific play names (e.g. \"44 Power\") not listed in the playbook. Return compact JSON only."
+        + pb_block
     )
 
 
@@ -879,8 +899,13 @@ def apply_verify_result(
     return fields
 
 
-def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any]:
+def apply_tag_result(
+    play: dict[str, Any],
+    res: dict[str, Any],
+    playbook_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     from backend import gemini_analyzer as ga
+    from backend.playbook_extractor import normalize_field_zone, resolve_playbook_match
 
     note = str(res.get("notes") or "").strip()[:120]
     existing_notes = _strip_errors(str(play.get("notes") or ""))
@@ -921,7 +946,22 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
     parsed_phase = ga._pick_valid(raw_phase, ga.VALID_PHASES, "Unknown") if raw_phase else ""
     if parsed_phase and parsed_phase != "Unknown":
         fields["phase"] = parsed_phase
-    # Normalize pre_snap_set aliases and auto-populate generic formation when blank (or generic on force re-run)
+    if play_type in SPECIAL_TEAMS_PLAY_TYPES:
+        fields["phase"] = "Special Teams"
+    resolved_phase = str(fields.get("phase") or play.get("phase") or "Unknown")
+
+    # Optional context tags (hash, field_zone, quarter)
+    raw_hash = str(res.get("hash") or "").strip().upper()
+    if raw_hash in ga.VALID_HASHES:
+        fields["hash"] = raw_hash
+    raw_zone = normalize_field_zone(res.get("field_zone"))
+    if raw_zone:
+        fields["field_zone"] = raw_zone
+    raw_qtr = str(res.get("quarter") or "").strip().upper()
+    if raw_qtr in ga.VALID_QUARTERS:
+        fields["quarter"] = raw_qtr
+
+    # Normalize pre_snap_set aliases and auto-populate generic formation when blank
     raw_pre = str(res.get("pre_snap_set") or "").strip().lower().replace("-", "_").replace(" ", "_")
     pre_alias = {
         "shotgun": "shotgun",
@@ -943,10 +983,27 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
         "kickoff_line": "Special",
         "fg_pat": "Special",
     }
-    existing_form = str(play.get("formation") or "").strip()
-    if not existing_form and pre_set in pre_set_map:
-        fields["formation"] = pre_set_map[pre_set]
-        fields["formation_source"] = "generic"
+    pb_list = playbook_items or []
+    raw_form = str(res.get("formation") or "").strip()
+    if raw_form:
+        canon_f, f_src = resolve_playbook_match(
+            raw_form, "formation", pb_list, default_value="Shotgun", phase=resolved_phase
+        )
+        fields["formation"] = canon_f
+        fields["formation_source"] = f_src
+    else:
+        existing_form = str(play.get("formation") or "").strip()
+        if not existing_form and pre_set in pre_set_map:
+            fields["formation"] = pre_set_map[pre_set]
+            fields["formation_source"] = "generic"
+
+    raw_concept = str(res.get("concept") or "").strip()
+    if raw_concept:
+        canon_c, c_src = resolve_playbook_match(
+            raw_concept, "concept", pb_list, default_value="", phase=resolved_phase
+        )
+        fields["concept"] = canon_c
+        fields["concept_source"] = c_src
 
     clean_existing = _strip_check_td_note(_strip_check_poss_flip_note(_strip_check_off_def_note(_strip_dead_ball_note(existing_notes))))
     if _has(play, 3):
@@ -959,8 +1016,6 @@ def apply_tag_result(play: dict[str, Any], res: dict[str, Any]) -> dict[str, Any
         fields["notes"] = _append_note(base_notes, note)
     else:
         fields["notes"] = _append_note(clean_existing, note)
-    if play_type in SPECIAL_TEAMS_PLAY_TYPES:
-        fields["phase"] = "Special Teams"
     effective_phase = str(fields.get("phase") or play.get("phase") or "").strip().lower()
     st_contradiction = (
         (pre_set in ("punt_deep", "kickoff_line", "fg_pat") and play_type in ("Run", "Pass"))
@@ -1365,6 +1420,8 @@ def run_stage3_batch_pass(
     keyframe_count: int,
     team_profile: dict[str, Any],
     game_context: dict[str, Any],
+    playbook_items: list[dict[str, Any]] | None = None,
+    roster: list[dict[str, Any]] | None = None,
     tracker: Any = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     poll_interval_sec: float = 30.0,
@@ -1442,7 +1499,7 @@ def run_stage3_batch_pass(
                         for lbl, jpg_bytes in stills:
                             contents.append(lbl)
                             contents.append(types.Part.from_bytes(data=jpg_bytes, mime_type="image/jpeg"))
-                        prompt_txt = build_tag_prompt(team_profile, game_context, str(play.get("phase") or "Unknown"))
+                        prompt_txt = build_tag_prompt(team_profile, game_context, str(play.get("phase") or "Unknown"), playbook_items=playbook_items, roster=roster)
                         pan_hint = extract_clip_camera_pan_hint(clip)
                         if pan_hint:
                             prompt_txt = f"{prompt_txt}\n{pan_hint}"
@@ -1919,6 +1976,8 @@ def run_staged_review(
     rpm_delay_sec: float,
     team_profile: dict[str, Any],
     game_context: dict[str, Any],
+    playbook_items: list[dict[str, Any]] | None = None,
+    roster: list[dict[str, Any]] | None = None,
     tracker: Any = None,
     manage_tracker_lifecycle: bool = True,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -1970,6 +2029,8 @@ def run_staged_review(
     escalation_stopped_reason = ""
     escalations_rechecked = 0
     last_call: float | None = None
+    pb_items: list[dict[str, Any]] = list(playbook_items) if playbook_items is not None else (db.list_playbook_items() if hasattr(db, "list_playbook_items") else [])
+    roster_list: list[dict[str, Any]] = list(roster) if roster is not None else (db.list_roster() if hasattr(db, "list_roster") else [])
     game_row = db.get_game(game_id) if hasattr(db, "get_game") else None
     source_video_path = Path(game_row["video_path"]) if game_row and game_row.get("video_path") else None
     game_duration_sec: float | None = None
@@ -2090,7 +2151,12 @@ def run_staged_review(
                             if ga.is_retryable_stage2_error(exc) and model_idx + 1 < len(chain):
                                 step_down_reason = f"transient error ({str(exc)[:60]})"
                             break
-                        backoff = min(30.0, 4.0 * 2 ** (attempt - 1))
+                        hint = ga.extract_retry_after_sec(exc)
+                        backoff = (
+                            max(rpm_delay_sec, hint)
+                            if hint is not None
+                            else min(60.0, max(rpm_delay_sec, 4.0 * 2 ** (attempt - 1)))
+                        )
                         logger.warning(
                             "Staged pass %d play_id=%s (%s) attempt %d failed (%s); retry in %.0fs",
                             stage_num,
@@ -2101,6 +2167,7 @@ def run_staged_review(
                             backoff,
                         )
                         ga._sleep_with_cancel(backoff, sleep_fn, tracker=tracker)
+                        last_call = time.monotonic()
                 if res_out is not None:
                     if chosen_model not in used_list:
                         used_list.append(chosen_model)
@@ -2210,6 +2277,13 @@ def run_staged_review(
             runner = batch_runner_fn or run_stage3_batch_pass
             try:
                 batch_model = active_chain[chain_idx]
+                br_params = inspect.signature(runner).parameters
+                br_has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in br_params.values())
+                br_extra: dict[str, Any] = {}
+                if "playbook_items" in br_params or br_has_kw:
+                    br_extra["playbook_items"] = pb_items
+                if "roster" in br_params or br_has_kw:
+                    br_extra["roster"] = roster_list
                 results_by_pid, usage_by_pid, errors_by_pid = runner(
                     db=db,
                     settings=settings,
@@ -2225,6 +2299,7 @@ def run_staged_review(
                     tracker=tracker,
                     sleep_fn=cancellable_sleep if tracker is not None else sleep_fn,
                     poll_interval_sec=batch_poll_interval_sec,
+                    **br_extra,
                 )
                 if batch_model not in used_for_stage:
                     used_for_stage.append(batch_model)
@@ -2237,7 +2312,7 @@ def run_staged_review(
                         total_tokens += int(b_usage["total_tokens"])
                         tokens_seen = True
                     est_cost_usd += estimate_call_cost_usd(batch_model, b_usage, batch_discount=True)
-                    fields = apply_tag_result(fresh, b_res)
+                    fields = apply_tag_result(fresh, b_res, playbook_items=pb_items)
                     db.update_play(pid_done, fields)
                     processed_ids.add(int(pid_done))
                     if fields.get("stage2_status") == "dead_ball":
@@ -2322,6 +2397,8 @@ def run_staged_review(
                         team_profile,
                         game_context,
                         str(play.get("phase") or "Unknown"),
+                        playbook_items=pb_items,
+                        roster=roster_list,
                     )
                     schema = TagSchema
                     if call_fn_accepts_cancel:
@@ -2441,7 +2518,7 @@ def run_staged_review(
                     if stage == 2:
                         fields = apply_verify_result(fresh, res, max_end_sec=game_duration_sec)
                     elif stage == 3:
-                        fields = apply_tag_result(fresh, res)
+                        fields = apply_tag_result(fresh, res, playbook_items=pb_items)
                     else:
                         fields = apply_dd_result(fresh, res)
                     db.update_play(play["id"], fields)
@@ -2479,6 +2556,20 @@ def run_staged_review(
                                     play["id"],
                                     slice_exc,
                                 )
+                        elif moved:
+                            clips_root = Path(settings.clips_dir).resolve()
+                            old_raw = str(fresh.get("clip_path") or "").strip()
+                            cands = [clips_root / f"game_{game_id}" / f"play_{play['id']}.mp4"]
+                            if old_raw:
+                                cands.append(Path(old_raw))
+                            for cp in cands:
+                                try:
+                                    resolved = cp.resolve()
+                                    resolved.relative_to(clips_root)
+                                    resolved.unlink(missing_ok=True)
+                                except (ValueError, OSError):
+                                    pass
+                            db.update_play(play["id"], {"clip_path": ""})
                     check_key = {2: "jersey_check", 3: "visual_check", 4: "evidence"}[stage]
                     check_val = str(res.get(check_key) or "").strip()
                     check_log = f" [{check_key}={check_val!r}]" if check_val else ""
@@ -2567,7 +2658,7 @@ def run_staged_review(
                         clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
                         re_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
                         re_prompt = (
-                            build_tag_prompt(team_profile, game_context, cur_phase)
+                            build_tag_prompt(team_profile, game_context, cur_phase, playbook_items=pb_items, roster=roster_list)
                             + "\n\n"
                             + build_possession_flip_addendum(cur_phase, next_phase, old_ptype, old_res)
                         )
@@ -2623,7 +2714,7 @@ def run_staged_review(
                                 total_tokens += int(re_usage["total_tokens"])
                                 tokens_seen = True
                             est_cost_usd += estimate_call_cost_usd(used_re_model, re_usage)
-                            fields = apply_tag_result(fresh, re_res)
+                            fields = apply_tag_result(fresh, re_res, playbook_items=pb_items)
                             new_phase = str(fields.get("phase") or fresh.get("phase") or "")
                             new_ptype = str(fields.get("play_type") or "")
                             new_res = str(fields.get("result") or "")
@@ -2677,7 +2768,7 @@ def run_staged_review(
                                 n_clip_sec = max(0.5, float(n_fresh["end_sec"]) - float(n_fresh["start_sec"]))
                                 n_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if n_clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
                                 n_prompt = (
-                                    build_tag_prompt(team_profile, game_context, n_old_phase)
+                                    build_tag_prompt(team_profile, game_context, n_old_phase, playbook_items=pb_items, roster=roster_list)
                                     + "\n\n"
                                     + build_next_play_flip_addendum(cur_phase, n_old_phase, n_old_ptype, n_old_res)
                                 )
@@ -2730,7 +2821,7 @@ def run_staged_review(
                                         total_tokens += int(n_usage["total_tokens"])
                                         tokens_seen = True
                                     est_cost_usd += estimate_call_cost_usd(used_n_model, n_usage)
-                                    n_fields = apply_tag_result(n_fresh, n_res)
+                                    n_fields = apply_tag_result(n_fresh, n_res, playbook_items=pb_items)
                                     db.update_play(nid, n_fields)
                                     n_new_phase = str(n_fields.get("phase") or n_old_phase)
                                     n_new_ptype = str(n_fields.get("play_type") or "")
@@ -2802,7 +2893,7 @@ def run_staged_review(
                         clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
                         td_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
                         td_prompt = (
-                            build_tag_prompt(team_profile, game_context, old_phase)
+                            build_tag_prompt(team_profile, game_context, old_phase, playbook_items=pb_items, roster=roster_list)
                             + "\n\n"
                             + build_unverified_td_addendum(fresh, next_p)
                         )
@@ -2857,7 +2948,7 @@ def run_staged_review(
                                 total_tokens += int(td_usage["total_tokens"])
                                 tokens_seen = True
                             est_cost_usd += estimate_call_cost_usd(used_td_model, td_usage)
-                            fields = apply_tag_result(fresh, td_res)
+                            fields = apply_tag_result(fresh, td_res, playbook_items=pb_items)
                             if str(fields.get("result") or "") == "TD":
                                 fields["needs_review"] = 1
                                 fields["notes"] = _append_note(
@@ -2910,7 +3001,7 @@ def run_staged_review(
                         clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
                         int_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
                         int_prompt = (
-                            build_tag_prompt(team_profile, game_context, old_phase)
+                            build_tag_prompt(team_profile, game_context, old_phase, playbook_items=pb_items, roster=roster_list)
                             + "\n\n"
                             + build_int_vs_punt_addendum(fresh)
                         )
@@ -2965,7 +3056,7 @@ def run_staged_review(
                                 total_tokens += int(int_usage["total_tokens"])
                                 tokens_seen = True
                             est_cost_usd += estimate_call_cost_usd(used_int_model, int_usage)
-                            fields = apply_tag_result(fresh, int_res)
+                            fields = apply_tag_result(fresh, int_res, playbook_items=pb_items)
                             db.update_play(iid, fields)
                             logger.info(
                                 "Staged pass 3 INT-vs-Punt re-check play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
@@ -3014,7 +3105,13 @@ def run_staged_review(
                             clip_sec = max(0.5, float(fresh["end_sec"]) - float(fresh["start_sec"]))
                             h_fps = min(fps, STAGE3_LONG_CLIP_MAX_FPS) if clip_sec > STAGE3_LONG_CLIP_FPS_CAP_SEC else fps
                             h_prompt = (
-                                build_tag_prompt(team_profile, game_context, old_phase)
+                                build_tag_prompt(
+                                    team_profile,
+                                    game_context,
+                                    old_phase,
+                                    playbook_items=pb_items,
+                                    roster=roster_list,
+                                )
                                 + "\n\n"
                                 + build_pro_escalation_addendum(fresh)
                             )
@@ -3049,7 +3146,7 @@ def run_staged_review(
                                     total_tokens += int(h_usage["total_tokens"])
                                     tokens_seen = True
                                 est_cost_usd += estimate_call_cost_usd(used_h_model, h_usage)
-                                fields = apply_tag_result(fresh, h_res)
+                                fields = apply_tag_result(fresh, h_res, playbook_items=pb_items)
                                 db.update_play(hid, fields)
                                 logger.info(
                                     "Staged pass 3 Pro escalation play_id=%s via %s (est_cost=$%.3f): %s/%s/%s -> %s/%s/%s",
@@ -3194,10 +3291,13 @@ def run_staged_review_job(
         db.update_analysis_job(job_id, status="analyzing", progress_pct=55, plays_detected=len(entries),
                                message=f"Pass {stage_txt} [{effective_mode}]: starting on {len(entries)} clip(s)...")
         tok: dict[str, Any] = {}
+        pb_items = db.list_playbook_items() if hasattr(db, "list_playbook_items") else []
+        roster_list = db.list_roster() if hasattr(db, "list_roster") else []
         failed = run_staged_review(
             db=db, settings=settings, game_id=game_id, job_id=job_id, entries=entries, stages=stages,
             model_name=gcfg["analysis_model"], rpm_delay_sec=gcfg["analysis_rpm_delay_sec"],
-            team_profile=team_profile, game_context=game_context, tracker=tracker,
+            team_profile=team_profile, game_context=game_context,
+            playbook_items=pb_items, roster=roster_list, tracker=tracker,
             manage_tracker_lifecycle=manage_tracker_lifecycle, sleep_fn=sleep_fn, force=force,
             escalate_only=is_esc_only, staged_tag_mode=effective_mode, stage_call_fn=stage_call_fn,
             batch_runner_fn=batch_runner_fn, tokens_summary_out=tok,

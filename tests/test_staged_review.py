@@ -851,11 +851,11 @@ def test_longer_trials_orphan_whistle_presnap_set_and_drive_coherence(tmp_path: 
     )
     assert len(subset_prompts) == 1 and "Previous live play context" not in subset_prompts[0]
 
-    # 5) Speed buttons include 2x, 3x, 4x; cache-buster bumped to 20261230c
+    # 5) Speed buttons include 2x, 3x, 4x; cache-buster bumped to 20270102a
     assert 'data-speed="2">2x<' in html
     assert 'data-speed="3">3x<' in html
     assert 'data-speed="4">4x<' in html
-    assert "?v=20261230d" in html
+    assert "?v=20270102a" in html
 
     # 6) Calm-rewind catches a real snap burst occurring 2.0s after a huddle-break clip settles into calm
     diffs_h = np.full(40 * fps, 2.0, dtype=np.float32)  # calm baseline = 2.0

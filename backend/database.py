@@ -128,6 +128,8 @@ CREATE TABLE IF NOT EXISTS playbook_items (
     category TEXT NOT NULL DEFAULT 'formation',
     name TEXT NOT NULL,
     phase TEXT NOT NULL DEFAULT 'Offense',
+    personnel TEXT NOT NULL DEFAULT '',
+    play_family TEXT NOT NULL DEFAULT '',
     aliases TEXT NOT NULL DEFAULT '',
     alignment_description TEXT NOT NULL DEFAULT '',
     source_file_id INTEGER REFERENCES playbook_files(id) ON DELETE SET NULL,
@@ -170,6 +172,11 @@ PLAY_MIGRATION_COLUMNS: list[tuple[str, str]] = [
     ("needs_review", "INTEGER NOT NULL DEFAULT 0"),
     ("stage2_status", "TEXT NOT NULL DEFAULT ''"),
     ("review_stages", "TEXT NOT NULL DEFAULT ''"),
+]
+
+PLAYBOOK_ITEM_MIGRATION_COLUMNS: list[tuple[str, str]] = [
+    ("personnel", "TEXT NOT NULL DEFAULT ''"),
+    ("play_family", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 PLAY_EDITABLE_FIELDS = {
@@ -250,6 +257,12 @@ class Database:
             for col_name, col_def in PLAY_MIGRATION_COLUMNS:
                 if col_name not in play_cols:
                     conn.execute(f"ALTER TABLE plays ADD COLUMN {col_name} {col_def}")
+            pb_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(playbook_items)").fetchall()
+            }
+            for col_name, col_def in PLAYBOOK_ITEM_MIGRATION_COLUMNS:
+                if col_name not in pb_cols:
+                    conn.execute(f"ALTER TABLE playbook_items ADD COLUMN {col_name} {col_def}")
 
     # ---------- App Settings ----------
 
@@ -659,13 +672,39 @@ class Database:
             for idx, r in enumerate(rows, start=1):
                 conn.execute("UPDATE plays SET play_number = ? WHERE id = ?", (idx, r["id"]))
 
-    def bulk_insert_plays(self, game_id: int, plays: list[dict[str, Any]], replace_ai: bool = True) -> list[dict[str, Any]]:
+    def bulk_insert_plays(
+        self,
+        game_id: int,
+        plays: list[dict[str, Any]],
+        replace_ai: bool = True,
+        clips_dir: Path | None = None,
+    ) -> list[dict[str, Any]]:
         if replace_ai:
+            effective_clips_dir = (
+                Path(clips_dir) if clips_dir is not None else (self.db_path.parent / "clips")
+            ).resolve()
             with self.connect() as conn:
+                old_rows = conn.execute(
+                    "SELECT id, clip_path FROM plays WHERE game_id = ? AND status = 'ai_suggested'",
+                    (game_id,),
+                ).fetchall()
                 conn.execute(
                     "DELETE FROM plays WHERE game_id = ? AND status = 'ai_suggested'",
                     (game_id,),
                 )
+            for row in old_rows:
+                candidates: list[Path] = []
+                raw_clip = str(row["clip_path"] or "").strip()
+                if raw_clip:
+                    candidates.append(Path(raw_clip))
+                candidates.append(effective_clips_dir / f"game_{game_id}" / f"play_{row['id']}.mp4")
+                for cand in candidates:
+                    try:
+                        resolved = cand.resolve()
+                        resolved.relative_to(effective_clips_dir)
+                        resolved.unlink(missing_ok=True)
+                    except (ValueError, OSError):
+                        pass
         created = []
         for p in sorted(plays, key=lambda x: float(x.get("start_sec", 0.0))):
             created.append(self.create_play(game_id, p))
@@ -917,6 +956,8 @@ class Database:
         phase: str = "Offense",
         aliases: str = "",
         alignment_description: str = "",
+        personnel: str = "",
+        play_family: str = "",
         source_file_id: int | None = None,
     ) -> dict[str, Any]:
         clean_name = str(name or "").strip()[:60]
@@ -937,6 +978,8 @@ class Database:
             dict.fromkeys(a.strip() for a in str(aliases or "").replace(";", ",").split(",") if a.strip())
         )[:200]
         clean_desc = str(alignment_description or "").strip()[:300]
+        clean_personnel = str(personnel or "").strip()[:24]
+        clean_family = str(play_family or "").strip()[:24]
         now = utc_now_iso()
 
         with self.connect() as conn:
@@ -954,14 +997,27 @@ class Database:
                     )
                 )[:200]
                 merged_desc = clean_desc or old.get("alignment_description", "")
+                merged_personnel = clean_personnel or old.get("personnel", "")
+                merged_family = clean_family or old.get("play_family", "")
                 conn.execute(
                     """
                     UPDATE playbook_items
                     SET name = ?, phase = ?, aliases = ?, alignment_description = ?,
+                        personnel = ?, play_family = ?,
                         source_file_id = COALESCE(?, source_file_id), updated_at = ?
                     WHERE id = ?
                     """,
-                    (clean_name, clean_phase, merged_aliases, merged_desc, source_file_id, now, old["id"]),
+                    (
+                        clean_name,
+                        clean_phase,
+                        merged_aliases,
+                        merged_desc,
+                        merged_personnel,
+                        merged_family,
+                        source_file_id,
+                        now,
+                        old["id"],
+                    ),
                 )
                 item_id = int(old["id"])
             else:
@@ -969,10 +1025,22 @@ class Database:
                     """
                     INSERT INTO playbook_items (
                         category, name, phase, aliases, alignment_description,
+                        personnel, play_family,
                         source_file_id, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (cat, clean_name, clean_phase, clean_aliases, clean_desc, source_file_id, now, now),
+                    (
+                        cat,
+                        clean_name,
+                        clean_phase,
+                        clean_aliases,
+                        clean_desc,
+                        clean_personnel,
+                        clean_family,
+                        source_file_id,
+                        now,
+                        now,
+                    ),
                 )
                 item_id = int(cur.lastrowid)
         return self.get_playbook_item(item_id)  # type: ignore[return-value]
@@ -1002,6 +1070,10 @@ class Database:
             )[:200]
         if "alignment_description" in data:
             updates["alignment_description"] = str(data["alignment_description"] or "").strip()[:300]
+        if "personnel" in data:
+            updates["personnel"] = str(data["personnel"] or "").strip()[:24]
+        if "play_family" in data:
+            updates["play_family"] = str(data["play_family"] or "").strip()[:24]
 
         if not updates:
             return existing
@@ -1052,6 +1124,8 @@ class Database:
         src_desc = src.get("alignment_description") or ""
         if src_desc and src_desc.lower() not in combined_desc.lower():
             combined_desc = f"{combined_desc}; {src_desc}".strip("; ")[:300]
+        merged_personnel = tgt.get("personnel") or src.get("personnel") or ""
+        merged_family = tgt.get("play_family") or src.get("play_family") or ""
 
         now = utc_now_iso()
         plays_updated = 0
@@ -1059,10 +1133,10 @@ class Database:
             conn.execute(
                 """
                 UPDATE playbook_items
-                SET aliases = ?, alignment_description = ?, updated_at = ?
+                SET aliases = ?, alignment_description = ?, personnel = ?, play_family = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (combined_aliases, combined_desc, now, target_id),
+                (combined_aliases, combined_desc, merged_personnel, merged_family, now, target_id),
             )
             for alias_name in src_names:
                 if tgt["category"] == "formation":

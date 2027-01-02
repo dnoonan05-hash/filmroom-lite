@@ -25,7 +25,7 @@ from backend.down_distance import (
     recalculate_drive_from_play,
     recompute_all_calculated_dd,
 )
-from backend.exporter import export_plays_csv, export_plays_json, export_stats_csv
+from backend.exporter import export_plays_csv, export_plays_json, export_stats_csv, export_stats_json
 from backend.gemini_analyzer import (
     build_team_playbook_context,
     resolve_active_gemini_config,
@@ -163,6 +163,8 @@ class PlaybookItemPayload(BaseModel):
     phase: str = Field(default="Offense", max_length=20)
     aliases: str = Field(default="", max_length=200)
     alignment_description: str = Field(default="", max_length=300)
+    personnel: str = Field(default="", max_length=24)
+    play_family: str = Field(default="", max_length=24)
 
 
 class PlaybookItemMergePayload(BaseModel):
@@ -924,11 +926,23 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         data = payload.model_dump()
         pb_items = db.list_playbook_items()
         if data.get("formation_source") is None:
-            canon_f, f_src = resolve_playbook_match(data.get("formation"), "formation", pb_items, default_value="Shotgun")
+            canon_f, f_src = resolve_playbook_match(
+                data.get("formation"),
+                "formation",
+                pb_items,
+                default_value="Shotgun",
+                phase=data.get("phase"),
+            )
             data["formation"] = canon_f
             data["formation_source"] = f_src
         if data.get("concept_source") is None:
-            canon_c, c_src = resolve_playbook_match(data.get("concept"), "concept", pb_items, default_value="")
+            canon_c, c_src = resolve_playbook_match(
+                data.get("concept"),
+                "concept",
+                pb_items,
+                default_value="",
+                phase=data.get("phase"),
+            )
             data["concept"] = canon_c
             data["concept_source"] = c_src
         created = db.create_play(game_id, data)
@@ -957,12 +971,25 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         # Auto-resolve formation_source / concept_source against Team Playbook when edited without explicit source
         if ("formation" in data and "formation_source" not in data) or ("concept" in data and "concept_source" not in data):
             pb_items = db.list_playbook_items()
+            eff_phase = data.get("phase") or existing.get("phase")
             if "formation" in data and "formation_source" not in data:
-                canon_f, f_src = resolve_playbook_match(data.get("formation"), "formation", pb_items, default_value="Shotgun")
+                canon_f, f_src = resolve_playbook_match(
+                    data.get("formation"),
+                    "formation",
+                    pb_items,
+                    default_value="Shotgun",
+                    phase=eff_phase,
+                )
                 data["formation"] = canon_f
                 data["formation_source"] = f_src
             if "concept" in data and "concept_source" not in data:
-                canon_c, c_src = resolve_playbook_match(data.get("concept"), "concept", pb_items, default_value="")
+                canon_c, c_src = resolve_playbook_match(
+                    data.get("concept"),
+                    "concept",
+                    pb_items,
+                    default_value="",
+                    phase=eff_phase,
+                )
                 data["concept"] = canon_c
                 data["concept_source"] = c_src
 
@@ -1587,6 +1614,88 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             field_zone=field_zone,
         )
 
+    def _resolve_scoped_plays(
+        scope: str,
+        game_id: int | None,
+        opponent: str,
+    ) -> tuple[str, int | None, str, int, list[str], dict[str, Any], list[dict[str, Any]]]:
+        """Resolve scope ('game'|'season'|'opponent') into game meta and play list."""
+        all_games = db.list_games()
+        available_opponents = sorted(
+            {str(g.get("opponent") or "").strip() for g in all_games if str(g.get("opponent") or "").strip()}
+        )
+        scope_clean = str(scope or "game").strip().lower()
+        if scope_clean == "season":
+            plays = db.list_all_plays()
+            games_included = len(all_games)
+            meta_game: dict[str, Any] = {
+                "id": None,
+                "title": "Season All Games",
+                "opponent": "",
+                "game_date": "",
+                "home_away": "All",
+                "opponent_jersey_color": "",
+                "duration_sec": 0.0,
+            }
+            return scope_clean, None, "", games_included, available_opponents, meta_game, plays
+        if scope_clean == "opponent":
+            opp = opponent.strip() or (available_opponents[0] if available_opponents else "")
+            plays = db.list_all_plays(opponent=opp) if opp else []
+            games_included = (
+                sum(1 for g in all_games if str(g.get("opponent") or "").strip().lower() == opp.lower())
+                if opp
+                else 0
+            )
+            meta_game = {
+                "id": None,
+                "title": f"vs {opp}" if opp else "Opponent Summary",
+                "opponent": opp,
+                "game_date": "",
+                "home_away": "All",
+                "opponent_jersey_color": "",
+                "duration_sec": 0.0,
+            }
+            return scope_clean, None, opp, games_included, available_opponents, meta_game, plays
+
+        scope_clean = "game"
+        resolved_game_id = game_id
+        if resolved_game_id is None and all_games:
+            resolved_game_id = int(all_games[0]["id"])
+        game_row = db.get_game(resolved_game_id) if resolved_game_id is not None else None
+        plays = db.list_plays(resolved_game_id) if game_row else []
+        games_included = 1 if game_row else 0
+        meta_game = game_row or {
+            "id": resolved_game_id,
+            "title": "Game Summary",
+            "opponent": "",
+            "game_date": "",
+            "home_away": "Home",
+            "opponent_jersey_color": "",
+            "duration_sec": 0.0,
+        }
+        return scope_clean, resolved_game_id, str(meta_game.get("opponent") or ""), games_included, available_opponents, meta_game, plays
+
+    def _filter_plays_for_export(
+        plays: list[dict[str, Any]],
+        *,
+        phase: str = "All",
+        confirmed_only: bool = False,
+        formation_source: str = "All",
+        field_zone: str = "All",
+    ) -> list[dict[str, Any]]:
+        out = plays
+        if confirmed_only:
+            out = [p for p in out if str(p.get("status") or "") == "confirmed"]
+        if phase and phase != "All":
+            out = [p for p in out if str(p.get("phase") or "") == phase]
+        if formation_source and formation_source != "All":
+            fs_low = formation_source.strip().lower()
+            out = [p for p in out if str(p.get("formation_source") or "generic").strip().lower() == fs_low]
+        if field_zone and field_zone != "All":
+            fz_low = field_zone.strip().lower()
+            out = [p for p in out if str(p.get("field_zone") or "").strip().lower() == fz_low]
+        return out
+
     @app.get("/api/stats")
     def get_scoped_stats(
         scope: str = Query(default="game"),
@@ -1600,26 +1709,9 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
         field_zone: str = Query(default="All"),
     ) -> dict[str, Any]:
         """Compute coaching tendencies for a single game, full season, or specific opponent."""
-        all_games = db.list_games()
-        available_opponents = sorted(
-            {str(g.get("opponent") or "").strip() for g in all_games if str(g.get("opponent") or "").strip()}
+        scope_clean, resolved_gid, resolved_opp, games_included, available_opponents, _meta, plays = (
+            _resolve_scoped_plays(scope, game_id, opponent)
         )
-        scope_clean = str(scope or "game").strip().lower()
-        if scope_clean == "season":
-            plays = db.list_all_plays()
-            games_included = len(all_games)
-        elif scope_clean == "opponent":
-            opp = opponent.strip() or (available_opponents[0] if available_opponents else "")
-            plays = db.list_all_plays(opponent=opp) if opp else []
-            games_included = sum(1 for g in all_games if str(g.get("opponent") or "").strip().lower() == opp.lower()) if opp else 0
-            opponent = opp
-        else:
-            scope_clean = "game"
-            if game_id is None and all_games:
-                game_id = int(all_games[0]["id"])
-            plays = db.list_plays(game_id) if game_id is not None else []
-            games_included = 1 if (game_id is not None and db.get_game(game_id)) else 0
-
         roster_map = {r["jersey_number"]: r for r in db.list_roster()}
         stats = compute_coaching_stats(
             plays,
@@ -1632,11 +1724,178 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
             field_zone=field_zone,
         )
         stats["scope"] = scope_clean
-        stats["game_id"] = game_id
-        stats["opponent"] = opponent
+        stats["game_id"] = resolved_gid
+        stats["opponent"] = resolved_opp
         stats["games_included"] = games_included
         stats["available_opponents"] = available_opponents
         return stats
+
+    @app.get("/api/stats/export.csv")
+    def download_scoped_stats_csv(
+        scope: str = Query(default="game"),
+        game_id: int | None = Query(default=None),
+        opponent: str = Query(default=""),
+        phase: str = Query(default="All"),
+        confirmed_only: bool = Query(default=False),
+        confirmed_players_only: bool = Query(default=True),
+        jersey: str = Query(default=""),
+        formation_source: str = Query(default="All"),
+        field_zone: str = Query(default="All"),
+    ) -> PlainTextResponse:
+        scope_clean, _gid, resolved_opp, games_included, _opps, meta_game, plays = _resolve_scoped_plays(
+            scope, game_id, opponent
+        )
+        roster_map = {r["jersey_number"]: r for r in db.list_roster()}
+        csv_text = export_stats_csv(
+            meta_game,
+            plays,
+            phase=phase,
+            confirmed_only=confirmed_only,
+            roster_map=roster_map,
+            scope=scope_clean,
+            opponent=resolved_opp,
+            games_included=games_included,
+            formation_source=formation_source,
+            field_zone=field_zone,
+            jersey_filter=jersey,
+            confirmed_players_only=confirmed_players_only,
+        )
+        slug = (
+            "season"
+            if scope_clean == "season"
+            else f"vs_{_safe_slug(resolved_opp or 'opponent')}"
+            if scope_clean == "opponent"
+            else _safe_slug(meta_game.get("title") or "game")
+        )
+        filename = f"{slug}_summary_stats.csv"
+        return PlainTextResponse(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get("/api/stats/export.json")
+    def download_scoped_stats_json(
+        scope: str = Query(default="game"),
+        game_id: int | None = Query(default=None),
+        opponent: str = Query(default=""),
+        phase: str = Query(default="All"),
+        confirmed_only: bool = Query(default=False),
+        confirmed_players_only: bool = Query(default=True),
+        jersey: str = Query(default=""),
+        formation_source: str = Query(default="All"),
+        field_zone: str = Query(default="All"),
+    ) -> PlainTextResponse:
+        scope_clean, _gid, resolved_opp, games_included, _opps, meta_game, plays = _resolve_scoped_plays(
+            scope, game_id, opponent
+        )
+        roster_map = {r["jersey_number"]: r for r in db.list_roster()}
+        json_text = export_stats_json(
+            meta_game,
+            plays,
+            scope=scope_clean,
+            opponent=resolved_opp,
+            games_included=games_included,
+            phase=phase,
+            confirmed_only=confirmed_only,
+            confirmed_players_only=confirmed_players_only,
+            jersey_filter=jersey,
+            formation_source=formation_source,
+            field_zone=field_zone,
+            roster_map=roster_map,
+        )
+        slug = (
+            "season"
+            if scope_clean == "season"
+            else f"vs_{_safe_slug(resolved_opp or 'opponent')}"
+            if scope_clean == "opponent"
+            else _safe_slug(meta_game.get("title") or "game")
+        )
+        filename = f"{slug}_summary_stats.json"
+        return PlainTextResponse(
+            content=json_text,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get("/api/export/plays.csv")
+    def download_scoped_plays_csv(
+        scope: str = Query(default="game"),
+        game_id: int | None = Query(default=None),
+        opponent: str = Query(default=""),
+        phase: str = Query(default="All"),
+        confirmed_only: bool = Query(default=False),
+        formation_source: str = Query(default="All"),
+        field_zone: str = Query(default="All"),
+    ) -> PlainTextResponse:
+        scope_clean, _gid, resolved_opp, _games_included, _opps, meta_game, plays = _resolve_scoped_plays(
+            scope, game_id, opponent
+        )
+        filtered = _filter_plays_for_export(
+            plays,
+            phase=phase,
+            confirmed_only=confirmed_only,
+            formation_source=formation_source,
+            field_zone=field_zone,
+        )
+        csv_text = export_plays_csv(meta_game, filtered, include_game_col=(scope_clean != "game"))
+        slug = (
+            "season"
+            if scope_clean == "season"
+            else f"vs_{_safe_slug(resolved_opp or 'opponent')}"
+            if scope_clean == "opponent"
+            else _safe_slug(meta_game.get("title") or "game")
+        )
+        filename = f"{slug}_play_sheet.csv"
+        return PlainTextResponse(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get("/api/export/plays.json")
+    def download_scoped_plays_json(
+        scope: str = Query(default="game"),
+        game_id: int | None = Query(default=None),
+        opponent: str = Query(default=""),
+        phase: str = Query(default="All"),
+        confirmed_only: bool = Query(default=False),
+        formation_source: str = Query(default="All"),
+        field_zone: str = Query(default="All"),
+    ) -> PlainTextResponse:
+        scope_clean, _gid, resolved_opp, games_included, _opps, meta_game, plays = _resolve_scoped_plays(
+            scope, game_id, opponent
+        )
+        filtered = [
+            _enrich_play_response(p)
+            for p in _filter_plays_for_export(
+                plays,
+                phase=phase,
+                confirmed_only=confirmed_only,
+                formation_source=formation_source,
+                field_zone=field_zone,
+            )
+        ]
+        json_text = export_plays_json(
+            meta_game,
+            filtered,
+            scope=scope_clean,
+            opponent=resolved_opp,
+            games_included=games_included,
+        )
+        slug = (
+            "season"
+            if scope_clean == "season"
+            else f"vs_{_safe_slug(resolved_opp or 'opponent')}"
+            if scope_clean == "opponent"
+            else _safe_slug(meta_game.get("title") or "game")
+        )
+        filename = f"{slug}_plays.json"
+        return PlainTextResponse(
+            content=json_text,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     @app.get("/api/games/{game_id}/export/plays.csv")
     def download_plays_csv(game_id: int) -> PlainTextResponse:
@@ -2364,6 +2623,8 @@ def create_app(settings: Settings | None = None, seed_demo: bool = True) -> Fast
                 phase=payload.phase,
                 aliases=payload.aliases,
                 alignment_description=payload.alignment_description,
+                personnel=payload.personnel,
+                play_family=payload.play_family,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

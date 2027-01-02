@@ -44,7 +44,6 @@ from backend.database import Database
 from backend.video import (
     ProxySegment,
     cleanup_proxy_dir,
-    concatenate_clips_to_reel,
     create_proxy_segments,
     slice_play_clip,
 )
@@ -64,6 +63,7 @@ PLAY_PAD_AFTER_SEC = 3.5
 MIN_RAW_PLAY_DURATION_SEC = 2.0
 MAX_RAW_PLAY_DURATION_SEC = 22.0
 LONG_CLIP_NOTE = "Long clip (>22s) - possible merged plays"
+STAGE1_DEDUP_IOU_THRESHOLD = 0.35
 STAGE1_FILE_ACTIVE_TIMEOUT_SEC = 90
 STAGE1_GENERATE_TIMEOUT_SEC = 90
 STAGE2_FILE_ACTIVE_TIMEOUT_SEC = 90
@@ -72,11 +72,14 @@ STAGE2_BATCH_TIMEOUT_SEC = 150
 STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC = 240
 STAGE2_AGENTIC_BATCH_TIMEOUT_SEC = 300
 STAGE2_BATCH_MAX_RETRIES = 2  # Up to 2 retries (3 total attempts) on timeout/429/503/JSON errors
+STAGE2_BATCH_VIDEO_FPS = 4.0
+STAGE2_MAX_OUTPUT_TOKENS = 4096
 GEMINI_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
 GEMINI_FILES_BASE = "https://generativelanguage.googleapis.com/v1beta"
 UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB resumable upload chunks
 INLINE_CLIP_MAX_BYTES = 15 * 1024 * 1024  # 15 MiB inline threshold for sliced play clips
-DEFAULT_MAX_OUTPUT_TOKENS = 32768
+INLINE_BATCH_TOTAL_MAX_BYTES = 15 * 1024 * 1024  # 15 MiB inline threshold for multi-part batches
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
 SEGMENT_MAX_RETRIES = 2  # Up to 2 retries (3 total attempts) per segment on parse/transient failures
 FALLBACK_GEMINI_MODEL = "models/gemini-3.5-flash-lite"
 VALID_THINKING_LEVELS = {"minimal", "low", "medium", "high"}
@@ -284,41 +287,23 @@ If no live football plays occur in this segment, return {{"plays":[]}}.
 
 CLIP_ANALYSIS_PROMPT = f"""
 You are an expert American football video coordinator analysing a single already-sliced snap-to-whistle play clip.
-Watch the play clip carefully and return detailed coaching tags in compact JSON:
-- quarter: "1", "2", "3", "4", or "OT"
-- jersey_check: REQUIRED brief check (8-12 words) BEFORE phase identifying which jersey color is lined up with the ball/center/QB at the snap
-- phase: "Offense", "Defense", "Special Teams", or "Unknown" (unit/side_of_ball — NEVER default to "Offense" if jersey colors can't be distinguished)
-- ai_down: integer 1, 2, 3, or 4 ONLY if the near-sideline down box flip-card (1-4), chains, scoreboard, or ref signal is clearly legible — NEVER guess (return null when obscured, too far away, or for kickoffs/PAT/2-pt tries)
-- ai_distance: integer yards to go ONLY if visibly confirmed from the orange chain sticks/first-down marker or scoreboard — NEVER guess (return null when not legible)
-- ai_dd_confidence: "high" (clear down box flip-card/chains/scoreboard), "medium" (partially legible marker or ref signal), "low" (brief/distant cue), or "none" (not legible — down/distance/ai_down/ai_distance must ALL be null)
-- down: same as ai_down (nullable integer 1-4)
-- distance: same as ai_distance (nullable integer)
-- hash: "L" (left hash), "M" (middle), or "R" (right hash)
-- field_zone: "Backed Up", "Own Half", "Midfield", "Red Zone", "Goal Line", or "" if yard line unclear
-- visual_check: REQUIRED brief step-by-step check (10-15 words) BEFORE play_type describing OL first step (forward/pull vs pass-set/retreat) and QB action (mesh/handoff vs dropback/rollout/throw/routes)
-- play_type: "Run", "Pass", "RPO", "Screen", "Special Teams", "Unknown" (or "Punt"/"Kickoff"/"PAT" only when unmistakable). NEVER default to "Run" if unclear — use "Unknown".
-- formation: exact playbook formation name if matched on our team's snap, else standard generic formation ("Shotgun", "Under Center", "Pistol", "Empty", "I-Form", "Trips", "Bunch", "Goal Line", "Special")
-- formation_source: "playbook" if formation matched our Team Playbook list, else "generic"
-- concept: exact playbook run/pass concept or defensive front if clearly matched, else "" if unsure (do NOT guess specific play names like "44 Power")
-- concept_source: "playbook" if concept/front matched our Team Playbook list, else "generic"
-- direction: "Left", "Middle", or "Right"
-- result: one of "Gain", "Loss", "Complete", "Incomplete", "TD", "Sack", "INT", "Fumble", "Penalty"
-- yards_gained: signed integer estimate of yards gained/lost
-- jersey_number: string of ball carrier or primary pass target jersey number if visible ("" if unreadable)
-- notes: ultra-short coaching observation (max 10 words, no quotes or newlines; note kickoff, PAT, or 2-pt try)
-- confidence: float between 0.0 and 1.0
-- is_dead_ball: true if this clip has no live snap/kickoff (dead ball, huddle, timeout, ref ball spot, warmup), else false
-- is_real_play: true if a real live snap/kickoff/punt/FG/PAT occurs, false for huddle break/warmup/dead ball/timeout
-- snap_in_sec: optional float seconds from clip start to snap/kickoff (tightening inside clip window)
-- whistle_out_sec: optional float seconds from clip start to whistle/tackle (tightening inside clip window)
+
+Allowed values (output strictly matches response_schema — omit extra prose):
+- quarter: "1"|"2"|"3"|"4"|"OT" | phase: "Offense"|"Defense"|"Special Teams"|"Unknown"
+- play_type: "Run"|"Pass"|"RPO"|"Screen"|"Special Teams"|"Unknown" (or "Punt"/"Kickoff"/"PAT" when unmistakable)
+- direction: "Left"|"Middle"|"Right" | hash: "L"|"M"|"R"
+- field_zone: "Backed Up"|"Own Half"|"Midfield"|"Red Zone"|"Goal Line"|""
+- result: "Gain"|"Loss"|"Complete"|"Incomplete"|"TD"|"Sack"|"INT"|"Fumble"|"Penalty"
+- ai_dd_confidence: "high"|"medium"|"low"|"none" (if "none", down/distance/ai_down/ai_distance must be null)
+- formation_source / concept_source: "playbook" only on exact listed playbook match for the resolved phase, else "generic"
+- snap_in_sec / whistle_out_sec: seconds from START of this clip (optional tightening)
+- notes: max 10 words (use "DEAD BALL no snap" if no live play)
 
 {STAGE2_LOCAL_CANDIDATE_RULES}
 {STAGE2_SIDELINE_DD_RULES}
 {STAGE2_PLAY_TYPE_PROOF_RULES}
 {PLAYBOOK_FIRST_RULES}
 {COMPACT_JSON_OUTPUT_RULES}
-Return ONLY compact JSON matching:
-{{"play":{{"quarter":"1","jersey_check":"Green jerseys aligned over ball with QB","phase":"Offense","ai_down":null,"ai_distance":null,"ai_dd_confidence":"none","down":null,"distance":null,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91,"is_dead_ball":false,"is_real_play":true,"snap_in_sec":1.5,"whistle_out_sec":7.2}}}}
 """.strip()
 
 PLAY_EXTRACTION_PROMPT = f"""
@@ -436,31 +421,24 @@ def normalize_play_record(
     except (TypeError, ValueError):
         conf = 0.75
 
+    raw_phase = raw.get("phase") or raw.get("side_of_ball") or raw.get("unit")
+    resolved_phase = _pick_valid(raw_phase, VALID_PHASES, "Unknown")
+
     raw_formation = str(raw.get("formation") or "Shotgun").strip()[:60] or "Shotgun"
     raw_concept = str(raw.get("concept") or "").strip()[:60]
-    if playbook_items is not None:
-        formation, formation_source = resolve_playbook_match(
-            raw_formation, "formation", playbook_items, default_value="Shotgun"
-        )
-        concept, concept_source = resolve_playbook_match(
-            raw_concept, "concept", playbook_items, default_value=""
-        )
-    else:
-        formation = raw_formation
-        formation_source = (
-            "playbook" if str(raw.get("formation_source") or "").strip().lower() == "playbook" else "generic"
-        )
-        concept = raw_concept
-        concept_source = (
-            "playbook" if str(raw.get("concept_source") or "").strip().lower() == "playbook" else "generic"
-        )
+    pb_list = playbook_items or []
+    formation, formation_source = resolve_playbook_match(
+        raw_formation, "formation", pb_list, default_value="Shotgun", phase=resolved_phase
+    )
+    concept, concept_source = resolve_playbook_match(
+        raw_concept, "concept", pb_list, default_value="", phase=resolved_phase
+    )
 
-    raw_phase = raw.get("phase") or raw.get("side_of_ball") or raw.get("unit")
     return {
         "start_sec": round(start, 2),
         "end_sec": round(end, 2),
         "quarter": _pick_valid(raw.get("quarter"), VALID_QUARTERS, "1"),
-        "phase": _pick_valid(raw_phase, VALID_PHASES, "Unknown"),
+        "phase": resolved_phase,
         "down": down,
         "distance": distance,
         "ai_down": ai_down,
@@ -852,17 +830,47 @@ def _mark_dead_ball_if_detected(fields: dict[str, Any], raw_item: dict[str, Any]
     return fields
 
 
-def deduplicate_plays(plays: list[dict[str, Any]], tolerance_sec: float = 3.5) -> list[dict[str, Any]]:
-    """Deduplicate plays captured twice across 5-minute segment overlap windows."""
+def interval_iou(start_a: float, end_a: float, start_b: float, end_b: float) -> float:
+    """Intersection-over-Union of two [start, end] time intervals (0.0 if disjoint or degenerate)."""
+    sa, ea = float(start_a), float(end_a)
+    sb, eb = float(start_b), float(end_b)
+    if ea <= sa or eb <= sb:
+        return 0.0
+    inter = max(0.0, min(ea, eb) - max(sa, sb))
+    if inter <= 0.0:
+        return 0.0
+    union = max(ea, eb) - min(sa, sb)
+    return (inter / union) if union > 0.0 else 0.0
+
+
+def deduplicate_plays(
+    plays: list[dict[str, Any]],
+    iou_threshold: float = STAGE1_DEDUP_IOU_THRESHOLD,
+    tolerance_sec: float | None = None,
+) -> list[dict[str, Any]]:
+    """Deduplicate plays captured twice across segment overlap windows using interval IoU."""
+    _ = tolerance_sec  # kept for backwards-compatible signature
     if not plays:
         return []
-    ordered = sorted(plays, key=lambda p: (p["start_sec"], -(p.get("ai_confidence") or 0.0)))
+    ordered = sorted(plays, key=lambda p: (float(p["start_sec"]), -(p.get("ai_confidence") or 0.0)))
     deduped: list[dict[str, Any]] = []
     for play in ordered:
-        if deduped and abs(play["start_sec"] - deduped[-1]["start_sec"]) <= tolerance_sec:
+        best_idx: int | None = None
+        best_iou = 0.0
+        for idx, ex in enumerate(deduped):
+            iou = interval_iou(
+                float(ex["start_sec"]),
+                float(ex["end_sec"]),
+                float(play["start_sec"]),
+                float(play["end_sec"]),
+            )
+            if iou >= iou_threshold and iou > best_iou:
+                best_iou = iou
+                best_idx = idx
+        if best_idx is not None:
             # Keep whichever detection has higher confidence
-            if (play.get("ai_confidence") or 0.0) > (deduped[-1].get("ai_confidence") or 0.0):
-                deduped[-1] = play
+            if (play.get("ai_confidence") or 0.0) > (deduped[best_idx].get("ai_confidence") or 0.0):
+                deduped[best_idx] = play
             continue
         deduped.append(play)
     return deduped
@@ -1187,6 +1195,114 @@ def build_team_playbook_context(
     )
 
 
+def build_compact_playbook_dictionary(
+    team_profile: dict[str, Any] | None = None,
+    roster: list[dict[str, Any]] | None = None,
+    playbook_items: list[dict[str, Any]] | None = None,
+    game_context: dict[str, Any] | None = None,
+) -> str:
+    """Build compact Jersey Identity + phase-gated Playbook Dictionary for Stage 2 (no raw PDFs or 12k text)."""
+    from backend.playbook_extractor import parse_playbook_items_from_text
+
+    profile = team_profile or {}
+    roster_list = roster or []
+    items_list = list(playbook_items or [])
+
+    if not items_list:
+        pb_text = str(profile.get("playbook_text") or "").strip()
+        if pb_text:
+            items_list = parse_playbook_items_from_text(pb_text)
+
+    custom_formations_raw = str(profile.get("custom_formations") or "").strip()
+    if custom_formations_raw:
+        existing_off_forms = {
+            str(it.get("name") or "").strip().lower()
+            for it in items_list
+            if str(it.get("category") or "").lower() == "formation"
+            and str(it.get("phase") or "Offense").lower().startswith("off")
+        }
+        for tok in custom_formations_raw.replace("\n", ",").split(","):
+            nm = tok.strip()
+            if nm and nm.lower() not in existing_off_forms:
+                items_list.append(
+                    {
+                        "category": "formation",
+                        "name": nm,
+                        "phase": "Offense",
+                        "aliases": "",
+                        "personnel": "",
+                        "play_family": "",
+                        "alignment_description": "",
+                    }
+                )
+                existing_off_forms.add(nm.lower())
+
+    sections: list[str] = [build_stage2_unit_and_dd_rules(team_profile, game_context)]
+
+    def _row(it: dict[str, Any]) -> str:
+        nm = str(it.get("name") or "").strip()[:48]
+        cat = str(it.get("category") or "formation").strip().lower()
+        pers = str(it.get("personnel") or "").strip()[:16] or "-"
+        fam = str(it.get("play_family") or "").strip()[:16] or "-"
+        als = str(it.get("aliases") or "").strip()[:48] or "-"
+        cue = str(it.get("alignment_description") or "").strip()[:90] or "-"
+        return f"{nm} | {cat} | {pers} | {fam} | {als} | {cue}"
+
+    off_items = [
+        it for it in items_list
+        if str(it.get("phase") or "Offense").strip().lower().startswith("off")
+    ]
+    def_items = [
+        it for it in items_list
+        if str(it.get("phase") or "").strip().lower().startswith("def")
+    ]
+    st_items = [
+        it for it in items_list
+        if str(it.get("phase") or "").strip().lower().startswith(("spec", "st"))
+    ]
+
+    if off_items:
+        lines = [
+            "PLAYBOOK OFFENSE TABLE (only match when phase=\"Offense\"; Name | Cat | Pers | Family | Aliases | Visual Cue):"
+        ]
+        lines.extend(_row(it) for it in off_items[:40])
+        sections.append("\n".join(lines))
+
+    if def_items:
+        lines = [
+            "PLAYBOOK DEFENSE TABLE (only match when phase=\"Defense\"; Name | Cat | Pers | Family | Aliases | Visual Cue):"
+        ]
+        lines.extend(_row(it) for it in def_items[:40])
+        sections.append("\n".join(lines))
+
+    if st_items:
+        lines = [
+            "PLAYBOOK SPECIAL TEAMS TABLE (only match when phase=\"Special Teams\"; Name | Cat | Pers | Family | Aliases | Visual Cue):"
+        ]
+        lines.extend(_row(it) for it in st_items[:20])
+        sections.append("\n".join(lines))
+
+    if roster_list:
+        r_tokens: list[str] = []
+        for r in roster_list[:80]:
+            j = str(r.get("jersey_number") or "").replace("#", "").strip()
+            pos = str(r.get("position") or "").strip().upper()
+            nm = str(r.get("player_name") or "").strip().split(" ")[0][:14]
+            if j:
+                r_tokens.append(f"#{j} {nm}({pos})" if pos and nm else f"#{j} {nm or pos}".strip())
+        if r_tokens:
+            sections.append("ROSTER: " + ", ".join(r_tokens))
+
+    if off_items or def_items or st_items:
+        sections.append(
+            "ANTI-HALLUCINATION RULE: Match playbook names STRICTLY within the table matching the clip's resolved `phase` "
+            "(never tag Defense plays with Offense items or vice versa). Set `formation_source`/`concept_source` to \"playbook\" "
+            "ONLY on an exact listed match; otherwise use a generic term (or \"\") with source=\"generic\"."
+        )
+
+    return "\n\n".join(sections)
+
+
 def build_play_extraction_prompt(
     team_profile: dict[str, Any] | None = None,
     roster: list[dict[str, Any]] | None = None,
@@ -1208,7 +1324,7 @@ def build_gemini_generation_config(
     """Build a Gemini 3.x / 2.5-compatible GenerateContentConfig with compact structured JSON output.
 
     - Enforces response_mime_type="application/json" and strict Pydantic response_schema when supplied.
-    - Sets max_output_tokens safely (default 32768) to avoid output truncation on dense segments.
+    - Sets max_output_tokens safely (default 4096) to avoid output truncation on dense segments.
     - Omits deprecated sampling parameters (temperature, top_p, top_k,
       frequency_penalty, presence_penalty, candidate_count).
     - Uses thinking_level ('minimal', 'low', 'medium', 'high') for Gemini 3.x, and maps it to
@@ -1649,13 +1765,13 @@ def extract_retry_after_sec(exc: Exception) -> float | None:
         raw_hdr = hdrs.get("retry-after") or hdrs.get("Retry-After")
         if raw_hdr:
             try:
-                return max(1.0, min(60.0, float(raw_hdr)))
+                return max(1.0, min(120.0, float(raw_hdr)))
             except (TypeError, ValueError):
                 pass
     m = re.search(r"retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s", str(exc), re.IGNORECASE)
     if m:
         try:
-            return max(1.0, min(60.0, float(m.group(1))))
+            return max(1.0, min(120.0, float(m.group(1))))
         except (TypeError, ValueError):
             pass
     return None
@@ -1805,13 +1921,18 @@ def build_clip_analysis_prompt(
     playbook_items: list[dict[str, Any]] | None = None,
     game_context: dict[str, Any] | None = None,
 ) -> str:
-    """Return Stage 2 single-clip Gemini analysis prompt including team/playbook context."""
-    unit_rules = build_stage2_unit_and_dd_rules(team_profile, game_context)
-    ctx = build_team_playbook_context(team_profile, roster, playbook_files, playbook_items, game_context)
-    return unit_rules + "\n\n" + CLIP_ANALYSIS_PROMPT + ctx
+    """Return Stage 2 single-clip Gemini analysis prompt with compact jersey+playbook dictionary (no raw PDFs/12k text)."""
+    _ = playbook_files
+    compact_ctx = build_compact_playbook_dictionary(team_profile, roster, playbook_items, game_context)
+    return compact_ctx + "\n\n" + CLIP_ANALYSIS_PROMPT
 
 
-def parse_clip_analysis_json(raw_text: str, start_sec: float, end_sec: float) -> dict[str, Any]:
+def parse_clip_analysis_json(
+    raw_text: str,
+    start_sec: float,
+    end_sec: float,
+    playbook_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Parse Stage 2 single-clip Gemini JSON response defensively into a normalized play tag dict."""
     text = strip_markdown_fences(raw_text)
 
@@ -1842,7 +1963,7 @@ def parse_clip_analysis_json(raw_text: str, start_sec: float, end_sec: float) ->
     # Preserve exact sliced clip boundaries from Stage 1
     raw_play["start_sec"] = start_sec
     raw_play["end_sec"] = end_sec
-    norm = normalize_play_record(raw_play, offset_sec=0.0)
+    norm = normalize_play_record(raw_play, offset_sec=0.0, playbook_items=playbook_items)
     if norm is None:
         return {
             "start_sec": round(start_sec, 2),
@@ -2035,8 +2156,10 @@ def analyze_clip_with_gemini(
     model_name: str = DEFAULT_GEMINI_ANALYSIS_MODEL,
     prompt: str | None = None,
     playbook_files: list[dict[str, Any]] | None = None,
+    playbook_items: list[dict[str, Any]] | None = None,
     thinking_level: str = DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL,
     video_processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE,
+    video_fps: float = STAGE2_BATCH_VIDEO_FPS,
     uploader: Callable[..., dict[str, Any]] = resumable_upload_to_gemini_files,
     waiter: Callable[..., dict[str, Any]] = wait_for_gemini_file_active,
     remote_deleter: Callable[..., None] = delete_gemini_file,
@@ -2045,7 +2168,8 @@ def analyze_clip_with_gemini(
     sleep_fn: Callable[[float], None] = time.sleep,
     usage_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Stage 2: Run detailed play & stat analysis on a single sliced play clip (skipping dead time)."""
+    """Stage 2: Run detailed play & stat analysis on a single sliced play clip at explicit fps (no raw playbook PDFs)."""
+    _ = playbook_files  # raw PDFs/images are never re-attached on Stage 2 calls
     mode = normalize_video_processing_mode(video_processing_mode)
     active_prompt = prompt or CLIP_ANALYSIS_PROMPT
     path = Path(clip_path)
@@ -2063,7 +2187,7 @@ def analyze_clip_with_gemini(
     try:
         if generator is not None:
             raw_text = call_with_rate_limit_backoff(
-                lambda: generator(path, model_name, api_key, active_prompt, playbook_files or [], thinking_level),
+                lambda: generator(path, model_name, api_key, active_prompt, [], thinking_level),
                 sleep_fn=sleep_fn,
                 on_retry=on_retry,
             )
@@ -2087,21 +2211,8 @@ def analyze_clip_with_gemini(
             c_uri = c_meta.get("uri") or up_clip.get("uri", "")
             input_items: list[dict[str, Any]] = [
                 build_interactions_video_input(uri=c_uri, mime_type="video/mp4", processing_mode=mode),
+                {"type": "text", "text": active_prompt},
             ]
-            input_items.extend(
-                _build_interactions_playbook_inputs(
-                    playbook_files or [],
-                    uploader=lambda p, display_name, mime_type: uploader(
-                        p, api_key=api_key, display_name=display_name, mime_type=mime_type
-                    ),
-                    wait_fn=lambda rn: waiter(rn, api_key=api_key),
-                    uploaded_remotes=uploaded_remotes,
-                    sleep_fn=sleep_fn,
-                    on_retry=on_retry,
-                    log_prefix="Stage 2 clip",
-                )
-            )
-            input_items.append({"type": "text", "text": active_prompt})
 
             http_opts = types.HttpOptions(timeout=STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC * 1000)
             genai_client = genai.Client(api_key=api_key, http_options=http_opts)
@@ -2110,6 +2221,7 @@ def analyze_clip_with_gemini(
                 input_items,
                 thinking_level=thinking_level,
                 response_schema=SingleClipResponseSchema,
+                max_output_tokens=STAGE2_MAX_OUTPUT_TOKENS,
                 timeout_sec=STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC,
             )
             interaction = call_with_rate_limit_backoff(
@@ -2127,10 +2239,16 @@ def analyze_clip_with_gemini(
             from google import genai
             from google.genai import types
 
+            meta = types.VideoMetadata(fps=float(video_fps))
             contents: list[Any] = []
             clip_size = path.stat().st_size
             if clip_size <= INLINE_CLIP_MAX_BYTES:
-                contents.append(types.Part.from_bytes(data=path.read_bytes(), mime_type="video/mp4"))
+                contents.append(
+                    types.Part(
+                        inline_data=types.Blob(data=path.read_bytes(), mime_type="video/mp4"),
+                        video_metadata=meta,
+                    )
+                )
             else:
                 up_clip = call_with_rate_limit_backoff(
                     lambda: uploader(
@@ -2146,34 +2264,12 @@ def analyze_clip_with_gemini(
                 uploaded_remotes.append(c_name)
                 c_meta = waiter(c_name, api_key=api_key)
                 c_uri = c_meta.get("uri") or up_clip.get("uri", "")
-                contents.append(types.Part.from_uri(file_uri=c_uri, mime_type="video/mp4"))
-
-            # Attach uploaded playbook PDFs & diagram images as multimodal context
-            for pf in playbook_files or []:
-                p_path = Path(pf.get("stored_path") or "")
-                mime = str(pf.get("mime_type") or "")
-                if not p_path.is_file() or not mime:
-                    continue
-                size = p_path.stat().st_size
-                if size <= INLINE_PLAYBOOK_MAX_BYTES:
-                    contents.append(types.Part.from_bytes(data=p_path.read_bytes(), mime_type=mime))
-                else:
-                    up_pb = call_with_rate_limit_backoff(
-                        lambda p=p_path, m=mime, n=(pf.get("original_name") or p_path.name): uploader(
-                            p,
-                            api_key=api_key,
-                            display_name=n,
-                            mime_type=m,
-                        ),
-                        sleep_fn=sleep_fn,
-                        on_retry=on_retry,
+                contents.append(
+                    types.Part(
+                        file_data=types.FileData(file_uri=c_uri, mime_type="video/mp4"),
+                        video_metadata=meta,
                     )
-                    pb_name = up_pb["name"]
-                    uploaded_remotes.append(pb_name)
-                    pb_active = waiter(pb_name, api_key=api_key)
-                    pb_uri = pb_active.get("uri") or up_pb.get("uri", "")
-                    if pb_uri:
-                        contents.append(types.Part.from_uri(file_uri=pb_uri, mime_type=mime))
+                )
 
             contents.append(active_prompt)
 
@@ -2181,6 +2277,8 @@ def analyze_clip_with_gemini(
             gen_config = build_gemini_generation_config(
                 thinking_level=thinking_level,
                 response_schema=SingleClipResponseSchema,
+                max_output_tokens=STAGE2_MAX_OUTPUT_TOKENS,
+                model_name=model_name,
             )
             response = call_with_rate_limit_backoff(
                 lambda: genai_client.models.generate_content(
@@ -2197,14 +2295,17 @@ def analyze_clip_with_gemini(
         if usage_out is not None:
             usage_out.update(usage_info)
         logger.info(
-            "Stage 2 clip %s finished in %.2fs (model=%s, processing=%s, %s)",
+            "Stage 2 clip %s finished in %.2fs (model=%s, processing=%s, fps=%.1f, %s)",
             path.name,
             time.monotonic() - t_gen,
             model_name,
             mode,
+            float(video_fps),
             format_token_usage_log(usage_info),
         )
-        return parse_clip_analysis_json(raw_text, start_sec=start_sec, end_sec=end_sec)
+        return parse_clip_analysis_json(
+            raw_text, start_sec=start_sec, end_sec=end_sec, playbook_items=playbook_items
+        )
     finally:
         for r_name in uploaded_remotes:
             remote_deleter(r_name, api_key=api_key)
@@ -2218,60 +2319,39 @@ def build_batch_clip_analysis_prompt(
     playbook_items: list[dict[str, Any]] | None = None,
     game_context: dict[str, Any] | None = None,
 ) -> str:
-    """Build Stage 2 batched mini-reel prompt listing each play_id and exact reel timestamp window."""
-    windows_lines = [
-        f"- play_id={item['play_id']}: {item['reel_start_sec']:.2f}s to {item['reel_end_sec']:.2f}s (duration {item['duration_sec']:.2f}s)"
-        for item in batch_manifest
-    ]
+    """Build Stage 2 multi-part batch prompt (Jersey + compact playbook dictionary first, no raw PDFs/12k text)."""
+    _ = playbook_files  # raw PDFs/images are never attached on Stage 2 batches
+    windows_lines = []
+    for idx, item in enumerate(batch_manifest, start=1):
+        c_idx = int(item.get("clip_index") or idx)
+        dur = float(item.get("duration_sec") or 0.0)
+        windows_lines.append(f"- === CLIP {c_idx} (play_id={item['play_id']}, {dur:.1f}s) ===")
     expected_ids = [int(item["play_id"]) for item in batch_manifest]
-    unit_rules = build_stage2_unit_and_dd_rules(team_profile, game_context)
-    base_prompt = f"""
-You are an expert American football video coordinator analysing a concatenated mini-reel containing {len(batch_manifest)} sequential snap-to-whistle play clips (dead time has already been removed).
+    compact_ctx = build_compact_playbook_dictionary(team_profile, roster, playbook_items, game_context)
+    return f"""{compact_ctx}
 
-{unit_rules}
+You are an expert American football video coordinator analysing {len(batch_manifest)} separate snap-to-whistle play clip Parts labeled in order above.
 
-PLAYS IN THIS MINI-REEL (exact timestamps relative to the start of this mini-reel):
+CLIPS IN THIS BATCH (return exactly one JSON object per play_id in {expected_ids}):
 {chr(10).join(windows_lines)}
 
-For EVERY play listed above (expected play_id list: {expected_ids}), watch its exact timestamp window and tag all coaching fields:
-- play_id: integer matching the exact play_id from the list above (REQUIRED)
-- quarter: "1", "2", "3", "4", or "OT"
-- jersey_check: REQUIRED brief check (8-12 words) BEFORE phase identifying which jersey color is lined up with the ball/center/QB at the snap
-- phase: "Offense", "Defense", "Special Teams", or "Unknown" (unit/side_of_ball — NEVER default to "Offense" if jersey colors can't be distinguished)
-- ai_down: integer 1, 2, 3, or 4 ONLY if the near-sideline down box flip-card (1-4), chains, scoreboard, or ref signal is clearly legible — NEVER guess (return null when obscured, too far away, or for kickoffs/PAT/2-pt tries)
-- ai_distance: integer yards to go ONLY if visibly confirmed from the orange chain sticks/first-down marker or scoreboard — NEVER guess (return null when not legible)
-- ai_dd_confidence: "high" (clear down box flip-card/chains/scoreboard), "medium" (partially legible marker or ref signal), "low" (brief/distant cue), or "none" (not legible — down/distance/ai_down/ai_distance must ALL be null)
-- down: same as ai_down (nullable integer 1-4)
-- distance: same as ai_distance (nullable integer)
-- hash: "L" (left hash), "M" (middle), or "R" (right hash)
-- field_zone: "Backed Up", "Own Half", "Midfield", "Red Zone", "Goal Line", or "" if yard line unclear
-- visual_check: REQUIRED brief step-by-step check (10-15 words) BEFORE play_type describing OL first step (forward/pull vs pass-set/retreat) and QB action (mesh/handoff vs dropback/rollout/throw/routes)
-- play_type: "Run", "Pass", "RPO", "Screen", "Special Teams", "Unknown" (or "Punt"/"Kickoff"/"PAT" only when unmistakable). NEVER default to "Run" if unclear — use "Unknown".
-- formation: exact playbook formation name if matched on our team's snap, else standard generic formation ("Shotgun", "Under Center", "Pistol", "Empty", "I-Form", "Trips", "Bunch", "Goal Line", "Special")
-- formation_source: "playbook" if formation matched our Team Playbook list, else "generic"
-- concept: exact playbook run/pass concept or defensive front if clearly matched, else "" if unsure (do NOT guess specific play names like "44 Power")
-- concept_source: "playbook" if concept/front matched our Team Playbook list, else "generic"
-- direction: "Left", "Middle", or "Right"
-- result: one of "Gain", "Loss", "Complete", "Incomplete", "TD", "Sack", "INT", "Fumble", "Penalty"
-- yards_gained: signed integer estimate of yards gained/lost
-- jersey_number: string of ball carrier or primary pass target jersey number if visible ("" if unreadable)
-- notes: ultra-short coaching observation (max 10 words, no quotes or newlines; note kickoff, PAT, 2-pt try, or "DEAD BALL no snap" if no live play)
-- confidence: float between 0.0 and 1.0
-- is_dead_ball: true if this clip has no live snap/kickoff (dead ball, huddle, timeout, ref ball spot, warmup), else false
-- is_real_play: true if a real live snap/kickoff/punt/FG/PAT occurs, false for huddle break/warmup/dead ball/timeout
-- snap_in_sec: optional float seconds from the start of this play window to snap/kickoff (tightening inside window)
-- whistle_out_sec: optional float seconds from the start of this play window to whistle/tackle (tightening inside window)
+Allowed values (output strictly matches response_schema — omit extra prose):
+- play_id: exact integer from {expected_ids}
+- quarter: "1"|"2"|"3"|"4"|"OT" | phase: "Offense"|"Defense"|"Special Teams"|"Unknown"
+- play_type: "Run"|"Pass"|"RPO"|"Screen"|"Special Teams"|"Unknown" (or "Punt"/"Kickoff"/"PAT" when unmistakable)
+- direction: "Left"|"Middle"|"Right" | hash: "L"|"M"|"R"
+- field_zone: "Backed Up"|"Own Half"|"Midfield"|"Red Zone"|"Goal Line"|""
+- result: "Gain"|"Loss"|"Complete"|"Incomplete"|"TD"|"Sack"|"INT"|"Fumble"|"Penalty"
+- ai_dd_confidence: "high"|"medium"|"low"|"none" (if "none", down/distance/ai_down/ai_distance must be null)
+- formation_source / concept_source: "playbook" only on exact listed playbook match for the resolved phase, else "generic"
+- snap_in_sec / whistle_out_sec: seconds from START of that individual clip (optional tightening)
+- notes: max 10 words (use "DEAD BALL no snap" if no live play)
 
 {STAGE2_LOCAL_CANDIDATE_RULES}
 {STAGE2_SIDELINE_DD_RULES}
 {STAGE2_PLAY_TYPE_PROOF_RULES}
 {PLAYBOOK_FIRST_RULES}
-{COMPACT_JSON_OUTPUT_RULES}
-Return ONLY a compact JSON array with EXACTLY {len(batch_manifest)} objects — one object per play_id in {expected_ids}:
-[{{"play_id":{expected_ids[0]},"quarter":"1","jersey_check":"Green jerseys aligned over ball with QB","phase":"Offense","ai_down":null,"ai_distance":null,"ai_dd_confidence":"none","down":null,"distance":null,"hash":"L","field_zone":"Own Half","visual_check":"OL fires forward RG pulls QB meshes with RB","play_type":"Run","formation":"Shotgun","formation_source":"generic","concept":"","concept_source":"generic","direction":"Right","result":"Gain","yards_gained":6,"jersey_number":"24","notes":"OL downhill pull right RB gain","confidence":0.91,"is_dead_ball":false,"is_real_play":true,"snap_in_sec":1.5,"whistle_out_sec":7.2}}]
-""".strip()
-    ctx = build_team_playbook_context(team_profile, roster, playbook_files, playbook_items, game_context)
-    return base_prompt + ctx
+{COMPACT_JSON_OUTPUT_RULES}""".strip()
 
 
 def parse_batch_clip_analysis_json(
@@ -2355,6 +2435,7 @@ def analyze_clip_batch_with_gemini(
     game_context: dict[str, Any] | None = None,
     thinking_level: str = DEFAULT_GEMINI_ANALYSIS_THINKING_LEVEL,
     video_processing_mode: str = DEFAULT_VIDEO_PROCESSING_MODE,
+    video_fps: float = STAGE2_BATCH_VIDEO_FPS,
     uploader: Callable[..., dict[str, Any]] = resumable_upload_to_gemini_files,
     waiter: Callable[..., dict[str, Any]] = wait_for_gemini_file_active,
     remote_deleter: Callable[..., None] = delete_gemini_file,
@@ -2365,42 +2446,44 @@ def analyze_clip_batch_with_gemini(
     reel_path_out: list[Path] | None = None,
     usage_out: dict[str, Any] | None = None,
 ) -> tuple[dict[int, dict[str, Any]], list[int]]:
-    """Stage 2: Concatenate a batch of sliced clips via -c copy into a mini-reel, analyse with Gemini 3.8, and clean up."""
+    """Stage 2: Send up to STAGE2_BATCH_SIZE separate labelled play clip Parts at explicit fps (no mini-reel concat)."""
     import inspect
 
+    _ = (temp_dir, playbook_files, reel_path_out)  # kept for backwards-compatible signature
     if not batch_entries:
         return {}, []
 
     mode = normalize_video_processing_mode(video_processing_mode)
     batch_plays_by_id = {int(play["id"]): play for play, _ in batch_entries}
     play_ids = list(batch_plays_by_id.keys())
-    reel_dir = Path(temp_dir) if temp_dir else batch_entries[0][1].parent
-    reel_path = reel_dir / f"stage2_batch_{batch_index:04d}_{int(time.time() * 1000)}.mp4"
-    if reel_path_out is not None:
-        reel_path_out.append(reel_path)
+    manifest: list[dict[str, Any]] = []
+    for idx, (play, clip_path) in enumerate(batch_entries, start=1):
+        c_path = Path(clip_path)
+        if not c_path.is_file():
+            raise FileNotFoundError(f"Sliced play clip not found on disk: {c_path}")
+        dur = max(0.5, float(play.get("end_sec", 0.0)) - float(play.get("start_sec", 0.0)))
+        manifest.append(
+            {
+                "clip_index": idx,
+                "play_id": int(play["id"]),
+                "clip_path": c_path,
+                "duration_sec": round(dur, 2),
+                "size_bytes": int(c_path.stat().st_size),
+            }
+        )
 
-    t_concat = time.monotonic()
+    total_bytes = sum(int(m["size_bytes"]) for m in manifest)
     logger.info(
-        "Stage 2 batch #%d: starting mini-reel concat (-c copy) for play_ids=%s (processing=%s)",
+        "Stage 2 batch #%d: prepared %d separate clip Part(s) for play_ids=%s (%.2f MB total, fps=%.1f, processing=%s)",
         batch_index,
+        len(manifest),
         play_ids,
+        total_bytes / (1024 * 1024),
+        float(video_fps),
         mode,
     )
-    manifest = concatenate_clips_to_reel(
-        [(int(play["id"]), clip_path) for play, clip_path in batch_entries],
-        reel_path,
-        allow_reencode=False,
-    )
-    reel_size = reel_path.stat().st_size if reel_path.is_file() else 0
-    logger.info(
-        "Stage 2 batch #%d: mini-reel ready (%s, %.2f MB) in %.2fs",
-        batch_index,
-        reel_path.name,
-        reel_size / (1024 * 1024),
-        time.monotonic() - t_concat,
-    )
     batch_prompt = build_batch_clip_analysis_prompt(
-        manifest, team_profile, roster, playbook_files, playbook_items, game_context
+        manifest, team_profile, roster, None, playbook_items, game_context
     )
 
     waiter_params = inspect.signature(waiter).parameters
@@ -2423,6 +2506,7 @@ def analyze_clip_batch_with_gemini(
     try:
         if generator is not None:
             t_gen = time.monotonic()
+            clip_paths = [m["clip_path"] for m in manifest]
             logger.info(
                 "Stage 2 batch #%d: calling custom generator (model=%s, processing=%s, thinking=%s, play_ids=%s)",
                 batch_index,
@@ -2433,12 +2517,12 @@ def analyze_clip_batch_with_gemini(
             )
             raw_text = call_with_rate_limit_backoff(
                 lambda: generator(
-                    reel_path,
+                    clip_paths,
                     manifest,
                     model_name,
                     api_key,
                     batch_prompt,
-                    playbook_files or [],
+                    [],
                     thinking_level,
                 ),
                 sleep_fn=sleep_fn,
@@ -2456,56 +2540,50 @@ def analyze_clip_batch_with_gemini(
             from google import genai
             from google.genai import types
 
-            t_up = time.monotonic()
-            logger.info(
-                "Stage 2 batch #%d: uploading mini-reel %.2f MB to Gemini Files API for interactions (%s)...",
-                batch_index,
-                reel_size / (1024 * 1024),
-                mode,
-            )
-            up_reel = call_with_rate_limit_backoff(
-                lambda: uploader(
-                    reel_path,
-                    api_key=api_key,
-                    display_name=reel_path.name,
-                    mime_type="video/mp4",
-                ),
-                sleep_fn=sleep_fn,
-                on_retry=on_retry,
-            )
-            r_name = up_reel["name"]
-            uploaded_remotes.append(r_name)
-            logger.info(
-                "Stage 2 batch #%d: upload complete (%s) in %.2fs",
-                batch_index,
-                r_name,
-                time.monotonic() - t_up,
-            )
-            t_poll = time.monotonic()
-            r_meta = _wait_active(r_name)
-            logger.info(
-                "Stage 2 batch #%d: remote file %s ACTIVE in %.2fs",
-                batch_index,
-                r_name,
-                time.monotonic() - t_poll,
-            )
-            r_uri = r_meta.get("uri") or up_reel.get("uri", "")
-            input_items: list[dict[str, Any]] = [
-                build_interactions_video_input(uri=r_uri, mime_type="video/mp4", processing_mode=mode),
-            ]
-            input_items.extend(
-                _build_interactions_playbook_inputs(
-                    playbook_files or [],
-                    uploader=lambda p, display_name, mime_type: uploader(
-                        p, api_key=api_key, display_name=display_name, mime_type=mime_type
+            input_items: list[dict[str, Any]] = []
+            for m in manifest:
+                c_path = m["clip_path"]
+                t_up = time.monotonic()
+                logger.info(
+                    "Stage 2 batch #%d: uploading clip %d (play_id=%d, %.2f MB) to Gemini Files API for interactions (%s)...",
+                    batch_index,
+                    m["clip_index"],
+                    m["play_id"],
+                    m["size_bytes"] / (1024 * 1024),
+                    mode,
+                )
+                up_clip = call_with_rate_limit_backoff(
+                    lambda p=c_path: uploader(
+                        p,
+                        api_key=api_key,
+                        display_name=p.name,
+                        mime_type="video/mp4",
                     ),
-                    wait_fn=_wait_active,
-                    uploaded_remotes=uploaded_remotes,
                     sleep_fn=sleep_fn,
                     on_retry=on_retry,
-                    log_prefix=f"Stage 2 batch #{batch_index}",
                 )
-            )
+                r_name = up_clip["name"]
+                uploaded_remotes.append(r_name)
+                logger.info(
+                    "Stage 2 batch #%d: upload complete (%s) in %.2fs",
+                    batch_index,
+                    r_name,
+                    time.monotonic() - t_up,
+                )
+                t_poll = time.monotonic()
+                r_meta = _wait_active(r_name)
+                logger.info(
+                    "Stage 2 batch #%d: remote file %s ACTIVE in %.2fs",
+                    batch_index,
+                    r_name,
+                    time.monotonic() - t_poll,
+                )
+                r_uri = r_meta.get("uri") or up_clip.get("uri", "")
+                label_txt = f"=== CLIP {m['clip_index']} (play_id={m['play_id']}, {m['duration_sec']:.1f}s) ==="
+                input_items.append({"type": "text", "text": label_txt})
+                input_items.append(
+                    build_interactions_video_input(uri=r_uri, mime_type="video/mp4", processing_mode=mode)
+                )
             input_items.append({"type": "text", "text": batch_prompt})
 
             http_opts = types.HttpOptions(timeout=STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC * 1000)
@@ -2515,6 +2593,7 @@ def analyze_clip_batch_with_gemini(
                 input_items,
                 thinking_level=thinking_level,
                 response_schema=list[BatchClipPlaySchema],
+                max_output_tokens=STAGE2_MAX_OUTPUT_TOKENS,
                 timeout_sec=STAGE2_AGENTIC_GENERATE_TIMEOUT_SEC,
             )
             t_gen = time.monotonic()
@@ -2552,75 +2631,71 @@ def analyze_clip_batch_with_gemini(
             from google.genai import types
 
             contents: list[Any] = []
-            if reel_size <= INLINE_CLIP_MAX_BYTES:
+            send_inline = total_bytes <= INLINE_BATCH_TOTAL_MAX_BYTES and all(
+                int(m["size_bytes"]) <= INLINE_CLIP_MAX_BYTES for m in manifest
+            )
+            meta = types.VideoMetadata(fps=float(video_fps))
+            if send_inline:
                 logger.info(
-                    "Stage 2 batch #%d: sending mini-reel inline (%.2f MB <= 15 MB)",
+                    "Stage 2 batch #%d: sending %d clip Part(s) inline (%.2f MB <= 15 MB, fps=%.1f)",
                     batch_index,
-                    reel_size / (1024 * 1024),
+                    len(manifest),
+                    total_bytes / (1024 * 1024),
+                    float(video_fps),
                 )
-                contents.append(types.Part.from_bytes(data=reel_path.read_bytes(), mime_type="video/mp4"))
-            else:
-                t_up = time.monotonic()
-                logger.info(
-                    "Stage 2 batch #%d: uploading mini-reel %.2f MB to Gemini Files API...",
-                    batch_index,
-                    reel_size / (1024 * 1024),
-                )
-                up_reel = call_with_rate_limit_backoff(
-                    lambda: uploader(
-                        reel_path,
-                        api_key=api_key,
-                        display_name=reel_path.name,
-                        mime_type="video/mp4",
-                    ),
-                    sleep_fn=sleep_fn,
-                    on_retry=on_retry,
-                )
-                r_name = up_reel["name"]
-                uploaded_remotes.append(r_name)
-                logger.info(
-                    "Stage 2 batch #%d: upload complete (%s) in %.2fs",
-                    batch_index,
-                    r_name,
-                    time.monotonic() - t_up,
-                )
-                t_poll = time.monotonic()
-                r_meta = _wait_active(r_name)
-                logger.info(
-                    "Stage 2 batch #%d: remote file %s ACTIVE in %.2fs",
-                    batch_index,
-                    r_name,
-                    time.monotonic() - t_poll,
-                )
-                r_uri = r_meta.get("uri") or up_reel.get("uri", "")
-                contents.append(types.Part.from_uri(file_uri=r_uri, mime_type="video/mp4"))
-
-            for pf in playbook_files or []:
-                p_path = Path(pf.get("stored_path") or "")
-                mime = str(pf.get("mime_type") or "")
-                if not p_path.is_file() or not mime:
-                    continue
-                size = p_path.stat().st_size
-                if size <= INLINE_PLAYBOOK_MAX_BYTES:
-                    contents.append(types.Part.from_bytes(data=p_path.read_bytes(), mime_type=mime))
+            for m in manifest:
+                c_path = m["clip_path"]
+                label_txt = f"=== CLIP {m['clip_index']} (play_id={m['play_id']}, {m['duration_sec']:.1f}s) ==="
+                contents.append(label_txt)
+                if send_inline:
+                    contents.append(
+                        types.Part(
+                            inline_data=types.Blob(data=c_path.read_bytes(), mime_type="video/mp4"),
+                            video_metadata=meta,
+                        )
+                    )
                 else:
-                    logger.info("Stage 2 batch #%d: uploading playbook file %s (%.2f MB)", batch_index, p_path.name, size / (1024 * 1024))
-                    up_pb = call_with_rate_limit_backoff(
-                        lambda p=p_path, m=mime, n=(pf.get("original_name") or p_path.name): uploader(
+                    t_up = time.monotonic()
+                    logger.info(
+                        "Stage 2 batch #%d: uploading clip %d (play_id=%d, %.2f MB) to Gemini Files API...",
+                        batch_index,
+                        m["clip_index"],
+                        m["play_id"],
+                        m["size_bytes"] / (1024 * 1024),
+                    )
+                    up_clip = call_with_rate_limit_backoff(
+                        lambda p=c_path: uploader(
                             p,
                             api_key=api_key,
-                            display_name=n,
-                            mime_type=m,
+                            display_name=p.name,
+                            mime_type="video/mp4",
                         ),
                         sleep_fn=sleep_fn,
                         on_retry=on_retry,
                     )
-                    pb_name = up_pb["name"]
-                    uploaded_remotes.append(pb_name)
-                    pb_active = _wait_active(pb_name)
-                    pb_uri = pb_active.get("uri") or up_pb.get("uri", "")
-                    if pb_uri:
-                        contents.append(types.Part.from_uri(file_uri=pb_uri, mime_type=mime))
+                    r_name = up_clip["name"]
+                    uploaded_remotes.append(r_name)
+                    logger.info(
+                        "Stage 2 batch #%d: upload complete (%s) in %.2fs",
+                        batch_index,
+                        r_name,
+                        time.monotonic() - t_up,
+                    )
+                    t_poll = time.monotonic()
+                    r_meta = _wait_active(r_name)
+                    logger.info(
+                        "Stage 2 batch #%d: remote file %s ACTIVE in %.2fs",
+                        batch_index,
+                        r_name,
+                        time.monotonic() - t_poll,
+                    )
+                    r_uri = r_meta.get("uri") or up_clip.get("uri", "")
+                    contents.append(
+                        types.Part(
+                            file_data=types.FileData(file_uri=r_uri, mime_type="video/mp4"),
+                            video_metadata=meta,
+                        )
+                    )
 
             contents.append(batch_prompt)
 
@@ -2629,14 +2704,17 @@ def analyze_clip_batch_with_gemini(
             gen_config = build_gemini_generation_config(
                 thinking_level=thinking_level,
                 response_schema=list[BatchClipPlaySchema],
+                max_output_tokens=STAGE2_MAX_OUTPUT_TOKENS,
+                model_name=model_name,
             )
             t_gen = time.monotonic()
             logger.info(
-                "Stage 2 batch #%d: calling generate_content (model=%s, processing=%s, thinking=%s, play_ids=%s, timeout=%ds)",
+                "Stage 2 batch #%d: calling generate_content (model=%s, processing=%s, thinking=%s, fps=%.1f, play_ids=%s, timeout=%ds)",
                 batch_index,
                 model_name,
                 mode,
                 thinking_level,
+                float(video_fps),
                 play_ids,
                 STAGE2_GENERATE_TIMEOUT_SEC,
             )
@@ -2677,16 +2755,13 @@ def analyze_clip_batch_with_gemini(
         )
         raise
     finally:
-        # Always clean up the temporary batch mini-reel and any remote Files API uploads
-        reel_path.unlink(missing_ok=True)
+        # Always clean up any remote Files API uploads
         for r_name in list(uploaded_remotes):
             try:
                 remote_deleter(r_name, api_key=api_key)
                 logger.info("Stage 2 batch #%d: deleted remote Gemini file %s", batch_index, r_name)
             except Exception as del_exc:
                 logger.warning("Stage 2 batch #%d: failed deleting remote file %s: %s", batch_index, r_name, del_exc)
-            if uploaded_remotes_out is None:
-                continue
         if uploaded_remotes_out is not None:
             uploaded_remotes_out.clear()
 
@@ -2815,6 +2890,9 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
         )
         or DEFAULT_STAGED_MODEL_S3_ESCALATE
     )
+    staged_default = "true" if bool(getattr(settings, "staged_review", True)) else "false"
+    staged_raw = read_dotenv_pair(env_path, "STAGED_REVIEW", staged_default).strip().lower()
+    staged_review_on = staged_raw in {"1", "true", "yes", "on"}
 
     return {
         "segmentation_model": seg_model,
@@ -2832,6 +2910,7 @@ def resolve_two_stage_gemini_config(settings: Settings) -> dict[str, Any]:
         "stage1_detector": stage1_detector,
         "local_stage1_workers": local_stage1_workers,
         "local_stage1_hwaccel": local_stage1_hwaccel,
+        "staged_review": staged_review_on,
     }
 
 
@@ -3101,7 +3180,7 @@ def run_gemini_analysis_job(
                 )
 
             if replace_ai:
-                db.bulk_insert_plays(game_id, [], replace_ai=True)
+                db.bulk_insert_plays(game_id, [], replace_ai=True, clips_dir=settings.clips_dir)
 
             if local_detector_fn is None:
                 from backend.local_stage1 import run_local_stage1_detection
@@ -3204,7 +3283,7 @@ def run_gemini_analysis_job(
 
             # Clear previous AI-suggested plays once before checkpointing fresh segments (confirmed/manual plays are kept)
             if replace_ai:
-                db.bulk_insert_plays(game_id, [], replace_ai=True)
+                db.bulk_insert_plays(game_id, [], replace_ai=True, clips_dir=settings.clips_dir)
 
             max_seg_attempts = 1 + max(0, int(segment_max_retries))
 
@@ -3327,12 +3406,20 @@ def run_gemini_analysis_job(
                     len(seg_plays),
                 )
 
-                # Checkpoint this segment's plays into SQLite immediately (deduplicating overlap windows)
+                # Checkpoint this segment's plays into SQLite immediately (deduplicating overlap windows by IoU)
                 for play in sorted(seg_plays, key=lambda p: (p["start_sec"], -(p.get("ai_confidence") or 0.0))):
-                    overlap_match = next(
-                        (ex for ex in checkpointed_plays if abs(ex["start_sec"] - play["start_sec"]) <= 3.5),
-                        None,
-                    )
+                    overlap_match: dict[str, Any] | None = None
+                    best_iou = 0.0
+                    for ex in checkpointed_plays:
+                        iou = interval_iou(
+                            float(ex["start_sec"]),
+                            float(ex["end_sec"]),
+                            float(play["start_sec"]),
+                            float(play["end_sec"]),
+                        )
+                        if iou >= STAGE1_DEDUP_IOU_THRESHOLD and iou > best_iou:
+                            best_iou = iou
+                            overlap_match = ex
                     if overlap_match is not None:
                         if (play.get("ai_confidence") or 0.0) > (overlap_match.get("ai_confidence") or 0.0):
                             updated_row = db.update_play(overlap_match["id"], play)
@@ -3543,7 +3630,7 @@ def run_gemini_analysis_job(
                 f"Detected, sliced & analysed {len(deduped)} play(s) "
                 f"(Stage 1: {s1_label} → Stage 2: {ana_model}, processing={effective_vproc_mode}, "
                 f"batch={stage2_batch_size}{trial_done_note}{slice_note}{combined_tokens_note}){ctx_note}{missing_note}. "
-                "Temporary proxies & batch reels cleaned up."
+                "Temporary proxies cleaned up (multi-part play clips analysed)."
             )
         else:
             final_msg = (
@@ -3658,7 +3745,7 @@ def _run_stage2_analysis_entries(
     import inspect
 
     if (
-        getattr(settings, "staged_review", False)
+        bool(resolve_two_stage_gemini_config(settings).get("staged_review", True))
         and not use_single_clip_override
         and active_stage2_batch_fn is analyze_clip_batch_with_gemini
     ):
@@ -3675,6 +3762,8 @@ def _run_stage2_analysis_entries(
             rpm_delay_sec=rpm_delay_sec,
             team_profile=team_profile,
             game_context=game_context,
+            playbook_items=playbook_items,
+            roster=roster,
             tracker=tracker,
             manage_tracker_lifecycle=manage_tracker_lifecycle,
             sleep_fn=sleep_fn,
@@ -3698,6 +3787,36 @@ def _run_stage2_analysis_entries(
     total_clips = len(sliced_entries)
     last_call_mono: float | None = None
     flagged_missing_play_ids: list[int] = []
+
+    def _refresh_tightened_clip(play_row: dict[str, Any], new_start: float, new_end: float) -> str:
+        """Unlink stale clip inside settings.clips_dir and re-slice if raw video exists; else return ''."""
+        clips_root = Path(settings.clips_dir).resolve()
+        old_raw = str(play_row.get("clip_path") or "").strip()
+        cand_paths = [clips_root / f"game_{game_id}" / f"play_{play_row['id']}.mp4"]
+        if old_raw:
+            cand_paths.append(Path(old_raw))
+        for cp in cand_paths:
+            try:
+                resolved = cp.resolve()
+                resolved.relative_to(clips_root)
+                resolved.unlink(missing_ok=True)
+            except (ValueError, OSError):
+                pass
+        game_row = db.get_game(game_id) or {}
+        raw_v = Path(str(game_row.get("video_path") or ""))
+        if raw_v.is_file():
+            out_clip = clips_root / f"game_{game_id}" / f"play_{play_row['id']}.mp4"
+            out_clip.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                slice_play_clip(raw_v, new_start, new_end, out_clip, accurate=False)
+                return str(out_clip)
+            except Exception as slice_exc:
+                logger.warning(
+                    "Failed re-slicing tightened clip for play_id=%s: %s",
+                    play_row["id"],
+                    slice_exc,
+                )
+        return ""
 
     def _wait_for_rpm_slot(label: str, completed_clips_so_far: int) -> None:
         nonlocal last_call_mono
@@ -3811,7 +3930,7 @@ def _run_stage2_analysis_entries(
                     )
         return flagged_missing_play_ids
 
-    # Default Stage 2 Batched Mini-Reel Analysis (batches of STAGE2_BATCH_SIZE, default 3)
+    # Default Stage 2 Multi-Part Batched Analysis (batches of STAGE2_BATCH_SIZE, default 3)
     batches = [
         sliced_entries[i : i + stage2_batch_size]
         for i in range(0, len(sliced_entries), stage2_batch_size)
@@ -3830,17 +3949,21 @@ def _run_stage2_analysis_entries(
         missing_ids: list[int] = list(batch_ids)
         last_batch_err = ""
         had_exception = False
+        skip_rpm_wait_next = False
 
         def _run_batch_attempt(
             attempt_num: int,
             max_attempts_label: int,
             entries_to_run: list[tuple[dict[str, Any], Path]],
         ) -> tuple[dict[int, dict[str, Any]], list[int]]:
-            nonlocal last_call_mono
-            _wait_for_rpm_slot(
-                f"{batch_label}" + (" (retry)" if attempt_num > 1 else ""),
-                clips_done,
-            )
+            nonlocal last_call_mono, skip_rpm_wait_next
+            if skip_rpm_wait_next:
+                skip_rpm_wait_next = False
+            else:
+                _wait_for_rpm_slot(
+                    f"{batch_label}" + (" (retry)" if attempt_num > 1 else ""),
+                    clips_done,
+                )
             a_pct = 60 + int(((b_idx - 1) / max(1, total_batches)) * 33)
             a_msg = (
                 f"Stage 2: Analysing {batch_label} via {ana_model} (thinking={ana_thinking})"
@@ -3975,7 +4098,12 @@ def _run_stage2_analysis_entries(
                 )
                 if attempt_num >= max_error_attempts or not is_retryable_stage2_error(batch_exc):
                     break
-                backoff_sec = min(45.0, max(rpm_delay_sec, 4.0 * (2 ** (attempt_num - 1))))
+                retry_hint = extract_retry_after_sec(batch_exc)
+                backoff_sec = (
+                    max(rpm_delay_sec, retry_hint)
+                    if retry_hint is not None
+                    else min(60.0, max(rpm_delay_sec, 4.0 * (2 ** (attempt_num - 1))))
+                )
                 warn_msg = (
                     f"Stage 2 batch {b_idx}/{total_batches} transient error ({last_batch_err[:100]}) — "
                     f"backing off {backoff_sec:.0f}s before retry {attempt_num}/{batch_max_retries}..."
@@ -3985,7 +4113,7 @@ def _run_stage2_analysis_entries(
                 if tracker:
                     tracker.update(stage="analyzing", clips=(clips_done, total_clips), message=warn_msg)
                 _sleep_with_cancel(backoff_sec, sleep_fn, tracker=tracker)
-                last_call_mono = time.monotonic()  # already waited >= rpm_delay_sec
+                skip_rpm_wait_next = True
 
         # Persist all mapped play_ids back to SQLite
         for pid, tagged in accumulated.items():
@@ -4000,15 +4128,21 @@ def _run_stage2_analysis_entries(
             if update_fields:
                 existing_row = db.get_play(pid)
                 if tightened_flag and existing_row:
-                    t_s = float(tagged.get("start_sec", existing_row["start_sec"]))
-                    t_e = float(tagged.get("end_sec", existing_row["end_sec"]))
+                    old_s = float(existing_row["start_sec"])
+                    old_e = float(existing_row["end_sec"])
+                    t_s = float(tagged.get("start_sec", old_s))
+                    t_e = float(tagged.get("end_sec", old_e))
                     if (
-                        t_s >= float(existing_row["start_sec"])
-                        and t_e <= float(existing_row["end_sec"])
+                        t_s >= old_s
+                        and t_e <= old_e
                         and (t_e - t_s) >= 2.0
+                        and (abs(t_s - old_s) > 0.05 or abs(t_e - old_e) > 0.05)
                     ):
                         update_fields["start_sec"] = round(t_s, 2)
                         update_fields["end_sec"] = round(t_e, 2)
+                        update_fields["clip_path"] = _refresh_tightened_clip(
+                            existing_row, update_fields["start_sec"], update_fields["end_sec"]
+                        )
                 if existing_row and existing_row.get("dd_locked"):
                     update_fields.pop("down", None)
                     update_fields.pop("distance", None)

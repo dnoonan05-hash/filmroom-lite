@@ -1871,7 +1871,7 @@
         trialSel.value = targetTrial;
       }
     }
-    const stageSummary = `Stage 1 (Play Segmentation): <code>${escapeHtml(segModel)}</code> (thinking: ${escapeHtml(segLvl)}) on <strong>${p.height}p @ ${p.fps}fps</strong> ${Math.round(p.segment_seconds / 60)}-min proxies &rarr; ffmpeg clip slicing.<br/>Stage 2 (Batched Clip Analysis): <code>${escapeHtml(anaModel)}</code> (thinking: ${escapeHtml(anaLvl)}, batches of ${batchSize}, ${rpmDelay}s pacing &le;5 RPM) on concatenated play mini-reels.<br/>Pass 3 tag mode: ${modeNote}${trialBadge}`;
+    const stageSummary = `Stage 1 (Play Segmentation): <code>${escapeHtml(segModel)}</code> (thinking: ${escapeHtml(segLvl)}) on <strong>${p.height}p @ ${p.fps}fps</strong> ${Math.round(p.segment_seconds / 60)}-min proxies &rarr; ffmpeg clip slicing.<br/>Stage 2 (Batched Clip Analysis): <code>${escapeHtml(anaModel)}</code> (thinking: ${escapeHtml(anaLvl)}, batches of ${batchSize}, ${rpmDelay}s pacing &le;5 RPM) on multi-part play clips (4 fps).<br/>Pass 3 tag mode: ${modeNote}${trialBadge}`;
     $("geminiStatusBox").innerHTML = h.gemini_configured
       ? `<strong style="color:var(--emerald)">Gemini API Ready (Two-Stage Pipeline)</strong><br/>${stageSummary}`
       : `<strong style="color:var(--amber)">GEMINI_API_KEY not set in .env</strong><br/>Copy <code>.env.example</code> to <code>.env</code> and add <code>GEMINI_API_KEY</code> to enable AI play detection.<br/>${stageSummary}`;
@@ -3126,23 +3126,42 @@
       loadStats();
     });
 
+    function buildStatsExportQuery(includePlayerFilters = false) {
+      const f = state.statsFilters || {};
+      const scope = f.scope || "game";
+      const qs = new URLSearchParams({
+        scope,
+        phase: f.phase || "All",
+        formation_source: f.formationSource || "All",
+        confirmed_only: String(Boolean(f.confirmedOnly)),
+      });
+      if (scope === "game" && state.activeGameId) qs.set("game_id", String(state.activeGameId));
+      if (scope === "opponent" && f.opponent) qs.set("opponent", f.opponent);
+      if (includePlayerFilters) {
+        qs.set("confirmed_players_only", String(f.confirmedPlayersOnly !== false));
+        if (f.jersey) qs.set("jersey", f.jersey);
+      }
+      return qs;
+    }
+
     $("btnExportPlaysCsv").addEventListener("click", () => {
-      if (state.activeGameId) window.location.href = `/api/games/${state.activeGameId}/export/plays.csv`;
+      const scope = state.statsFilters.scope || "game";
+      if (scope === "game" && !state.activeGameId) return;
+      window.location.href = `/api/export/plays.csv?${buildStatsExportQuery(false)}`;
     });
 
     if ($("btnExportPlaysJson")) {
       $("btnExportPlaysJson").addEventListener("click", () => {
-        if (state.activeGameId) window.location.href = `/api/games/${state.activeGameId}/export/plays.json`;
+        const scope = state.statsFilters.scope || "game";
+        if (scope === "game" && !state.activeGameId) return;
+        window.location.href = `/api/export/plays.json?${buildStatsExportQuery(false)}`;
       });
     }
 
     $("btnExportStatsCsv").addEventListener("click", () => {
-      if (!state.activeGameId) return;
-      const qs = new URLSearchParams({
-        phase: state.statsFilters.phase,
-        confirmed_only: String(state.statsFilters.confirmedOnly),
-      });
-      window.location.href = `/api/games/${state.activeGameId}/export/stats.csv?${qs}`;
+      const scope = state.statsFilters.scope || "game";
+      if (scope === "game" && !state.activeGameId) return;
+      window.location.href = `/api/stats/export.csv?${buildStatsExportQuery(true)}`;
     });
 
     // Import subtabs

@@ -16,11 +16,19 @@ def format_mmss(sec: float) -> str:
     return f"{mins:02d}:{rem:04.1f}"
 
 
-def export_plays_csv(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
+def export_plays_csv(
+    game: dict[str, Any],
+    plays: list[dict[str, Any]],
+    *,
+    include_game_col: bool = False,
+) -> str:
     """Export the full play-by-play breakdown sheet as CSV."""
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(
+    header = []
+    if include_game_col:
+        header.extend(["Game", "Opponent"])
+    header.extend(
         [
             "Play #",
             "Start Time",
@@ -50,8 +58,12 @@ def export_plays_csv(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
             "Notes",
         ]
     )
+    writer.writerow(header)
     for p in plays:
-        writer.writerow(
+        row = []
+        if include_game_col:
+            row.extend([p.get("game_title", game.get("title", "")), p.get("opponent", game.get("opponent", ""))])
+        row.extend(
             [
                 p.get("play_number", ""),
                 format_mmss(p.get("start_sec", 0.0)),
@@ -81,16 +93,27 @@ def export_plays_csv(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
                 p.get("notes", ""),
             ]
         )
+        writer.writerow(row)
     return buf.getvalue()
 
 
-def export_plays_json(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
-    """Export active game metadata and all tagged plays as formatted JSON."""
+def export_plays_json(
+    game: dict[str, Any],
+    plays: list[dict[str, Any]],
+    *,
+    scope: str = "game",
+    opponent: str = "",
+    games_included: int = 1,
+) -> str:
+    """Export active game (or season/opponent scope) metadata and tagged plays as formatted JSON."""
     import json
     from datetime import datetime, timezone
 
-    payload = {
+    payload: dict[str, Any] = {
         "exported_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "scope": scope,
+        "opponent": opponent,
+        "games_included": games_included,
         "game": {
             "id": game.get("id"),
             "title": game.get("title", ""),
@@ -106,26 +129,108 @@ def export_plays_json(game: dict[str, Any], plays: list[dict[str, Any]]) -> str:
     return json.dumps(payload, indent=2)
 
 
+def export_stats_json(
+    game: dict[str, Any],
+    plays: list[dict[str, Any]],
+    *,
+    scope: str = "game",
+    opponent: str = "",
+    games_included: int = 1,
+    phase: str = "All",
+    confirmed_only: bool = False,
+    confirmed_players_only: bool = True,
+    jersey_filter: str = "",
+    formation_source: str = "All",
+    field_zone: str = "All",
+    roster_map: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Export coaching tendency stats matching the active scope and filters as formatted JSON."""
+    import json
+    from datetime import datetime, timezone
+
+    stats = compute_coaching_stats(
+        plays,
+        phase=phase,
+        confirmed_only=confirmed_only,
+        confirmed_players_only=confirmed_players_only,
+        jersey_filter=jersey_filter,
+        roster_map=roster_map,
+        formation_source=formation_source,
+        field_zone=field_zone,
+    )
+    payload = {
+        "exported_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "scope": scope,
+        "game_id": game.get("id"),
+        "game_title": game.get("title", ""),
+        "opponent": opponent,
+        "games_included": games_included,
+        "filters": {
+            "phase": phase,
+            "confirmed_only": confirmed_only,
+            "confirmed_players_only": confirmed_players_only,
+            "jersey": jersey_filter,
+            "formation_source": formation_source,
+            "field_zone": field_zone,
+        },
+        "stats": stats,
+    }
+    return json.dumps(payload, indent=2)
+
+
 def export_stats_csv(
     game: dict[str, Any],
     plays: list[dict[str, Any]],
     phase: str = "All",
     confirmed_only: bool = False,
     roster_map: dict[str, dict[str, Any]] | None = None,
+    *,
+    scope: str = "game",
+    opponent: str = "",
+    games_included: int = 1,
+    formation_source: str = "All",
+    field_zone: str = "All",
+    jersey_filter: str = "",
+    confirmed_players_only: bool = True,
 ) -> str:
     """Export all coaching tendency summaries and player breakdown as structured CSV sections."""
     stats = compute_coaching_stats(
         plays,
         phase=phase,
         confirmed_only=confirmed_only,
-        confirmed_players_only=True,
+        confirmed_players_only=confirmed_players_only,
+        jersey_filter=jersey_filter,
         roster_map=roster_map,
+        formation_source=formation_source,
+        field_zone=field_zone,
     )
     buf = io.StringIO()
     w = csv.writer(buf)
 
-    w.writerow(["GAME SUMMARY", game.get("title", ""), game.get("game_date", "")])
-    w.writerow(["Phase Filter", phase, "Confirmed Only", str(confirmed_only)])
+    if scope == "season":
+        w.writerow(["SEASON SUMMARY", game.get("title", "All Games"), f"{games_included} games"])
+    elif scope == "opponent":
+        w.writerow(["OPPONENT SUMMARY", opponent or game.get("opponent", ""), f"{games_included} games"])
+    else:
+        w.writerow(["GAME SUMMARY", game.get("title", ""), game.get("game_date", "")])
+    w.writerow(
+        [
+            "Scope",
+            scope,
+            "Opponent",
+            opponent,
+            "Phase Filter",
+            phase,
+            "Confirmed Only",
+            str(confirmed_only),
+            "Formation Source",
+            formation_source,
+            "Field Zone",
+            field_zone,
+            "Jersey Filter",
+            jersey_filter,
+        ]
+    )
     w.writerow([])
 
     w.writerow(["OVERALL METRICS", "Value"])
